@@ -18,7 +18,7 @@
       "minLength": 1
     },
     "kind": {
-      "description": "知识类型：case（案例）、fact（事实）、rule（规则）、procedure（流程）。",
+      "description": "知识类型，默认 case：case（案例）、fact（事实）、rule（规则）、procedure（流程）。",
       "type": "string",
       "enum": [
         "case",
@@ -28,7 +28,7 @@
       ]
     },
     "refs": {
-      "description": "支撑这份草稿的检索结果 ref，最多 50 个。",
+      "description": "支撑这份草稿的检索结果 ref，1–50 个，须来自同一知识库。",
       "type": "array",
       "minItems": 1,
       "maxItems": 50,

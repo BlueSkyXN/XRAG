@@ -9,13 +9,13 @@
       "minLength": 1
     },
     "prompt": {
-      "description": "对图片的提问或要求，最多 4000 字符。",
+      "description": "对图片的提问或要求，最多 4000 字节。",
       "type": "string",
       "minLength": 1,
       "maxLength": 4000
     },
     "images": {
-      "description": "最多 4 张；每张的 base64 不超过 700,000 字符，解码后合计不超过 8 MiB；支持 png、jpeg、webp、gif。",
+      "description": "1–4 张；每张 base64 不超过 700,000 字符（原图约 500 KB）；支持 png、jpeg、webp、gif。",
       "type": "array",
       "minItems": 1,
       "maxItems": 4,

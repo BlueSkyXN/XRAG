@@ -23,7 +23,7 @@
       ]
     },
     "note": {
-      "description": "补充说明，最多 8000 字符。",
+      "description": "补充说明，最多 8000 字节。",
       "type": "string",
       "maxLength": 8000
     }

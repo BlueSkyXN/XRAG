@@ -11,7 +11,7 @@ description: Use XRAG to search documents, inspect source-backed relationships, 
 
 | 意图 | 动作 |
 |---|---|
-| 编号/关键词 | search_keyword；总数单位是匹配块，不是客户数 |
+| 编号/关键词 | search_keyword；总数单位是匹配块，不是客户数；数文件时把handle交给files_tree |
 | 同义、模糊表述 | 配置可用时 search_semantic；否则说明缺少模型 |
 | 自动合并候选 | ask；可启用图、重排、已登记external，不是无限调查 |
 | 完整原文 | files_read；offset/length是Unicode字符，使用返回next_offset |
@@ -22,7 +22,7 @@ description: Use XRAG to search documents, inspect source-backed relationships, 
 | 扩大关联 | scope_expand；仍遵守filters和KB范围 |
 | 已有检索服务 | search_external；必须事先登记，不发送任意URL |
 
-检索结果带三样东西：ref 交给 files_read 读取固定版本的原文；handle 作为后续查询的 within，在同一范围里继续缩小（24 小时内有效，只有 scope_expand 会扩大范围）；result_id 和 next_cursor 交给 results_page 翻页，不重新检索。
+检索结果带三样东西：ref 交给 files_read 读取固定版本的原文；handle 作为后续查询的 within，在同一范围里继续缩小（24 小时内有效，只有 scope_expand 会扩大范围）；result_id 和 next_cursor 交给 results_page 翻页（10 分钟内有效），不重新检索。
 
 五种常见误用：语义TopK不代表全集；没有图边不证明现实无关联；关系路径不是因果；支持块数不是事实概率；显示10条不等于只算了10条。
 

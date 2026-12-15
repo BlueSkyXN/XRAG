@@ -14,7 +14,7 @@
     "cli": "search keyword",
     "tool": "search_keyword",
     "group": "core",
-    "description": "严格关键词检索，所有词都须出现，适合编号、型号、专有名词和精确计数。total 是匹配的文本块数，不是业务实体数。",
+    "description": "严格关键词检索，所有词都须出现，适合编号、型号、专有名词和精确计数。total 是匹配的文本块数，不是业务实体数；要数文件，把返回的 handle 作为 files_tree 的 within。",
     "input": "search_keyword.json"
   },
   {
@@ -32,7 +32,7 @@
     "cli": "files tree",
     "tool": "files_tree",
     "group": "files",
-    "description": "列出已发布文件，可按 path 前缀等条件过滤。返回的 handle 可作为其他检索的 within，把后续查询限定在这些文件里。",
+    "description": "列出已发布文件，可用 filters 按目录、标题或字段过滤。返回的 handle 可作为其他检索的 within，把后续查询限定在这些文件里。",
     "input": "files_tree.json"
   },
   {
@@ -122,7 +122,7 @@
     "cli": "results page",
     "tool": "results_page",
     "group": "core",
-    "description": "用上一次响应的 result_id 和 next_cursor 读取下一页；从缓存读取，不重新检索，也不再调用重排。",
+    "description": "用上一次响应的 result_id 和 next_cursor 读取下一页（10 分钟内有效）；从缓存读取，不重新检索，也不再调用重排。",
     "input": "results_page.json"
   },
   {
@@ -131,7 +131,7 @@
     "cli": "scope expand",
     "tool": "scope_expand",
     "group": "utility",
-    "description": "把 within 指定的范围显式扩大到同一知识库中相关实体的提及块，仍遵守 filters；within 本身不会自动扩大。",
+    "description": "把 within 指定的范围显式扩大到所选知识库中提及相同实体的文本块，仍遵守 filters；within 本身不会自动扩大。",
     "input": "scope_expand.json"
   },
   {

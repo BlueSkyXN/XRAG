@@ -20,23 +20,23 @@
       "maxLength": 2000
     },
     "path": {
-      "description": "只在这个路径前缀下的文件里调查。",
+      "description": "只调查这个目录（或文件）下的内容。",
       "type": "string"
     },
     "max_steps": {
-      "description": "最多执行的步骤数，1–16。",
+      "description": "可省略；配方按自身步骤数执行。",
       "type": "integer",
       "minimum": 1,
       "maximum": 16
     },
     "max_seconds": {
-      "description": "执行时限（秒），1–600。",
+      "description": "执行时限（秒），1–600，默认 120。",
       "type": "integer",
       "minimum": 1,
       "maximum": 600
     },
     "recipe": {
-      "description": "xrag.recipe/v1 配方对象，列出有限的只读检索步骤。",
+      "description": "固定的只读检索配方，按顺序执行 1–15 步，不调用模型。",
       "type": "object",
       "additionalProperties": false,
       "required": [
@@ -52,6 +52,7 @@
           ]
         },
         "name": {
+          "description": "配方名称。",
           "type": "string",
           "minLength": 1
         },
@@ -84,6 +85,7 @@
                 ]
               },
               "arguments": {
+                "description": "该动作的参数，字段名与对应工具相同，但实体 ID 写 id、邻居层数写 depth；字符串中的 $input 替换为 goal，值为 $last.ref 时取上一步第一条结果的 ref。",
                 "type": "object"
               }
             }

@@ -14,7 +14,7 @@ import (
 const Guide = `XRAG retrieval guide
 1. Discover the caller-visible knowledge bases and actual capabilities.
 2. Search returns candidates; read a reference for the relevant original context.
-3. Results carry a ref (files_read reads that fixed version), a handle (pass it as within to keep later queries inside the same scope; scope_expand widens it explicitly) and result_id/next_cursor (results_page continues without searching again).
+3. Results carry a ref (files_read reads that fixed version), a handle (valid 24 hours; pass it as within to keep later queries inside the same scope; scope_expand widens it explicitly) and result_id/next_cursor (valid 10 minutes; results_page continues without searching again).
 4. Keyword counts describe matches/chunks, not customers or real-world events.
 5. Graph paths describe recorded directed relationships and their supporting sources, not causation.
 6. Keep within/filter restrictions. A partial candidate set cannot prove absence or an exhaustive list.

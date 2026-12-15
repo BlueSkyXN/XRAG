@@ -14,7 +14,7 @@
       "maxItems": 50
     },
     "result_id": {
-      "description": "上一次检索响应里的 result_id。",
+      "description": "上一次检索响应里的 result_id，10 分钟内有效；过期后重新检索。",
       "type": "string",
       "minLength": 1
     },
@@ -24,13 +24,13 @@
       "minLength": 1
     },
     "limit": {
-      "description": "每页条数，默认 10；翻页用 results_page。",
+      "description": "本页条数，默认 10。",
       "type": "integer",
       "minimum": 1,
       "maximum": 100
     },
     "max_chars": {
-      "description": "本页正文总字符上限，默认 8000，超出截断。",
+      "description": "本页正文总字符上限，默认 8000；被截断的条目标有 content_truncated，用它的 ref 调 files_read 读全文。",
       "type": "integer",
       "minimum": 1,
       "maximum": 200000

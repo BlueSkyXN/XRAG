@@ -30,7 +30,7 @@
             "type": "string"
           },
           "op": {
-            "description": "eq 等于；in 等于数组中任一值；prefix 路径前缀（仅 path）。",
+            "description": "eq 等于；in 等于数组中任一值；prefix 仅用于 path，按目录匹配（manual 匹配 manual/ 下的文件）。",
             "type": "string",
             "enum": [
               "eq",
@@ -39,7 +39,7 @@
             ]
           },
           "value": {
-            "description": "比较值；op 为 in 时传数组。"
+            "description": "比较值，类型须与字段值一致（数字不加引号）；op 为 in 时传数组。"
           }
         },
         "required": [
@@ -57,7 +57,7 @@
       "maximum": 100
     },
     "max_chars": {
-      "description": "本页正文总字符上限，默认 8000，超出截断。",
+      "description": "本页正文总字符上限，默认 8000；被截断的条目标有 content_truncated，用它的 ref 调 files_read 读全文。",
       "type": "integer",
       "minimum": 1,
       "maximum": 200000
@@ -72,7 +72,7 @@
       ]
     },
     "trace": {
-      "description": "返回各路线的候选数、截断和回退原因。",
+      "description": "返回各检索阶段的候选数和截断说明，用于排查结果偏少的原因。",
       "type": "boolean"
     },
     "require_complete": {
@@ -90,7 +90,7 @@
       "minLength": 1
     },
     "direction": {
-      "description": "in：指向该实体的关系；out：从该实体出发的关系；both（默认）：两个方向。",
+      "description": "out：只沿关系方向从起点走向终点；in：只逆着关系方向走；both（默认）：不限方向。",
       "type": "string",
       "enum": [
         "in",
@@ -105,7 +105,7 @@
       "maximum": 5
     },
     "max_expansions": {
-      "description": "最多展开的前沿实体数，默认 5000。",
+      "description": "沿关系展开的次数上限，默认 5000；用完时停止，结果标为不完整。",
       "type": "integer",
       "minimum": 1,
       "maximum": 100000
