@@ -61,7 +61,7 @@ func (a *App) ExecuteTask(ctx context.Context, p store.Principal, action string,
 		if q.Recipe != nil {
 			return nil, true, core.Err("INVALID_ARGUMENT", "recipe belongs to recipe.run", 400)
 		}
-		b, e := a.Builder.ForKB(ctx, q.KB)
+		b, e := a.Builder.ForQuery(ctx, q.KB)
 		if e != nil {
 			return nil, true, e
 		}

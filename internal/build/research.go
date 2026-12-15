@@ -49,7 +49,7 @@ func (b *Builder) RunInvestigation(ctx context.Context, j store.Job) (any, error
 	if q.KB != j.KB {
 		return nil, core.Err("SCOPE_VIOLATION", "task KB mismatch", 403)
 	}
-	scoped, err := b.ForKB(ctx, j.KB)
+	scoped, err := b.ForQuery(ctx, j.KB)
 	if err != nil {
 		return nil, err
 	}
@@ -130,7 +130,7 @@ func (b *Builder) RunInvestigation(ctx context.Context, j store.Job) (any, error
 // Credential references are part of configuration identity, not resolved secrets.
 // Runtime rotation of a value in the same secret ref remains a deployment concern.
 func (b *Builder) InvestigationFingerprint(ctx context.Context, kb string) (string, error) {
-	scoped, e := b.ForKB(ctx, kb)
+	scoped, e := b.ForQuery(ctx, kb)
 	if e != nil {
 		return "", e
 	}

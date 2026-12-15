@@ -13,9 +13,10 @@ func (b *Builder) ForKB(ctx context.Context, kb string) (*Builder, error) {
 	return b.resolveKB(ctx, kb, true)
 }
 
-// ForQuery resolves the settings used by read-only retrieval. Parser and extractor
-// plugins are bound exactly as in ForKB when registered; a missing plugin only blocks
-// builds, which resolve through ForKB and still report it.
+// ForQuery resolves the settings used by read-only work: retrieval, investigations and
+// image description. Parser and extractor plugins are bound exactly as in ForKB when
+// registered; a missing plugin only blocks builds, which resolve through ForKB and
+// still report it.
 func (b *Builder) ForQuery(ctx context.Context, kb string) (*Builder, error) {
 	return b.resolveKB(ctx, kb, false)
 }

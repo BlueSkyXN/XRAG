@@ -7,6 +7,7 @@ import (
 	"github.com/BlueSkyXN/XRAG/core"
 	"github.com/BlueSkyXN/XRAG/internal/build"
 	"github.com/BlueSkyXN/XRAG/internal/store"
+	"github.com/BlueSkyXN/XRAG/research"
 )
 
 func TestMissingBuildPluginsDoNotBlockRetrieval(t *testing.T) {
@@ -30,5 +31,13 @@ func TestMissingBuildPluginsDoNotBlockRetrieval(t *testing.T) {
 	must(t, err)
 	if job.State != "failed" || !strings.Contains(job.Error, "plugin not found") {
 		t.Fatalf("build must still report the missing plugin: %+v", job)
+	}
+	rec := research.Recipe{Version: "xrag.recipe/v1", Name: "plugin-missing", Steps: []research.RecipeStep{{Action: "search.keyword", Arguments: core.Request{Q: "$input"}}, {Action: "files.read", Arguments: core.Request{Ref: "$last.ref"}}}}
+	j = claim(t, s, "recipe", build.InvestigationRequest{Task: research.Task{KB: "demo", Goal: "E203"}, Recipe: &rec})
+	b.Execute(ctx, j)
+	job, err = s.Job(ctx, j.ID)
+	must(t, err)
+	if job.State != "succeeded" || !strings.Contains(string(job.Result), "recipe_completed") {
+		t.Fatalf("a read-only recipe must run without build plugins: %+v", job)
 	}
 }
