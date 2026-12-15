@@ -137,8 +137,10 @@ func (s Server) Handle(ctx context.Context, b []byte) any {
 		}
 		v, e := s.Execute(ctx, a.Action, p.Arguments)
 		if e != nil {
+			// outputSchema describes successful results and clients validate any structuredContent
+			// against it, so an error travels only as JSON text.
 			v = map[string]any{"error": core.AsError(e)}
-			out["result"] = map[string]any{"content": []any{map[string]any{"type": "text", "text": core.JSON(v)}}, "isError": true, "structuredContent": v}
+			out["result"] = map[string]any{"content": []any{map[string]any{"type": "text", "text": core.JSON(v)}}, "isError": true}
 			return out
 		}
 		out["result"] = map[string]any{"content": []any{map[string]any{"type": "text", "text": core.JSON(v)}}, "structuredContent": v, "isError": false}

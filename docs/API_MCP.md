@@ -67,6 +67,8 @@ MCP-Protocol-Version: 2025-11-25
 
 HTTP 默认工具组为 `core,graph,files,utility,external`，stdio 默认为 `core,graph,files,utility`。增加 `write` 才公开 `knowledge_submit`、`feedback_submit`，需要 Contributor 或更高角色；增加 `research` 才公开 `research_submit`、`recipe_run`、`research_status`、`research_cancel`、`research_resume`。工具组选择不扩大调用者权限。
 
+成功结果的 `structuredContent` 符合该工具声明的 `outputSchema`，`content` 中是同一份 JSON 文本。工具调用失败时 `isError` 为 `true`，`content` 文本是带 `error.code`、`error.message`、`error.retryable` 的 JSON，不附带 `structuredContent`。
+
 ```mermaid
 sequenceDiagram
     participant A as Agent

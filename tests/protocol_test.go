@@ -77,7 +77,12 @@ func TestMCPStructureAndErrors(t *testing.T) {
 		t.Fatal(result)
 	}
 	result = m.Handle(ctx, []byte(`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"files_read","arguments":{"kbs":["demo"],"ref":"invalid"}}}`)).(map[string]any)["result"].(map[string]any)
-	if result["isError"] != true {
+	// outputSchema covers successful results only; an error is JSON text so schema-validating clients still surface its code.
+	var failure struct {
+		Error struct{ Code string } `json:"error"`
+	}
+	must(t, json.Unmarshal([]byte(result["content"].([]any)[0].(map[string]any)["text"].(string)), &failure))
+	if result["isError"] != true || result["structuredContent"] != nil || failure.Error.Code != "LEGACY_REF_UNVERSIONED" {
 		t.Fatal(result)
 	}
 }
