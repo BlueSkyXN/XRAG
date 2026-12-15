@@ -54,6 +54,9 @@ func (e *Engine) indexed(ctx context.Context, action string, q Request, owner st
 	if sel.Metric != nil {
 		resp.Total = *sel.Metric
 	}
+	if q.RequireComplete && !resp.Total.CalculationComplete {
+		return resp, Err("INCOMPLETE_RESULT", "this action cannot promise a complete corpus result", 422)
+	}
 	resp.Notes = append(resp.Notes, sel.Notes...)
 	resp.CacheComplete = len(sel.Items) == sel.SelectedTotal
 	resp.Strategy["execution"] = "indexed_metadata_then_page_hydration"
