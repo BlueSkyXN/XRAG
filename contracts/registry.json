@@ -77,7 +77,7 @@
     "cli": "graph path",
     "tool": "graph_path",
     "group": "graph",
-    "description": "查两个实体之间的有界路径，保留关系的实际方向；连通不是因果。",
+    "description": "查两个实体之间的路径，只返回层数最少的那些（不超过 max_hops），保留关系的实际方向；更长的关联用 graph_neighbors 展开。连通不是因果。",
     "input": "graph_path.json"
   },
   {
