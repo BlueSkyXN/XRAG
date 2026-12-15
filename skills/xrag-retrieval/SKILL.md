@@ -22,7 +22,7 @@ description: Use XRAG to search documents, inspect source-backed relationships, 
 | 扩大关联 | scope_expand；仍遵守filters和KB范围 |
 | 已有检索服务 | search_external；必须事先登记，不发送任意URL |
 
-检索结果带三样东西：ref 交给 files_read 读取固定版本的原文；handle 作为后续查询的 within，在同一范围里继续缩小（24 小时内有效，只有 scope_expand 会扩大范围）；result_id 和 next_cursor 交给 results_page 翻页（10 分钟内有效），不重新检索。
+检索结果带三样东西：ref 交给 files_read 读取固定版本的原文；handle 作为后续查询的 within，在同一范围里继续缩小（24 小时内有效；只有 scope_expand 会取到范围外、标注了同一实体的块）；result_id 和 next_cursor 交给 results_page 翻页（10 分钟内有效），不重新检索。
 
 五种常见误用：语义TopK不代表全集；没有图边不证明现实无关联；关系路径不是因果；支持块数不是事实概率；显示10条不等于只算了10条。
 

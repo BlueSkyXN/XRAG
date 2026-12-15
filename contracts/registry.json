@@ -86,7 +86,7 @@
     "cli": "graph chunks",
     "tool": "graph_chunks",
     "group": "graph",
-    "description": "读取提到某个实体的原始片段，用来核对图关系的出处。",
+    "description": "读取图中记录了该实体的文本块（正文含 [[名称]] 标注，或是该实体某条关系的出处），用来核对图关系的出处；正文里没有标注的同名文字用 search_keyword 查。",
     "input": "graph_chunks.json"
   },
   {
@@ -131,7 +131,7 @@
     "cli": "scope expand",
     "tool": "scope_expand",
     "group": "utility",
-    "description": "把 within 指定的范围显式扩大到所选知识库中提及相同实体的文本块，仍遵守 filters；within 本身不会自动扩大。",
+    "description": "返回所选知识库中与 within 范围标注了同一实体（正文中的 [[名称]]）的文本块，作为新范围，仍遵守 filters。原范围里没有实体标注的块不在新范围内；within 本身不会自动扩大。",
     "input": "scope_expand.json"
   },
   {

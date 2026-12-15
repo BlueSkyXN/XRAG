@@ -5,6 +5,8 @@ import (
 	"testing"
 	"github.com/BlueSkyXN/XRAG/core"
 	"github.com/BlueSkyXN/XRAG/internal/build"
+	db "github.com/BlueSkyXN/XRAG/internal/sqlite"
+	"github.com/BlueSkyXN/XRAG/internal/store"
 )
 
 // Behaviors the Agent-facing tool descriptions promise.
@@ -78,6 +80,41 @@ func TestSecondHopRelationCitesOwnSupports(t *testing.T) {
 	if r.Returned != 2 || cited["A>B"] != "c1.md" || cited["B>C"] != "c2.md" {
 		t.Fatalf("each relation must cite only its own supports: %v", cited)
 	}
+}
+
+// graph_chunks and scope_expand follow [[entity]] marks; search_keyword finds unmarked names.
+func TestEntityToolsFollowMarkedMentions(t *testing.T) {
+	s, e := setup(t)
+	pub(t, s, "marked.md", "# 标注\n[[组件B]] 记录日志。\n")
+	pub(t, s, "plain.md", "# 未标注\n组件B 没有相关故障。\n")
+	g := run(t, e, "graph.chunks", core.Request{Name: "组件B"})
+	if g.Returned != 1 || g.Items[0].Path != "marked.md" {
+		t.Fatalf("graph_chunks returns marked chunks only: %s", core.JSON(g.Items))
+	}
+	if k := run(t, e, "search.keyword", core.Request{Q: "组件B"}); k.Total.Value == nil || *k.Total.Value != 2 {
+		t.Fatalf("search_keyword finds the unmarked name too: %+v", k.Total)
+	}
+	all := run(t, e, "files.tree", core.Request{})
+	x := run(t, e, "scope.expand", core.Request{Within: all.Handle})
+	if x.Returned != 1 || x.Items[0].Path != "marked.md" {
+		t.Fatalf("scope_expand keeps chunks that mark a shared entity: %s", core.JSON(x.Items))
+	}
+}
+
+// knowledge_submit: result refs are cited before the result expires; summary_ref needs an exact total.
+func TestKnowledgeResultRefsExpireWithResult(t *testing.T) {
+	s, e := setup(t)
+	pub(t, s, "F2.md", "# 关系\n[[A]] --uses--> [[B]]\nE203\n")
+	actor := store.WithActor(ctx, "tester")
+	draft := func(ref string) error {
+		_, err := s.SaveKnowledge(actor, store.Knowledge{KB: "demo", Title: "t", Body: "b", Refs: []string{ref}})
+		return err
+	}
+	code(t, draft(run(t, e, "+ask", core.Request{Q: "E203"}).SummaryRef), "INCOMPLETE_RESULT")
+	r := run(t, e, "graph.neighbors", core.Request{Name: "A"})
+	must(t, s.DB.Do(ctx, func(c *db.Conn) error { return c.Exec("UPDATE cache SET expires=0 WHERE id=?", r.ResultID) }))
+	code(t, draft(r.Items[0].Ref), "RESULT_EXPIRED")
+	must(t, draft(r.Items[0].Refs[0]))
 }
 
 // recipe arguments use request field names (id, depth); a tool parameter name is reported.
