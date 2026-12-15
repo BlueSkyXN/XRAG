@@ -3,18 +3,22 @@
   "additionalProperties": false,
   "properties": {
     "kb": {
+      "description": "草稿所属的知识库。",
       "type": "string",
       "minLength": 1
     },
     "title": {
+      "description": "草稿标题。",
       "type": "string",
       "minLength": 1
     },
     "body_md": {
+      "description": "Markdown 正文。",
       "type": "string",
       "minLength": 1
     },
     "kind": {
+      "description": "知识类型：case（案例）、fact（事实）、rule（规则）、procedure（流程）。",
       "type": "string",
       "enum": [
         "case",
@@ -24,6 +28,7 @@
       ]
     },
     "refs": {
+      "description": "支撑这份草稿的检索结果 ref，最多 50 个。",
       "type": "array",
       "minItems": 1,
       "maxItems": 50,
@@ -33,9 +38,11 @@
       }
     },
     "applies_to": {
+      "description": "适用条件，例如型号、版本或场景。",
       "type": "string"
     },
     "not_applies_to": {
+      "description": "不适用的条件。",
       "type": "string"
     }
   },

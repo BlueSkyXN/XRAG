@@ -4,6 +4,7 @@
   "type": "object",
   "properties": {
     "kbs": {
+      "description": "知识库 ID 列表，省略时为全部可见知识库。",
       "type": "array",
       "items": {
         "type": "string",
@@ -13,19 +14,23 @@
       "maxItems": 50
     },
     "result_id": {
+      "description": "上一次检索响应里的 result_id。",
       "type": "string",
       "minLength": 1
     },
     "cursor": {
+      "description": "上一页响应里的 next_cursor；省略时读取第一页。",
       "type": "string",
       "minLength": 1
     },
     "limit": {
+      "description": "每页条数，默认 10；翻页用 results_page。",
       "type": "integer",
       "minimum": 1,
       "maximum": 100
     },
     "max_chars": {
+      "description": "本页正文总字符上限，默认 8000，超出截断。",
       "type": "integer",
       "minimum": 1,
       "maximum": 200000

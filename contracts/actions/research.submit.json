@@ -8,23 +8,28 @@
   ],
   "properties": {
     "kb": {
+      "description": "调查所在的知识库，只能一个。",
       "type": "string",
       "minLength": 1
     },
     "goal": {
+      "description": "调查目标，最多 2000 字符。",
       "type": "string",
       "minLength": 1,
       "maxLength": 2000
     },
     "path": {
+      "description": "只在这个路径前缀下的文件里调查。",
       "type": "string"
     },
     "max_steps": {
+      "description": "最多执行的步骤数，1–16，默认 8。",
       "type": "integer",
       "minimum": 1,
       "maximum": 16
     },
     "max_seconds": {
+      "description": "执行时限（秒），1–600，默认 120。",
       "type": "integer",
       "minimum": 1,
       "maximum": 600

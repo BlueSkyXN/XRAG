@@ -4,6 +4,7 @@
   "type": "object",
   "properties": {
     "kbs": {
+      "description": "知识库 ID 列表，省略时为全部可见知识库。",
       "type": "array",
       "items": {
         "type": "string",
@@ -13,6 +14,7 @@
       "maxItems": 50
     },
     "id": {
+      "description": "要查看的 handle。",
       "type": "string",
       "minLength": 1
     }

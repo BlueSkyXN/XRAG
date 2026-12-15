@@ -4,6 +4,7 @@
   "type": "object",
   "properties": {
     "kbs": {
+      "description": "知识库 ID 列表，省略时为全部可见知识库。",
       "type": "array",
       "items": {
         "type": "string",
@@ -13,19 +14,23 @@
       "maxItems": 50
     },
     "within": {
+      "description": "上一次结果返回的 handle；本次只在该范围内查询，filters 继续缩小。24 小时内有效。",
       "type": "string",
       "minLength": 1
     },
     "filters": {
+      "description": "过滤条件，须同时满足；可用字段见 kb_discover 返回的 fields。",
       "type": "array",
       "maxItems": 16,
       "items": {
         "type": "object",
         "properties": {
           "field": {
+            "description": "path、kb、title 或 fields.<字段名>。",
             "type": "string"
           },
           "op": {
+            "description": "eq 等于；in 等于数组中任一值；prefix 路径前缀（仅 path）。",
             "type": "string",
             "enum": [
               "eq",
@@ -33,7 +38,9 @@
               "prefix"
             ]
           },
-          "value": {}
+          "value": {
+            "description": "比较值；op 为 in 时传数组。"
+          }
         },
         "required": [
           "field",
@@ -44,16 +51,19 @@
       }
     },
     "limit": {
+      "description": "每页条数，默认 10；翻页用 results_page。",
       "type": "integer",
       "minimum": 1,
       "maximum": 100
     },
     "max_chars": {
+      "description": "本页正文总字符上限，默认 8000，超出截断。",
       "type": "integer",
       "minimum": 1,
       "maximum": 200000
     },
     "save_scope": {
+      "description": "auto（默认）：能保存时返回 handle；required：必须保存完整范围，否则报 HANDLE_TOO_LARGE；none：不保存。",
       "type": "string",
       "enum": [
         "auto",
@@ -62,12 +72,15 @@
       ]
     },
     "trace": {
+      "description": "返回各路线的候选数、截断和回退原因。",
       "type": "boolean"
     },
     "require_complete": {
+      "description": "此工具的结果总是不完整，设为 true 会直接报 INCOMPLETE_RESULT。",
       "type": "boolean"
     },
     "q": {
+      "description": "用自然语言描述要找的内容，按语义相似度取 Top K。",
       "type": "string",
       "minLength": 1,
       "maxLength": 1000

@@ -93,7 +93,7 @@ func (s Server) Handle(ctx context.Context, b []byte) any {
 			caps["resources"] = map[string]any{}
 			caps["prompts"] = map[string]any{}
 		}
-		out["result"] = map[string]any{"protocolVersion": version, "serverInfo": map[string]any{"name": "xrag", "version": core.Version}, "capabilities": caps, "instructions": "Use tools for actions. Research returns a durable XRAG job; disconnecting does not cancel it. Resources and prompts contain usage guidance, not extra privileges."}
+		out["result"] = map[string]any{"protocolVersion": version, "serverInfo": map[string]any{"name": "xrag", "version": core.Version}, "capabilities": caps, "instructions": "Use tools for actions. Start with kb_discover; pass a result's handle as within to narrow later queries, read a result's ref with files_read, and continue with results_page. Research returns a durable XRAG job; disconnecting does not cancel it. Resources and prompts contain usage guidance, not extra privileges."}
 
 	case "ping":
 		out["result"] = map[string]any{}
