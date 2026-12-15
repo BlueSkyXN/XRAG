@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -25,21 +26,31 @@ import (
 	"github.com/BlueSkyXN/XRAG/internal/store"
 )
 
+const usage = "xrag-server init|serve|worker|backup|restore|prune|vector-gc|recover-projections|version  --data .xrag\ninit --examples ./examples/docs; serve --config config.json --workers off"
+
 func main() {
-	if e := run(); e != nil {
+	if e := run(os.Args); e != nil {
 		fmt.Fprintln(os.Stderr, e)
 		os.Exit(1)
 	}
 }
-func run() error {
-	if len(os.Args) < 2 {
-		fmt.Println("xrag-server init|serve|worker|backup|restore|prune|vector-gc|recover-projections  --data .xrag\ninit --examples ./examples/docs; serve --config config.json --workers off")
+func run(args []string) error {
+	if len(args) < 2 {
+		fmt.Println(usage)
 		return nil
 	}
-	cmd := os.Args[1]
-	if cmd == "version" {
+	cmd := args[1]
+	// Resolve the command before any flag or data-directory work, so help and typos never create a workspace.
+	switch cmd {
+	case "help", "-h", "-help", "--help":
+		fmt.Println(usage)
+		return nil
+	case "version":
 		fmt.Println(core.Version)
 		return nil
+	case "init", "serve", "worker", "backup", "restore", "prune", "vector-gc", "recover-projections":
+	default:
+		return fmt.Errorf("unknown server command %q\n%s", cmd, usage)
 	}
 	f := flag.NewFlagSet(cmd, flag.ContinueOnError)
 	data := f.String("data", ".xrag", "data directory")
@@ -59,7 +70,10 @@ func run() error {
 	dropModel := f.Bool("drop-model-cache", false, "offline prune: also drop rebuildable model cache (may cause future model calls)")
 	confirm := f.Bool("confirm", false, "explicitly confirm restore or offline pruning")
 	scan := f.Duration("scan-every", 0, "explicit periodic incremental scan interval; no filesystem watcher implied")
-	if e := f.Parse(os.Args[2:]); e != nil {
+	if e := f.Parse(args[2:]); e != nil {
+		if errors.Is(e, flag.ErrHelp) {
+			return nil
+		}
 		return e
 	}
 	if *workers != "embedded" && *workers != "off" {
