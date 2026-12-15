@@ -7,6 +7,7 @@ import (
 	"github.com/BlueSkyXN/XRAG/internal/build"
 	db "github.com/BlueSkyXN/XRAG/internal/sqlite"
 	"github.com/BlueSkyXN/XRAG/internal/store"
+	"github.com/BlueSkyXN/XRAG/research"
 )
 
 // Behaviors the Agent-facing tool descriptions promise.
@@ -115,6 +116,25 @@ func TestKnowledgeResultRefsExpireWithResult(t *testing.T) {
 	must(t, s.DB.Do(ctx, func(c *db.Conn) error { return c.Exec("UPDATE cache SET expires=0 WHERE id=?", r.ResultID) }))
 	code(t, draft(r.Items[0].Ref), "RESULT_EXPIRED")
 	must(t, draft(r.Items[0].Refs[0]))
+}
+
+// recipe arguments: $input fills top-level strings only; $last.ref needs a previous first item.
+func TestRecipeSubstitutionScope(t *testing.T) {
+	rec := research.Recipe{Version: "xrag.recipe/v1", Name: "n", Steps: []research.RecipeStep{
+		{Action: "search.keyword", Arguments: core.Request{Q: "$input 故障", Filters: []core.Filter{{Field: "fields.product", Op: "eq", Value: "$input"}}}},
+		{Action: "files.read", Arguments: core.Request{Ref: "$last.ref"}},
+	}}
+	p, err := research.RecipePlanner(rec)
+	must(t, err)
+	st := research.State{Task: research.Task{KB: "demo", Goal: "Beta"}}
+	d, err := p.Next(ctx, st)
+	must(t, err)
+	if d.Arguments.Q != "Beta 故障" || d.Arguments.Filters[0].Value != "$input" {
+		t.Fatalf("$input fills top-level strings, not filter values: %+v", d.Arguments)
+	}
+	st.Observations = []research.Observation{{Step: 1, Action: "search.keyword"}}
+	_, err = p.Next(ctx, st)
+	code(t, err, "RECIPE_INPUT_MISSING")
 }
 
 // recipe arguments use request field names (id, depth); a tool parameter name is reported.
