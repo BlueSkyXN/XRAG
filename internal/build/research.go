@@ -21,7 +21,7 @@ func DecodeInvestigation(raw []byte) (InvestigationRequest, error) {
 	d := json.NewDecoder(bytes.NewReader(raw))
 	d.DisallowUnknownFields()
 	if err := d.Decode(&q); err != nil {
-		return q, core.Err("INVALID_ARGUMENT", "invalid investigation JSON", 400)
+		return q, core.Err("INVALID_ARGUMENT", "invalid investigation JSON: "+err.Error(), 400)
 	}
 	if d.Decode(new(any)) != io.EOF {
 		return q, core.Err("INVALID_ARGUMENT", "one JSON value required", 400)

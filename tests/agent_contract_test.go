@@ -1,8 +1,10 @@
 package tests
 
 import (
+	"strings"
 	"testing"
 	"github.com/BlueSkyXN/XRAG/core"
+	"github.com/BlueSkyXN/XRAG/internal/build"
 )
 
 // Behaviors the Agent-facing tool descriptions promise.
@@ -37,4 +39,36 @@ func TestRequireCompleteRejectsUnknownTotals(t *testing.T) {
 	}
 	_, err := server.Run(ctx, "+ask", core.Request{Kbs: []string{"demo"}, Q: "E203", RequireComplete: true}, "tester")
 	code(t, err, "INCOMPLETE_RESULT")
+}
+
+// files_read: a relation's ref reads the saved relation; its support_refs read the source text.
+func TestRelationRefReadsResultAndSupportRefsReadSource(t *testing.T) {
+	s, e := setup(t)
+	pub(t, s, "F2.md", "# 关系\n[[A]] --uses--> [[B]]\n")
+	r := run(t, e, "graph.neighbors", core.Request{Name: "A", Direction: "out"})
+	if r.Returned != 1 || len(r.Items[0].Refs) == 0 {
+		t.Fatal(r)
+	}
+	saved := run(t, e, "files.read", core.Request{Ref: r.Items[0].Ref})
+	if it, ok := saved.Data.(core.Item); !ok || it.Kind != "relation" {
+		t.Fatalf("relation ref must read back the relation: %#v", saved.Data)
+	}
+	src := run(t, e, "files.read", core.Request{Ref: r.Items[0].Refs[0]})
+	if d, ok := src.Data.(core.ReadData); !ok || d.Path != "F2.md" || d.Text == "" {
+		t.Fatalf("support ref must read the source text: %#v", src.Data)
+	}
+}
+
+// recipe arguments use request field names (id, depth); a tool parameter name is reported.
+func TestRecipeArgumentsReportUnknownToolNames(t *testing.T) {
+	steps := func(args string) []byte {
+		return []byte(`{"kb":"demo","goal":"x","recipe":{"version":"xrag.recipe/v1","name":"n","steps":[{"action":"graph.neighbors","arguments":` + args + `}]}}`)
+	}
+	_, err := build.DecodeInvestigation(steps(`{"entity_id":"en_x"}`))
+	code(t, err, "INVALID_ARGUMENT")
+	if !strings.Contains(err.Error(), `"entity_id"`) {
+		t.Fatalf("error must name the unknown field: %v", err)
+	}
+	_, err = build.DecodeInvestigation(steps(`{"id":"en_x","depth":2}`))
+	must(t, err)
 }
