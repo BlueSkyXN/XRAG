@@ -59,6 +59,27 @@ func TestRelationRefReadsResultAndSupportRefsReadSource(t *testing.T) {
 	}
 }
 
+// graph_neighbors: a second-hop relation cites its own source, not the hop that reached it.
+func TestSecondHopRelationCitesOwnSupports(t *testing.T) {
+	s, e := setup(t)
+	pub(t, s, "c1.md", "# 1\n[[A]] --feeds--> [[B]]\n")
+	pub(t, s, "c2.md", "# 2\n[[B]] --feeds--> [[C]]\n")
+	r := run(t, e, "graph.neighbors", core.Request{Name: "A", Direction: "out"})
+	cited := map[string]string{}
+	for _, it := range r.Items {
+		paths := []string{}
+		for _, raw := range it.Refs {
+			ref, err := core.DecodeRef(raw)
+			must(t, err)
+			paths = append(paths, ref.Path)
+		}
+		cited[it.From+">"+it.To] = strings.Join(paths, ",")
+	}
+	if r.Returned != 2 || cited["A>B"] != "c1.md" || cited["B>C"] != "c2.md" {
+		t.Fatalf("each relation must cite only its own supports: %v", cited)
+	}
+}
+
 // recipe arguments use request field names (id, depth); a tool parameter name is reported.
 func TestRecipeArgumentsReportUnknownToolNames(t *testing.T) {
 	steps := func(args string) []byte {
