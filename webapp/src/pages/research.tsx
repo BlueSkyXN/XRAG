@@ -23,7 +23,7 @@ const defaultRecipe = {
   ]
 }
 
-type Evidence = { id: string; kind: string; ref?: string; metric?: { value: unknown; unit: string }; content?: unknown }
+type Evidence = { id: string; kind: string; ref?: string; metric?: { value: unknown; unit: string; scope?: string }; content?: unknown }
 
 function TaskDetail({ id, onChanged }: { id: string; onChanged: () => void }) {
   const run = useRun()
@@ -189,7 +189,8 @@ function TaskDetail({ id, onChanged }: { id: string; onChanged: () => void }) {
                 <Badge>{e.kind}</Badge>
                 {e.metric && (
                   <span className="font-mono text-xs text-dim">
-                    {String(e.metric.value)} {e.metric.unit}
+                    {e.metric.value == null ? '不提供（未知）' : `${String(e.metric.value)} ${e.metric.unit}`}
+                    {e.metric.scope === 'candidate' ? ' · 候选集合' : e.metric.scope === 'expanded' ? ' · 扩展范围' : ''}
                   </span>
                 )}
                 {e.ref && (

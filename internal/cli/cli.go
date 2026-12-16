@@ -1028,7 +1028,42 @@ func table(out io.Writer, v any) error {
 	if r.Total.Value != nil {
 		total = fmt.Sprint(*r.Total.Value)
 	}
-	fmt.Fprintf(out, "%s / %s | returned %d | total %s %s (%s)\n", r.Action, r.Mode, r.Returned, total, r.Total.Unit, r.Total.Accuracy)
+	scope := r.Total.Scope
+	if scope == "" {
+		scope = r.Coverage.ScopeBasis
+	}
+	status := []string{}
+	if r.Coverage.ExecutionPartial {
+		status = append(status, "partial")
+	}
+	if r.Coverage.Approximate {
+		status = append(status, "approximate")
+	}
+	if r.Coverage.DisplayTruncated || !r.CacheComplete {
+		status = append(status, "truncated")
+	}
+	header := fmt.Sprintf("%s / %s | returned %d | total %s %s (%s, scope=%s)", r.Action, r.Mode, r.Returned, total, r.Total.Unit, r.Total.Accuracy, scope)
+	if len(status) > 0 {
+		header += " | " + strings.Join(status, ",")
+	}
+	fmt.Fprintln(out, header)
+	if r.Handle != "" {
+		fmt.Fprintf(out, "handle: %s\n", r.Handle)
+	}
+	if r.NextCursor != "" {
+		fmt.Fprintf(out, "next_cursor: %s\n", r.NextCursor)
+	}
+	for _, note := range r.Notes {
+		fmt.Fprintf(out, "note: %s\n", note)
+	}
+	if r.Action == "files.read" {
+		if data, ok := r.Data.(map[string]any); ok {
+			if text, ok := data["text"].(string); ok {
+				fmt.Fprintf(out, "%s (%s, %s)\n%s\n", data["path"], data["edition_id"], data["freshness"], text)
+				return nil
+			}
+		}
+	}
 	for i, it := range r.Items {
 		fmt.Fprintf(out, "%d. %s %s\n   %s\n", i+1, it.Path, it.Name, it.Ref)
 	}

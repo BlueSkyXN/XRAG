@@ -22,7 +22,7 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from '../components/tabs'
 import { FeedbackDialog } from '../features/feedback-dialog'
 import { EmptyKb } from '../features/empty-kb'
 import { Reader, ReaderSheet } from '../features/reader'
-import { Completeness, itemRoutes, itemView, pipelineStages, rankingLabels, totalDuration, translateNote } from '../features/result-meta'
+import { canCiteSummary, Completeness, emptyResultCopy, isCandidateHandle, itemRoutes, itemView, pipelineStages, rankingLabels, resultHeading, summaryCiteLabel, totalDuration, translateNote } from '../features/result-meta'
 
 type SearchAction = '+ask' | 'search.keyword' | 'search.semantic' | 'files.grep' | 'search.external'
 
@@ -237,7 +237,13 @@ export default function SearchPage() {
     if (action === '+ask' && graph) body.graph = true
     if (action === '+ask' && rerank) body.rerank = true
     const f = Object.entries(filters)
-    if (f.length) body.filters = f.map(([field, value]) => ({ field, op: 'eq', value }))
+    if (f.length) {
+      body.filters = f.map(([field, value]) => ({
+        field: field.startsWith('fields.') || ['path', 'kb', 'title'].includes(field) ? field : `fields.${field}`,
+        op: 'eq',
+        value
+      }))
+    }
     return body
   }
 
@@ -311,14 +317,10 @@ export default function SearchPage() {
     : null
   const disc = discover.data?.data
   const emptyKb = disc !== undefined && disc.documents === 0
-  const noResultsHint = action === 'files.grep'
-    ? '调整正则表达式后重试。'
-    : scope
-      ? '更换查询词，或清除范围后再查。'
-      : Object.keys(filters).length > 0
-        ? '更换查询词，或放宽字段筛选。'
-        : '更换查询词后重试。'
+  const emptyCopy = response ? emptyResultCopy(response, Boolean(scope), Object.keys(filters).length > 0) : null
   const notes = response?.notes.map(translateNote).filter((note): note is string => note !== null) ?? []
+  const candidateHandle = response ? isCandidateHandle(response) : false
+  const cachedMembers = typeof response?.strategy?.cached_members === 'number' ? response.strategy.cached_members : null
 
   return (
     <Page>
@@ -454,11 +456,12 @@ export default function SearchPage() {
       <div className="grid gap-3 lg:grid-cols-[minmax(0,1.12fr)_minmax(0,1fr)] lg:items-start">
         <Panel aria-label="结果">
           <PanelHeader
-            title={response ? `${response.returned} 条结果` : '结果'}
+            title={response ? resultHeading(response) : '结果'}
             meta={
               response && (
                 <>
                   <span>{submitted ? actionLabels[submitted.action].label : ''}</span>
+                  {response.coverage.execution_partial && <Badge tone="warn">部分执行 · 结果不完整</Badge>}
                   {pages.length > 1 && <span>第 {pages.length} 页</span>}
                   {notes.map(note => (
                     <span key={note}>{note}</span>
@@ -469,22 +472,28 @@ export default function SearchPage() {
             actions={
               response && (
                 <>
-                  {response.summary_ref && response.total.value != null && may('contributor') && (
-                    <Button size="sm" variant="ghost" onClick={() => addCite({ ref: response.summary_ref!, kb, label: `统计：${submitted?.text ?? ''}` })}>
+                  {canCiteSummary(response) && may('contributor') && (
+                    <Button size="sm" variant="ghost" onClick={() => addCite({ ref: response.summary_ref!, kb, label: summaryCiteLabel(response, submitted?.text ?? '') })}>
                       <BookmarkPlus />
                       统计作依据
                     </Button>
                   )}
                   {response.handle && (
-                    <span className="inline-flex h-7 items-center gap-2 rounded-md border border-line-strong pl-2.5 pr-1 text-xs" title="保存本次检索结果，有效期 24 小时。组合与语义检索保存候选集合。">
-                      范围 <code className="text-fg">{tail(response.handle, 10)}</code>
+                    <span
+                      className="inline-flex h-7 items-center gap-2 rounded-md border border-line-strong pl-2.5 pr-1 text-xs"
+                      title={candidateHandle ? '仅保存候选集合（有效期 24 小时），不代表完整全集。' : '保存本次检索范围（有效期 24 小时），可在其中继续筛选。'}
+                    >
+                      {candidateHandle ? '候选范围' : '范围'} <code className="text-fg">{tail(response.handle, 10)}</code>
                       <Button
                         size="sm"
                         variant="subtle"
                         className="h-5 px-2"
                         disabled={scope?.handle === response.handle}
                         onClick={() =>
-                          setScope({ handle: response.handle!, label: `${actionLabels[submitted?.action ?? '+ask'].label}“${submitted?.text ?? ''}”的结果` })
+                          setScope({
+                            handle: response.handle!,
+                            label: `${actionLabels[submitted?.action ?? '+ask'].label}“${submitted?.text ?? ''}”的${candidateHandle ? '候选集合' : '结果'}`
+                          })
                         }
                       >
                         {scope?.handle === response.handle ? '正在使用' : '在此范围内继续查'}
@@ -517,7 +526,7 @@ export default function SearchPage() {
               每条结果带文件路径、行号和版本。按 <Kbd>/</Kbd> 回到检索框，<Kbd>⌘K</Kbd> 查看全部动作。
             </Empty>
           )}
-          {response && items.length === 0 && (emptyKb ? <EmptyKb kb={kb} /> : <Empty title="未找到匹配结果">{noResultsHint}</Empty>)}
+          {response && items.length === 0 && (emptyKb ? <EmptyKb kb={kb} /> : <Empty title={emptyCopy?.title ?? '未找到匹配结果'}>{emptyCopy?.detail}</Empty>)}
           {items.length > 0 && (
             <ol ref={listRef} onKeyDown={onListKey} aria-label="结果列表">
               {items.map((item, index) => (
@@ -537,8 +546,8 @@ export default function SearchPage() {
               ))}
             </ol>
           )}
-          {response && (pages.length > 1 || response.next_cursor) && (
-            <div className="flex items-center gap-2 border-b px-3.5 py-2 text-xs text-faint">
+          {response && (pages.length > 1 || response.next_cursor || !response.cache_complete) && (
+            <div className="flex flex-wrap items-center gap-2 border-b px-3.5 py-2 text-xs text-faint">
               <Button size="sm" variant="ghost" disabled={pages.length < 2} onClick={() => (setPages(p => p.slice(0, -1)), setSelected(0))}>
                 <ChevronLeft />
                 上一页
@@ -547,6 +556,14 @@ export default function SearchPage() {
                 下一页
                 <ChevronRight />
               </Button>
+              {items.length > 0 && (
+                <span>
+                  第 {pages.length} 页 · 显示第 {offset + 1}–{offset + items.length} 条
+                </span>
+              )}
+              {!response.cache_complete && cachedMembers != null && (
+                <span className="ml-auto text-warn">仅缓存前 {cachedMembers} 条成员</span>
+              )}
             </div>
           )}
           {response && <Completeness response={response} className="px-3.5 py-2.5" />}

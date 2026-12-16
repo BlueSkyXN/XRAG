@@ -1,0 +1,156 @@
+import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import path from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { createRequire } from 'node:module'
+import React from 'react'
+import { renderToStaticMarkup } from 'react-dom/server'
+
+const here = path.dirname(fileURLToPath(import.meta.url))
+const webappDir = path.resolve(here, '..')
+const require = createRequire(import.meta.url)
+const esbuild = require(path.join(webappDir, 'node_modules/esbuild'))
+
+const built = await esbuild.build({
+  entryPoints: [path.join(webappDir, 'src/features/result-meta.tsx')],
+  bundle: true,
+  format: 'cjs',
+  platform: 'node',
+  external: ['react', 'react/jsx-runtime', 'react-dom'],
+  write: false
+})
+
+const mod = { exports: {} }
+const fn = new Function('require', 'module', 'exports', built.outputFiles[0].text)
+fn(id => require(id), mod, mod.exports)
+const meta = mod.exports
+
+function makeResponse(overrides = {}) {
+  return {
+    schema_version: '0.7-demo',
+    query_id: 'q_test',
+    action: 'search.keyword',
+    mode: 'server',
+    kbs: ['demo'],
+    items: [],
+    returned: 0,
+    total: { value: 0, accuracy: 'exact', unit: 'chunks', calculation_complete: true, scope: 'corpus' },
+    coverage: { execution_partial: false, display_truncated: false, approximate: false, consistency: 'file_view', scope_basis: 'corpus' },
+    cache_complete: true,
+    strategy: {},
+    notes: [],
+    summary_ref: 'xr1:summary',
+    ...overrides
+  }
+}
+
+// 1. Scope wording: corpus must NOT render as "全库".
+assert.equal(meta.scopeLabel('corpus'), '所选资料域')
+assert.equal(meta.scopeLabel('candidate'), '候选集合')
+assert.equal(meta.scopeLabel('expanded'), '扩展范围')
+
+// 2. Paginated exact count: 6 chunks with limit=1 (1 visible, 6 total, truncated).
+const paginated = makeResponse({
+  returned: 1,
+  next_cursor: 'cur_1',
+  handle: 'h_all6',
+  total: { value: 6, accuracy: 'exact', unit: 'chunks', calculation_complete: true, scope: 'corpus' },
+  coverage: { execution_partial: false, display_truncated: true, approximate: false, consistency: 'file_view', scope_basis: 'corpus' }
+})
+assert.equal(meta.resultHeading(paginated), '本页 1 条 · 共 6 块')
+assert.equal(meta.canCiteSummary(paginated), true)
+assert.equal(meta.summaryCiteLabel(paginated, 'CTR-77'), '统计（所选资料域）：CTR-77 · 6 块')
+assert.equal(meta.isCandidateHandle(paginated), false)
+const paginatedHTML = renderToStaticMarkup(React.createElement(meta.Completeness, { response: paginated }))
+assert.ok(paginatedHTML.includes('6 块'), paginatedHTML)
+assert.ok(paginatedHTML.includes('已截断'), paginatedHTML)
+assert.ok(paginatedHTML.includes('所选资料域'), paginatedHTML)
+assert.ok(!paginatedHTML.includes('全库'), `rendered HTML must not label corpus as 全库: ${paginatedHTML}`)
+
+// 3. Trimmed per_file=1 result: raw total stays 6, handle is candidate.
+const trimmed = makeResponse({
+  returned: 1,
+  handle: 'h_cand1',
+  notes: ['per_file limits selected results, not the complete keyword count'],
+  total: { value: 6, accuracy: 'exact', unit: 'chunks', calculation_complete: true, scope: 'corpus' }
+})
+assert.equal(meta.isCandidateHandle(trimmed), true)
+assert.ok(meta.translateNote(trimmed.notes[0])?.includes('候选集合'))
+
+// 4. Follow-up count inside candidate handle: preserves candidate restriction in heading, Completeness, and citation label.
+const candCount = makeResponse({
+  returned: 1,
+  handle: 'h_cand2',
+  total: { value: 1, accuracy: 'exact', unit: 'chunks', calculation_complete: true, scope: 'candidate' },
+  coverage: { execution_partial: false, display_truncated: false, approximate: false, consistency: 'file_view', scope_basis: 'candidate' }
+})
+assert.equal(meta.resultHeading(candCount), '本页 1 条 · 候选内 1 块')
+assert.equal(meta.canCiteSummary(candCount), true)
+assert.equal(meta.summaryCiteLabel(candCount, 'TRIMTOKEN'), '统计（候选集合）：TRIMTOKEN · 候选内 1 块')
+assert.equal(meta.isCandidateHandle(candCount), true)
+const candHTML = renderToStaticMarkup(React.createElement(meta.Completeness, { response: candCount }))
+assert.ok(candHTML.includes('候选内 1 块'), candHTML)
+assert.ok(candHTML.includes('候选集合'), candHTML)
+
+// 5. Unknown total (+ask) and partial execution: cannot cite summary, clearly distinguished from 0.
+const partialAsk = makeResponse({
+  action: '+ask',
+  returned: 2,
+  notes: ['semantic branch unavailable: BACKEND_UNAVAILABLE'],
+  total: { value: null, accuracy: 'unknown', unit: 'chunks', calculation_complete: false, scope: 'corpus' },
+  coverage: { execution_partial: true, display_truncated: false, approximate: false, consistency: 'file_view', scope_basis: 'corpus' }
+})
+assert.equal(meta.resultHeading(partialAsk), '本页 2 条候选 · 总数不提供')
+assert.equal(meta.canCiteSummary(partialAsk), false)
+assert.equal(meta.isCandidateHandle(partialAsk), true)
+const partialHTML = renderToStaticMarkup(React.createElement(meta.Completeness, { response: partialAsk }))
+assert.ok(partialHTML.includes('不提供（未知）'), partialHTML)
+assert.ok(partialHTML.includes('部分失败'), partialHTML)
+
+// Partial execution with numeric total still cannot be cited as summary evidence.
+const partialNumeric = makeResponse({
+  total: { value: 3, accuracy: 'exact', unit: 'chunks', calculation_complete: true, scope: 'corpus' },
+  coverage: { execution_partial: true, display_truncated: false, approximate: false, consistency: 'file_view', scope_basis: 'corpus' }
+})
+assert.equal(meta.canCiteSummary(partialNumeric), false)
+
+// Scope mismatch between total.scope and coverage.scope_basis cannot be cited.
+const scopeMismatch = makeResponse({
+  total: { value: 3, accuracy: 'exact', unit: 'chunks', calculation_complete: true, scope: 'corpus' },
+  coverage: { execution_partial: false, display_truncated: false, approximate: false, consistency: 'file_view', scope_basis: 'candidate' }
+})
+assert.equal(meta.canCiteSummary(scopeMismatch), false)
+
+// 6. Strict zero match vs candidate zero match.
+const strictZero = makeResponse({ returned: 0 })
+assert.equal(meta.resultHeading(strictZero), '0 条匹配（所选资料域共 0 块）')
+assert.equal(meta.canCiteSummary(strictZero), true)
+assert.ok(meta.emptyResultCopy(strictZero, false, false).title.includes('所选资料域'))
+
+const candZero = makeResponse({
+  action: '+ask',
+  returned: 0,
+  total: { value: null, accuracy: 'unknown', unit: 'chunks', calculation_complete: false, scope: 'corpus' }
+})
+assert.equal(meta.resultHeading(candZero), '本次未找到候选（总数不提供）')
+assert.equal(meta.canCiteSummary(candZero), false)
+assert.ok(meta.emptyResultCopy(candZero, false, false).detail.includes('不代表知识库中没有'))
+
+// 7. Bounded window (cache_complete=false) renders truncated.
+const bounded = makeResponse({
+  returned: 2,
+  cache_complete: false,
+  handle: undefined,
+  total: { value: 9, accuracy: 'exact', unit: 'chunks', calculation_complete: true, scope: 'corpus' },
+  coverage: { execution_partial: false, display_truncated: false, approximate: false, consistency: 'file_view', scope_basis: 'corpus' }
+})
+const boundedHTML = renderToStaticMarkup(React.createElement(meta.Completeness, { response: bounded }))
+assert.ok(boundedHTML.includes('已截断'), boundedHTML)
+
+// 8. Verify reader.tsx reads body from data.text (not items).
+const readerSrc = fs.readFileSync(path.join(webappDir, 'src/features/reader.tsx'), 'utf8')
+assert.ok(readerSrc.includes('const read = data?.data'), 'reader must read response.data')
+assert.ok(readerSrc.includes("typeof read?.text === 'string'"), 'reader must inspect data.text')
+assert.ok(readerSrc.includes('text={read.text}') && readerSrc.includes('text={window.text}'), 'reader must render data.text and data.window.text')
+
+console.log('ALL 8 webapp result-meta & rendered UI assertions PASSED')

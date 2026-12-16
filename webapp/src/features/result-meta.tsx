@@ -45,8 +45,8 @@ export function totalDuration(response: QueryResponse) {
 const noteText: [RegExp, (m: RegExpMatchArray) => string | null][] = [
   [/^Semantic is not configured; this run uses lexical retrieval\.?$/, () => '未配置向量模型，本次使用关键词检索'],
   [/^semantic branch unavailable: (.+)$/, m => `语义检索失败：${m[1]}`],
-  [/^per_file limits selected results, not the complete keyword count$/, () => '已按每个文件的条数上限筛选结果'],
-  [/^The saved result window is bounded; total accuracy and scope are stated separately\. Narrow the query for additional members\.$/, () => '结果超过保存上限，请缩小检索范围。'],
+  [/^per_file limits selected results, not the complete keyword count$/, () => '已按每文件上限筛选成员；保存的范围仅为候选集合，原总数见上方统计'],
+  [/^The saved result window is bounded; total accuracy and scope are stated separately\. Narrow the query for additional members\.$/, () => '结果超过保存上限，未生成完整范围句柄，请缩小检索范围'],
   [/^hybrid retrieval uses at most (\d+) lexical candidates; not an exhaustive result$/, m => `关键词候选上限：${m[1]} 条`],
   [/^removed (\d+) candidates by per-file limit$/, m => Number(m[1]) > 0 ? `按每文件上限移除 ${m[1]} 条候选` : null],
   [/^Scope was explicitly expanded to mentions in the selected knowledge bases\.$/, () => '已扩展到相关实体的提及片段']
@@ -71,10 +71,104 @@ export const unitLabels: Record<string, string> = {
   evidence: '条依据'
 }
 
+export const scopeLabels: Record<string, string> = {
+  corpus: '所选资料域',
+  enumerated: '指定范围',
+  candidate: '候选集合',
+  expanded: '扩展范围'
+}
+
+export const scopeHints: Record<string, string> = {
+  corpus: '受当前所选知识库、已发布版本与筛选条件约束的资料域，不等同于全部授权资料',
+  enumerated: '显式列举的固定对象范围',
+  candidate: '召回或每文件裁剪后的候选集合，不代表完整全集',
+  expanded: '经显式实体提及扩展得到的范围'
+}
+
+export function scopeLabel(scope?: string) {
+  if (!scope) return '未标明范围'
+  return scopeLabels[scope] ?? scope
+}
+
 export function totalText(total: Metric) {
-  if (total.value == null) return '不提供'
+  if (total.value == null) return '不提供（未知）'
   const prefix = total.accuracy === 'lower_bound' ? '至少 ' : total.accuracy === 'estimate' ? '约 ' : ''
-  return `${prefix}${total.value} ${unitLabels[total.unit] ?? total.unit}`
+  const base = `${prefix}${total.value} ${unitLabels[total.unit] ?? total.unit}`
+  if (total.scope === 'candidate') return `候选内 ${base}`
+  if (total.scope === 'expanded') return `扩展范围内 ${base}`
+  return base
+}
+
+/** 列表标题：明确区分可见条数、精确总数、候选内统计、零匹配与未知总数。 */
+export function resultHeading(response: QueryResponse) {
+  const shown = `本页 ${response.returned} 条`
+  if (response.total.value == null) {
+    if (response.returned === 0) return '本次未找到候选（总数不提供）'
+    return `${shown}候选 · 总数不提供`
+  }
+  if (response.total.value === 0) {
+    return `0 条匹配（${scopeLabel(response.total.scope)}共 0 ${unitLabels[response.total.unit] ?? response.total.unit}）`
+  }
+  const total = totalText(response.total)
+  if (response.total.scope === 'candidate' || response.total.scope === 'expanded') {
+    return `${shown} · ${total}`
+  }
+  return `${shown} · 共 ${total}`
+}
+
+/** 只有准确、完整、非近似、无部分失败且口径一致的统计结果才允许作为统计依据引用。 */
+export function canCiteSummary(response: QueryResponse): boolean {
+  const t = response.total
+  const c = response.coverage
+  return Boolean(
+    response.summary_ref &&
+    t.value != null &&
+    t.accuracy === 'exact' &&
+    t.calculation_complete &&
+    !c.execution_partial &&
+    !c.approximate &&
+    t.unit &&
+    t.scope &&
+    (!c.scope_basis || t.scope === c.scope_basis)
+  )
+}
+
+export function summaryCiteLabel(response: QueryResponse, query: string): string {
+  return `统计（${scopeLabel(response.total.scope)}）：${query} · ${totalText(response.total)}`
+}
+
+export function isCandidateHandle(response: QueryResponse): boolean {
+  if (response.coverage.scope_basis === 'candidate') return true
+  if (response.action === '+ask' || response.action === 'search.semantic' || response.action === 'search.external') return true
+  if (response.total.value == null || !response.total.calculation_complete) return true
+  if (response.notes.some(n => n.includes('per_file limits selected results'))) return true
+  return false
+}
+
+export function emptyResultCopy(response: QueryResponse, hasScope: boolean, hasFilters: boolean): { title: string; detail: string } {
+  if (response.coverage.execution_partial) {
+    return {
+      title: '部分路线执行失败，未取得候选结果',
+      detail: '部分检索路线未完成，不能据此判断知识库中没有相关资料。请检查配置或重试。'
+    }
+  }
+  if (response.total.value === 0 && response.total.accuracy === 'exact' && response.total.calculation_complete) {
+    const scopeName = scopeLabel(response.total.scope)
+    const hint = response.action === 'files.grep'
+      ? '调整正则表达式后重试。'
+      : hasScope
+        ? '该零匹配仅限于当前范围与条件；可更换查询词或清除范围后再查。'
+        : hasFilters
+          ? '该零匹配仅限于当前字段筛选条件；可更换查询词或放宽筛选。'
+          : '该零匹配仅限于当前知识库与查询词；可核对关键词、编号写法或字段类型。'
+    return { title: `当前${scopeName}内没有匹配结果`, detail: hint }
+  }
+  return {
+    title: '本次未找到候选结果',
+    detail: hasScope
+      ? '候选为空仅说明本次检索未命中，不代表资料中不存在；可更换表述或清除范围后再查。'
+      : '候选为空仅说明本次检索未命中，不代表知识库中没有相关资料；可更换表述或改用关键词/正则核对。'
+  }
 }
 
 const consistencyLabels: Record<string, string> = {
@@ -84,28 +178,38 @@ const consistencyLabels: Record<string, string> = {
   filesystem_live: '本地实时'
 }
 
-const scopeLabels: Record<string, string> = {
-  corpus: '全库',
-  enumerated: '指定范围',
-  candidate: '候选集合',
-  expanded: '扩展范围'
-}
-
 /** 四种完整性（文档 V0.8 §04.10）：总数、执行、近似、展示，外加一致性与范围。 */
 export function Completeness({ response, className }: { response: QueryResponse; className?: string }) {
   const c: Coverage = response.coverage
+  const totalTone: 'ok' | 'warn' | 'off' =
+    response.total.value == null
+      ? 'off'
+      : !response.total.calculation_complete || response.total.accuracy !== 'exact' || response.total.scope === 'candidate'
+        ? 'warn'
+        : 'ok'
+  const truncated = c.display_truncated || !response.cache_complete
   const rows: { label: string; value: string; tone?: 'ok' | 'warn' | 'off'; title?: string }[] = [
     {
       label: '总数',
       value: totalText(response.total),
-      tone: response.total.value == null ? 'off' : 'ok',
-      title: response.total.value == null ? '这一动作不统计全集总数' : `统计范围：${response.total.scope}`
+      tone: totalTone,
+      title: response.total.value == null ? '这一动作不统计全集总数' : `统计范围：${scopeLabel(response.total.scope)}`
     },
-    { label: '执行', value: c.execution_partial ? '部分' : '完整', tone: c.execution_partial ? 'warn' : 'ok' },
+    { label: '执行', value: c.execution_partial ? '部分失败' : '完整', tone: c.execution_partial ? 'warn' : 'ok' },
     { label: '近似', value: c.approximate ? '是' : '否', tone: c.approximate ? 'warn' : 'ok', title: c.approximate ? '向量近邻检索不穷举' : undefined },
-    { label: '展示', value: c.display_truncated ? '已截断' : '未截断', tone: c.display_truncated ? 'warn' : 'ok' },
+    {
+      label: '展示',
+      value: truncated ? '已截断' : '未截断',
+      tone: truncated ? 'warn' : 'ok',
+      title: !response.cache_complete ? '结果超过缓存窗口上限，仅保留前段成员' : c.display_truncated ? '当前页未展示全部成员，可翻页或读取原文' : undefined
+    },
     { label: '一致性', value: consistencyLabels[c.consistency] ?? c.consistency },
-    { label: '范围', value: scopeLabels[c.scope_basis] ?? c.scope_basis }
+    {
+      label: '范围',
+      value: scopeLabel(c.scope_basis),
+      tone: c.scope_basis === 'candidate' ? 'warn' : undefined,
+      title: scopeHints[c.scope_basis]
+    }
   ]
   return (
     <div aria-label="结果完整性" className={cn('flex flex-wrap gap-x-5 gap-y-1.5 text-xs text-faint', className)}>
