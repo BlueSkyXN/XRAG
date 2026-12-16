@@ -32,6 +32,86 @@ DIMENSION = 64
 K = 5
 LOOPBACK = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
+# 保留 examples/route-eval/suite.json（2026-12-16.2）作为历史对照，不原地覆写。
+# 任何判分口径或答案解释修订都以新修订号和受影响题号清单显式记录，禁止跨两套判分器直接宣称代码收益。
+BASE_SUITE_REVISION = '2026-12-16.2'
+SCORER_REVISION = '2026-12-16.3'
+SCORER_CHANGES = {
+    'relation-05': (
+        '最终实体仅保留终点组件（组件B，排除中间跳网关G2）；'
+        '分别评最终实体、最后一条边出处（graph/topology.md）、'
+        '完整路径出处（graph/sites.md + graph/topology.md）及路径每一跳出处；'
+        '文本路线出处召回按完整路径出处计算。'
+    ),
+    'count-04': (
+        '零值计数不再放宽单位检查（0 chunks != 0 files）；'
+        '统计计分同时核对数值、单位、accuracy=exact、calculation_complete=true、scope 与 execution_partial=false；'
+        'keyword_then_tree 仅在精确、完整、非部分执行的零块前提下显式换算为 0 files。'
+    ),
+    'code-06': (
+        '多目标检索明确区分至少命中一个（hit）、每题目标召回（recall，2 选 1 为 0.5）、'
+        '全部目标齐备（all_hit）、文件命中（file_hit/file_recall）与倒数排名（rr）；'
+        '原文正则命中核对目标行与字符跨度重合。'
+    ),
+    'condition-01': '集合计分记录交集、翻页状态（next_cursor）、截断与比较口径；存在下一页、截断或非完整枚举时 exact 为 False。',
+    'condition-02': '集合计分记录交集、翻页状态（next_cursor）、截断与比较口径；存在下一页、截断或非完整枚举时 exact 为 False。',
+    'condition-03': '集合计分记录交集、翻页状态（next_cursor）、截断与比较口径；存在下一页、截断或非完整枚举时 exact 为 False。',
+    'condition-04': '集合计分记录交集、翻页状态（next_cursor）、截断与比较口径；存在下一页、截断或非完整枚举时 exact 为 False。',
+    'condition-05': '集合计分记录交集、翻页状态（next_cursor）、截断与比较口径；存在下一页、截断或非完整枚举时 exact 为 False。',
+}
+AFFECTED_CASE_IDS = sorted(SCORER_CHANGES)
+SCORER_NOTES = [
+    '原始题集 examples/route-eval/suite.json（2026-12-16.2）保持不变，供历史对照；本修订仅通过显式评分修订号 2026-12-16.3 叠加。',
+    '报错条目保留在端到端指标分母中并计 0 分；若存在报错，summarize 另行报告 metrics_supported（仅非报错子集）。',
+    'absent 区分 confirmed_zero、no_candidates、candidates_returned、request_failed；version 区分历史回读 ok 与 local SCOPE_CHANGED 失效处理 invalidation_ok。',
+]
+
+# 在不改动 2026-12-16.2 原始题集文件的前提下，补充多跳关系每跳与完整路径出处标准。
+RUBRIC_OVERRIDES = {
+    'relation-04': {
+        'last_edge_files': ['graph/topology.md'],
+        'path_files': ['graph/topology.md'],
+        'hop_files': [
+            {'hop': 1, 'relation': '使用', 'files': ['graph/topology.md']},
+            {'hop': 2, 'relation': '依赖', 'files': ['graph/topology.md']},
+        ],
+    },
+    'relation-05': {
+        'last_edge_files': ['graph/topology.md'],
+        'path_files': ['graph/sites.md', 'graph/topology.md'],
+        'hop_files': [
+            {'hop': 1, 'relation': '部署于', 'files': ['graph/sites.md']},
+            {'hop': 2, 'relation': '使用', 'files': ['graph/topology.md']},
+        ],
+    },
+}
+
+
+def scorer_metadata(suite_revision: str = BASE_SUITE_REVISION) -> dict:
+    return {
+        'revision': SCORER_REVISION,
+        'base_suite_revision': suite_revision,
+        'affected_cases': list(AFFECTED_CASE_IDS),
+        'changes': dict(SCORER_CHANGES),
+        'notes': list(SCORER_NOTES),
+    }
+
+
+def case_rubric(case: dict) -> dict:
+    """解析单题的评判标准，不修改原始 2026-12-16.2 题集对象。"""
+    ov = RUBRIC_OVERRIDES.get(case.get('id', ''), {})
+    if case.get('type') == 'relation':
+        default_files = list(case.get('answer_files', []))
+        graph_rel = ((case.get('plan') or {}).get('graph') or {}).get('relation')
+        return {
+            'answer_entities': list(case.get('answer_entities', [])),
+            'last_edge_files': list(ov.get('last_edge_files', default_files)),
+            'path_files': list(ov.get('path_files', default_files)),
+            'hop_files': [dict(h, files=list(h['files'])) for h in ov.get('hop_files', [{'hop': 1, 'relation': graph_rel, 'files': default_files}])],
+        }
+    return {}
+
+
 # ---------- corpus ----------
 
 TOPICS = ['设备巡检', '日志归档', '网络链路', '存储容量', '告警策略', '采样任务', '电源维护', '固件升级', '报表导出', '权限变更']
@@ -181,21 +261,51 @@ class StdioMCP:
         self.p.wait(timeout=10)
 
 
-# ---------- scoring (pure) ----------
+# ---------- scoring & route interpretation (pure) ----------
+
+def anchor_span(expected: dict) -> dict:
+    """返回锚点在原文件中的行区间与字符跨度（字符偏移按 Unicode code point，与 Go rune 一致）。"""
+    body = (DOCS / expected['path']).read_text(encoding='utf-8')
+    idx = body.find(expected['anchor'])
+    if idx < 0:
+        raise ValueError(f"anchor not found: {expected}")
+    end = idx + len(expected['anchor'])
+    line_start = body[:idx].count('\n') + 1
+    line_end = body[:end].count('\n') + 1
+    return {
+        'char_start': idx,
+        'char_end': end,
+        'line_start': line_start,
+        'line_end': line_end,
+        'text': expected['anchor'],
+        'body': body,
+    }
+
 
 def anchor_line(expected: dict) -> int:
     """锚点句在原文件中的行号（从 1 开始，含 front matter），与 grep 返回的 line_start 一致。"""
-    for n, line in enumerate((DOCS / expected['path']).read_text(encoding='utf-8').splitlines(), 1):
-        if expected['anchor'] in line:
-            return n
-    raise ValueError(f"anchor not found: {expected}")
+    return anchor_span(expected)['line_start']
 
 
 def item_matches(item: dict, expected: dict, prefix: str) -> bool:
     if item.get('path') != prefix + expected['path']:
         return False
     if item.get('kind') == 'match':
-        return item.get('line_start') == anchor_line(expected)
+        span = anchor_span(expected)
+        line_start = item.get('line_start')
+        line_end = item.get('line_end') or line_start
+        if line_start is None or line_end < span['line_start'] or line_start > span['line_end']:
+            return False
+        cs, ce = item.get('char_start'), item.get('char_end')
+        if cs is not None and ce is not None:
+            if ce <= cs or cs >= span['char_end'] or ce <= span['char_start']:
+                return False
+            if item.get('text') and span['body'][cs:ce] != item['text']:
+                return False
+            return True
+        if item.get('text'):
+            return item['text'] in expected['anchor']
+        return True
     return expected['anchor'] in (item.get('text') or '')
 
 
@@ -207,17 +317,323 @@ def retrieval_scores(items: list[dict], expected: list[dict], prefix: str, k: in
         if ranks:
             found += 1
             rr = max(rr, 1 / (ranks[0] + 1))
-    files = {prefix + e['path'] for e in expected}
-    return {'hit': found > 0, 'recall': found / len(expected), 'rr': rr, 'file_hit': any(it.get('path') in files for it in top)}
+    expected_files = {prefix + e['path'] for e in expected}
+    top_files = {it.get('path') for it in top if it.get('path')}
+    matched_files = expected_files & top_files
+    return {
+        'hit': found > 0,
+        'all_hit': bool(expected) and found == len(expected),
+        'recall': found / len(expected) if expected else 0.0,
+        'rr': rr,
+        'file_hit': bool(matched_files),
+        'file_recall': len(matched_files) / len(expected_files) if expected_files else 0.0,
+        'matched_targets': found,
+        'expected_targets': len(expected),
+    }
 
 
-def set_scores(found: set, answer: set) -> dict:
+def set_scores(found: set, answer: set, *, has_next_page: bool = False, complete: bool = True) -> dict:
     hit = len(found & answer)
-    return {'precision': hit / len(found) if found else (1.0 if not answer else 0.0), 'recall': hit / len(answer) if answer else (1.0 if not found else 0.0), 'exact': found == answer}
+    is_complete = bool(complete) and not bool(has_next_page)
+    return {
+        'intersection': hit,
+        'precision': hit / len(found) if found else (1.0 if not answer else 0.0),
+        'recall': hit / len(answer) if answer else (1.0 if not found else 0.0),
+        'exact': found == answer and is_complete,
+    }
 
 
 def strip(paths, prefix: str) -> set:
-    return {p[len(prefix):] if p.startswith(prefix) else p for p in paths}
+    return {p[len(prefix):] if p.startswith(prefix) else p for p in paths if p}
+
+
+def trace_graph_items(g: dict, items: list[dict]) -> dict:
+    """从图查询返回的 items 重建目标实体、最后一条边出处引用、完整路径引用及逐跳引用。"""
+    tool = g['tool']
+    if tool == 'graph_path':
+        entities: set[str] = set()
+        all_refs: list[str] = []
+        last_edge_refs: list[str] = []
+        hop_records: dict[int, dict] = {}
+        for it in items:
+            refs = list(it.get('support_refs', []))
+            all_refs.extend(refs)
+            edges = it.get('edges', [])
+            grouped: list[dict] = []
+            for e in edges:
+                entities |= {e.get('from'), e.get('to')} - {g.get('from_id'), g.get('to_id')}
+                key = (e.get('from'), e.get('to'), e.get('relation'))
+                if grouped and grouped[-1]['key'] == key:
+                    if e.get('path'):
+                        grouped[-1]['paths'].add(e['path'])
+                else:
+                    grouped.append({'key': key, 'relation': e.get('relation'), 'paths': {e['path']} if e.get('path') else set()})
+            for idx, grp in enumerate(grouped, 1):
+                rec = hop_records.setdefault(idx, {'relations': set(), 'refs': [], 'edge_paths': set()})
+                if grp['relation']:
+                    rec['relations'].add(grp['relation'])
+                rec['edge_paths'] |= grp['paths']
+                rec['refs'].extend(refs)
+            if grouped:
+                last_edge_refs.extend(refs)
+            else:
+                last_edge_refs.extend(refs)
+        return {
+            'entities': sorted(x for x in entities if x),
+            'all_refs': list(dict.fromkeys(all_refs)),
+            'last_edge_refs': list(dict.fromkeys(last_edge_refs)),
+            'hop_records': hop_records,
+            'is_path': True,
+        }
+
+    seed = g.get('name') or g.get('entity_id')
+    direction = g.get('direction', 'both')
+    max_hops = g.get('hops', 2)
+    want_rel = g.get('relation')
+    frontier: list[tuple[list[str], list[dict]]] = [([seed], [])] if seed else []
+    matched_paths: list[tuple[list[str], list[dict]]] = []
+    for _depth in range(max_hops):
+        nxt_frontier: list[tuple[list[str], list[dict]]] = []
+        for nodes, path_edges in frontier:
+            curr = nodes[-1]
+            for it in items:
+                u, v = it.get('from'), it.get('to')
+                nxt = None
+                if direction in ('out', 'both') and u == curr and v and v not in nodes:
+                    nxt = v
+                elif direction in ('in', 'both') and v == curr and u and u not in nodes:
+                    nxt = u
+                if nxt is None:
+                    continue
+                new_nodes = nodes + [nxt]
+                new_edges = path_edges + [it]
+                if want_rel:
+                    if it.get('relation') == want_rel:
+                        matched_paths.append((new_nodes, new_edges))
+                else:
+                    matched_paths.append((new_nodes, new_edges))
+                nxt_frontier.append((new_nodes, new_edges))
+        frontier = nxt_frontier
+
+    entities = {nodes[-1] for nodes, _ in matched_paths if len(nodes) > 1}
+    all_refs = []
+    last_edge_refs = []
+    hop_records = {}
+    for _nodes, path_edges in matched_paths:
+        last_edge_refs.extend(path_edges[-1].get('support_refs', []))
+        for idx, edge_item in enumerate(path_edges, 1):
+            er = list(edge_item.get('support_refs', []))
+            all_refs.extend(er)
+            rec = hop_records.setdefault(idx, {'relations': set(), 'refs': [], 'edge_paths': set()})
+            if edge_item.get('relation'):
+                rec['relations'].add(edge_item['relation'])
+            rec['refs'].extend(er)
+    return {
+        'entities': sorted(x for x in entities if x),
+        'all_refs': list(dict.fromkeys(all_refs)),
+        'last_edge_refs': list(dict.fromkeys(last_edge_refs)),
+        'hop_records': hop_records,
+        'is_path': False,
+    }
+
+
+def resolve_graph_provenance(traced: dict, ref_to_path: dict[str, str], prefix: str) -> dict:
+    """结合 files_read 解析后的 ref->path 映射，产出最终实体、末边出处、完整路径出处和逐跳出处。"""
+    def files_from_refs(refs: list[str]) -> list[str]:
+        return sorted(strip({ref_to_path[ref] for ref in refs if ref in ref_to_path and ref_to_path[ref]}, prefix))
+
+    path_evidence = files_from_refs(traced['all_refs'])
+    path_evidence_set = set(path_evidence)
+    hop_evidence = []
+    for hop_idx, rec in sorted(traced['hop_records'].items()):
+        if traced['is_path'] and rec['edge_paths']:
+            edge_files = strip(rec['edge_paths'], prefix)
+            # 只计通过 files_read 实际核实过的出处文件
+            files = sorted(edge_files & path_evidence_set) if path_evidence_set else sorted(edge_files)
+        else:
+            files = files_from_refs(rec['refs'])
+        hop_evidence.append({'hop': hop_idx, 'relations': sorted(rec['relations']), 'evidence': files})
+    if traced['is_path'] and hop_evidence:
+        last_edge_evidence = list(hop_evidence[-1]['evidence'])
+    else:
+        last_edge_evidence = files_from_refs(traced['last_edge_refs'])
+    return {
+        'entities': list(traced['entities']),
+        'evidence': path_evidence,
+        'path_evidence': path_evidence,
+        'last_edge_evidence': last_edge_evidence,
+        'hop_evidence': hop_evidence,
+    }
+
+
+def derive_count_then_tree(k2_step: dict, tree_step: dict | None = None) -> dict:
+    """从 search_keyword(save_scope=required) + files_tree 链提取计数、单位与元数据。"""
+    if tree_step is not None and 'body' in tree_step:
+        tb = tree_step['body']
+        total = dict(tb.get('total') or {})
+        cov = dict(tb.get('coverage') or {})
+        return {'answer': total.get('value'), 'unit': total.get('unit'), 'total': total, 'coverage': cov}
+    if tree_step is None and 'body' in k2_step:
+        kb = k2_step['body']
+        kt = dict(kb.get('total') or {})
+        kc = dict(kb.get('coverage') or {})
+        # 只有在严格精确、计算完整且无部分执行的 0 chunks 前提下，才可显式换算为 0 files。
+        if (
+            not kb.get('handle')
+            and kt.get('value') == 0
+            and kt.get('unit') == 'chunks'
+            and kt.get('accuracy') == 'exact'
+            and kt.get('calculation_complete') is True
+            and not kc.get('execution_partial')
+        ):
+            derived_total = {**kt, 'unit': 'files', 'derived_from': 'zero_chunks'}
+            return {'answer': 0, 'unit': 'files', 'total': derived_total, 'coverage': kc}
+        return {'answer': None, 'unit': None, 'total': kt, 'coverage': kc}
+    return {'answer': None, 'unit': None, 'total': None, 'coverage': None}
+
+
+def score_count(route: dict, expected_count: dict) -> dict:
+    """核对统计数值、单位（零值同样严格检查单位）、准确性、完整性、范围和执行状态。"""
+    err = route.get('error')
+    answer = route.get('answer')
+    unit = route.get('unit')
+    total = route.get('total') or {}
+    cov = route.get('coverage') or {}
+    want_val = expected_count['value']
+    want_unit = expected_count['unit']
+    want_scope = expected_count.get('scope', 'corpus')
+    value_ok = answer == want_val
+    unit_ok = unit == want_unit
+    accuracy = total.get('accuracy')
+    calc_complete = total.get('calculation_complete')
+    scope = total.get('scope')
+    exec_partial = bool(cov.get('execution_partial'))
+    meta_ok = (
+        accuracy == 'exact'
+        and calc_complete is True
+        and scope == want_scope
+        and not exec_partial
+    )
+    return {
+        'answer': answer,
+        'unit': unit,
+        'value_ok': value_ok,
+        'unit_ok': unit_ok,
+        'accuracy': accuracy,
+        'calculation_complete': calc_complete,
+        'scope': scope,
+        'execution_partial': exec_partial,
+        'count_ok': (not err) and value_ok and unit_ok and meta_ok,
+    }
+
+
+def score_condition(route: dict, answer_files: list[str], prefix: str) -> dict:
+    """评组合条件集合。明确标注比较口径；有下一页、截断或非完整枚举时不得给 exact=True。"""
+    if route.get('error') or 'items' not in route:
+        return {
+            'intersection': 0,
+            'precision': 0.0,
+            'recall': 0.0,
+            'exact': False,
+            'has_next_page': False,
+            'display_truncated': False,
+            'complete_enumeration': False,
+            'comparison_scope': 'error',
+            'actual_files': [],
+        }
+    cov = route.get('coverage') or {}
+    total = route.get('total') or {}
+    has_next_page = bool(route.get('next_cursor'))
+    display_truncated = bool(cov.get('display_truncated'))
+    cache_complete = route.get('cache_complete')
+    exec_partial = bool(cov.get('execution_partial'))
+    total_complete = total.get('calculation_complete')
+    scope_basis = cov.get('scope_basis') or total.get('scope')
+    if has_next_page or display_truncated or cache_complete is False or exec_partial:
+        comparison_scope = 'current_page'
+        complete_enumeration = False
+    elif total_complete is False or scope_basis == 'candidate':
+        comparison_scope = 'top_k'
+        complete_enumeration = False
+    else:
+        comparison_scope = 'complete_enumeration'
+        complete_enumeration = True
+    found = strip({i.get('path') for i in route.get('items', []) if i.get('path')}, prefix)
+    ss = set_scores(found, set(answer_files), has_next_page=has_next_page, complete=complete_enumeration)
+    return {
+        **ss,
+        'has_next_page': has_next_page,
+        'display_truncated': display_truncated,
+        'complete_enumeration': complete_enumeration,
+        'comparison_scope': comparison_scope,
+        'actual_files': sorted(found),
+    }
+
+
+def score_relation_graph(route: dict, case: dict) -> dict:
+    rubric = case_rubric(case)
+    want_entities = set(rubric['answer_entities'])
+    want_last = set(rubric['last_edge_files'])
+    want_path = set(rubric['path_files'])
+    want_hops = rubric['hop_files']
+    if route.get('error'):
+        hop_scores = [
+            {'hop': h['hop'], 'relation': h.get('relation'), 'intersection': 0, 'precision': 0.0, 'recall': 0.0, 'exact': False}
+            for h in want_hops
+        ]
+        return {
+            'intersection': 0,
+            'precision': 0.0,
+            'recall': 0.0,
+            'exact': False,
+            'entities': [],
+            'evidence': {'intersection': 0, 'precision': 0.0, 'recall': 0.0, 'exact': False},
+            'last_edge_evidence': {'intersection': 0, 'precision': 0.0, 'recall': 0.0, 'exact': False},
+            'hop_evidence': hop_scores,
+            'hops_exact': False,
+        }
+    entities = set(route.get('entities', []))
+    path_ev = set(route.get('path_evidence', route.get('evidence', [])))
+    last_ev = set(route.get('last_edge_evidence', route.get('evidence', [])))
+    by_hop = {h['hop']: set(h.get('evidence', [])) for h in route.get('hop_evidence', [])}
+    hop_scores = []
+    for h in want_hops:
+        found_hop = by_hop.get(h['hop'], set())
+        hs = set_scores(found_hop, set(h['files']))
+        hop_scores.append({'hop': h['hop'], 'relation': h.get('relation'), 'actual_files': sorted(found_hop), **hs})
+    return {
+        **set_scores(entities, want_entities),
+        'entities': sorted(entities),
+        'evidence': {**set_scores(path_ev, want_path), 'actual_files': sorted(path_ev)},
+        'last_edge_evidence': {**set_scores(last_ev, want_last), 'actual_files': sorted(last_ev)},
+        'hop_evidence': hop_scores,
+        'hops_exact': bool(hop_scores) and all(h['exact'] for h in hop_scores),
+    }
+
+
+def score_version_case(mode: str, step: str, case: dict, call_result: dict, text: str) -> dict:
+    err = call_result.get('error')
+    ok = (not err) and (case['expect_text'] in text)
+    invalidation_ok = mode == 'local' and step in ('read_old_ref', 'search_old_handle') and err == 'SCOPE_CHANGED'
+    if ok:
+        outcome = 'read_ok'
+    elif invalidation_ok:
+        outcome = 'invalidation_handled'
+    elif err in ('MODE_UNSUPPORTED', 'CAPABILITY_UNAVAILABLE'):
+        outcome = 'capability_unsupported'
+    elif err:
+        outcome = 'request_failed'
+    else:
+        outcome = 'text_mismatch'
+    return {
+        'steps': 1,
+        'ms': round(call_result.get('ms', 0), 1),
+        'model_calls': call_result.get('model_calls', 0),
+        'error': err,
+        'ok': ok,
+        'invalidation_ok': invalidation_ok,
+        'outcome': outcome,
+    }
 
 
 # ---------- route execution ----------
@@ -257,8 +673,26 @@ class Runner:
         out = self.chain([r])
         if 'body' in r:
             b = r['body']
-            out.update(items=[{'path': it.get('path'), 'text': it.get('text', ''), 'kb': it.get('kb'), 'ref': it.get('ref'), 'kind': it.get('kind'), 'line_start': it.get('line_start')} for it in b.get('items', [])],
-                       total=b.get('total'), returned=b.get('returned'), cache_complete=b.get('cache_complete'), handle=b.get('handle'))
+            out.update(
+                items=[{
+                    'path': it.get('path'),
+                    'text': it.get('text', ''),
+                    'kb': it.get('kb'),
+                    'ref': it.get('ref'),
+                    'kind': it.get('kind'),
+                    'line_start': it.get('line_start'),
+                    'line_end': it.get('line_end'),
+                    'char_start': it.get('char_start'),
+                    'char_end': it.get('char_end'),
+                } for it in b.get('items', [])],
+                total=b.get('total'),
+                returned=b.get('returned'),
+                cache_complete=b.get('cache_complete'),
+                handle=b.get('handle'),
+                next_cursor=b.get('next_cursor'),
+                coverage=b.get('coverage'),
+                notes=b.get('notes'),
+            )
         return out
 
     def text_routes(self, case: dict) -> dict:
@@ -292,32 +726,18 @@ class Runner:
         args = {k: v for k, v in g.items() if k not in ('tool', 'relation')}
         r = self.call(g['tool'], args)
         steps = [r]
-        entities, refs = set(), []
-        if 'body' in r:
-            seed = g.get('name') or g.get('from_id')
-            for it in r['body'].get('items', []):
-                if g['tool'] == 'graph_path':
-                    for e in it.get('edges', []):
-                        entities |= {e.get('from'), e.get('to')} - {g['from_id'], g['to_id']}
-                else:
-                    # 只用符合指定关系类型的条目，答案和出处都来自它本身。
-                    if g.get('relation') and it.get('relation') != g['relation']:
-                        continue
-                    if g['direction'] == 'in':
-                        entities.add(it.get('from'))
-                    elif g['direction'] == 'out':
-                        entities.add(it.get('to'))
-                    else:
-                        entities |= {it.get('from'), it.get('to')} - {seed}
-                refs += it.get('support_refs', [])
-        files = set()
-        for ref in dict.fromkeys(refs):
+        items = r['body'].get('items', []) if 'body' in r else []
+        traced = trace_graph_items(g, items)
+        ref_to_path: dict[str, str] = {}
+        for ref in traced['all_refs']:
             rr = self.call('files_read', {'ref': ref})
             steps.append(rr)
             if 'body' in rr:
-                files.add((rr['body'].get('data') or {}).get('path'))
+                path = (rr['body'].get('data') or {}).get('path')
+                if path:
+                    ref_to_path[ref] = path
         out = self.chain(steps)
-        out.update(entities=sorted(x for x in entities if x), evidence=sorted(strip(files, self.prefix)))
+        out.update(resolve_graph_provenance(traced, ref_to_path, self.prefix))
         return out
 
     def count_routes(self, case: dict) -> dict:
@@ -325,18 +745,13 @@ class Runner:
         routes = {}
         k = self.search('search_keyword', {'q': plan['keyword'], 'require_complete': True})
         routes['keyword_total'] = {**k, 'answer': (k.get('total') or {}).get('value'), 'unit': (k.get('total') or {}).get('unit')}
-        k2 = self.call('search_keyword', {'q': plan['keyword'], 'save_scope': 'required', 'limit': 1})
+        k2 = self.call('search_keyword', {'q': plan['keyword'], 'save_scope': 'required', 'require_complete': True, 'limit': 1})
         steps = [k2]
-        answer, unit = None, None
-        if 'body' in k2:
-            if k2['body'].get('handle') and 'files_tree' in self.tools:
-                t = self.call('files_tree', {'within': k2['body']['handle'], 'require_complete': True, 'limit': 1})
-                steps.append(t)
-                if 'body' in t:
-                    answer, unit = t['body']['total'].get('value'), t['body']['total'].get('unit')
-            elif not k2['body'].get('handle') and (k2['body'].get('total') or {}).get('value') == 0:
-                answer, unit = 0, 'files'
-        routes['keyword_then_tree'] = {**self.chain(steps), 'answer': answer, 'unit': unit}
+        tree_step = None
+        if 'body' in k2 and k2['body'].get('handle') and 'files_tree' in self.tools:
+            tree_step = self.call('files_tree', {'within': k2['body']['handle'], 'require_complete': True, 'limit': 1})
+            steps.append(tree_step)
+        routes['keyword_then_tree'] = {**self.chain(steps), **derive_count_then_tree(k2, tree_step)}
         if plan.get('filters') and 'files_tree' in self.tools:
             t = self.search('files_tree', {'filters': plan['filters'], 'require_complete': True})
             routes['tree_filters'] = {**t, 'answer': (t.get('total') or {}).get('value'), 'unit': (t.get('total') or {}).get('unit')}
@@ -351,24 +766,52 @@ def score_case(case: dict, routes: dict, prefix: str) -> dict:
     for name, r in routes.items():
         s = {'steps': r.get('steps', 0), 'ms': round(r.get('ms', 0), 1), 'model_calls': r.get('model_calls', 0), 'error': r.get('error')}
         items = r.get('items', [])
-        if t in ('code', 'fuzzy') and 'items' in r:
-            s.update(retrieval_scores(items, case['expected'], prefix))
+        if t in ('code', 'fuzzy'):
+            if r.get('error') or 'items' not in r:
+                s.update(hit=False, all_hit=False, recall=0.0, rr=0.0, file_hit=False, file_recall=0.0,
+                         matched_targets=0, expected_targets=len(case['expected']), actual_files=[])
+            else:
+                s.update(retrieval_scores(items, case['expected'], prefix))
+                s['actual_files'] = sorted(strip({it.get('path') for it in items[:K] if it.get('path')}, prefix))
         elif t == 'relation':
-            if 'entities' in r:
-                s.update(set_scores(set(r['entities']), set(case['answer_entities'])))
-                s['evidence'] = set_scores(set(r['evidence']), set(case['answer_files']))
-            elif 'items' in r:
-                # 文本路线不给出实体，只看前 K 条里有没有出处文件。
-                s['evidence'] = {'recall': len(strip({i['path'] for i in items[:K]}, prefix) & set(case['answer_files'])) / len(case['answer_files'])}
-        elif t == 'condition' and 'items' in r:
-            s.update(set_scores(strip({i['path'] for i in items}, prefix), set(case['answer_files'])))
-        elif t == 'absent' and 'items' in r:
-            s['empty_ok'] = r.get('returned') == 0 and not r.get('error')
-            s['returned'] = r.get('returned')
+            rubric = case_rubric(case)
+            if name == 'graph' or 'entities' in r:
+                s.update(score_relation_graph(r, case))
+            elif r.get('error') or 'items' not in r:
+                s['evidence'] = {'recall': 0.0, 'actual_files': []}
+            else:
+                # 文本路线不给出实体，按完整路径出处集合计算前 K 条的出处召回。
+                path_files = set(rubric['path_files'])
+                found_files = strip({i.get('path') for i in items[:K] if i.get('path')}, prefix)
+                s['evidence'] = {
+                    'recall': len(found_files & path_files) / len(path_files) if path_files else 1.0,
+                    'actual_files': sorted(found_files),
+                }
+        elif t == 'condition':
+            s.update(score_condition(r, case['answer_files'], prefix))
+        elif t == 'absent':
+            if r.get('error') or 'items' not in r:
+                s.update(empty_ok=False, strict_zero_ok=False, returned=None, outcome='request_failed')
+            else:
+                returned = r.get('returned')
+                total = r.get('total') or {}
+                cov = r.get('coverage') or {}
+                if returned == 0:
+                    confirmed = (
+                        total.get('accuracy') == 'exact'
+                        and total.get('calculation_complete') is True
+                        and not cov.get('execution_partial')
+                    )
+                    s.update(
+                        empty_ok=True,
+                        strict_zero_ok=confirmed,
+                        returned=0,
+                        outcome='confirmed_zero' if confirmed else 'no_candidates',
+                    )
+                else:
+                    s.update(empty_ok=False, strict_zero_ok=False, returned=returned, outcome='candidates_returned')
         elif t == 'count':
-            want = case['expected_count']
-            s['answer'], s['unit'] = r.get('answer'), r.get('unit')
-            s['count_ok'] = r.get('answer') == want['value'] and (want['value'] == 0 or r.get('unit') == want['unit'])
+            s.update(score_count(r, case['expected_count']))
         scores[name] = s
     return scores
 
@@ -404,7 +847,7 @@ def run_mode(mode: str, runner: Runner, suite: dict, apply_change, prefix: str) 
         else:
             r = runner.call('search_keyword', {'q': change['keyword'], 'within': old_handle})
             text = ' '.join(it.get('text', '') for it in r.get('body', {}).get('items', []))
-        cases.append({'id': case['id'], 'type': 'version', 'routes': {step: {'steps': 1, 'ms': round(r['ms'], 1), 'model_calls': r['model_calls'], 'error': r.get('error'), 'ok': case['expect_text'] in text}}})
+        cases.append({'id': case['id'], 'type': 'version', 'routes': {step: score_version_case(mode, step, case, r, text)}})
     return {'tools': sorted(runner.tools), 'cases': cases}
 
 
@@ -439,44 +882,291 @@ def local_checks(runner: Runner) -> dict:
     return {'files_read_path_without_kbs': r.get('error') or 'ok'}
 
 
-# ---------- summary ----------
+# ---------- summary & comparability diff ----------
+
+SUMMARY_METRIC_KEYS = (
+    'hit', 'all_hit', 'file_hit', 'file_recall', 'recall', 'rr',
+    'precision', 'exact', 'hops_exact',
+    'empty_ok', 'strict_zero_ok', 'count_ok', 'ok', 'invalidation_ok',
+)
+
+
+def _extract_metrics(s: dict) -> dict[str, float]:
+    vals: dict[str, float] = {}
+    for key in SUMMARY_METRIC_KEYS:
+        if s.get(key) is not None:
+            vals[key] = float(s[key])
+    for nested, prefix in (('evidence', 'evidence_'), ('last_edge_evidence', 'last_edge_')):
+        sub = s.get(nested)
+        if isinstance(sub, dict):
+            for key in ('precision', 'recall', 'exact'):
+                if sub.get(key) is not None:
+                    vals[prefix + key] = float(sub[key])
+    return vals
+
 
 def summarize(cases: list[dict]) -> dict:
     out = {}
     for c in cases:
         for route, s in c['routes'].items():
-            agg = out.setdefault(c['type'], {}).setdefault(route, {'n': 0, 'errors': 0, 'ms': [], 'model_calls': 0, 'steps': 0, 'metrics': {}})
+            agg = out.setdefault(c['type'], {}).setdefault(route, {
+                'n': 0,
+                'succeeded': 0,
+                'errors': 0,
+                'ms': [],
+                'model_calls': 0,
+                'steps': 0,
+                'metric_sums': {},
+                'supported_sums': {},
+            })
             agg['n'] += 1
-            agg['errors'] += 1 if s.get('error') else 0
+            is_err = bool(s.get('error'))
+            if is_err:
+                agg['errors'] += 1
+            else:
+                agg['succeeded'] += 1
             agg['ms'].append(s.get('ms', 0))
             agg['model_calls'] += s.get('model_calls', 0)
             agg['steps'] += s.get('steps', 0)
-            for key in ('hit', 'file_hit', 'recall', 'rr', 'precision', 'exact', 'empty_ok', 'count_ok', 'ok'):
-                if s.get(key) is not None:
-                    agg['metrics'].setdefault(key, []).append(float(s[key]))
-            for key in ('precision', 'recall'):
-                if s.get('evidence') and key in s['evidence']:
-                    agg['metrics'].setdefault('evidence_' + key, []).append(float(s['evidence'][key]))
+            for mk, mv in _extract_metrics(s).items():
+                agg['metric_sums'][mk] = agg['metric_sums'].get(mk, 0.0) + mv
+                if not is_err:
+                    agg['supported_sums'][mk] = agg['supported_sums'].get(mk, 0.0) + mv
     for routes in out.values():
         for agg in routes.values():
             ms = sorted(agg.pop('ms'))
+            n = agg['n']
+            succ = agg['succeeded']
+            metric_sums = agg.pop('metric_sums')
+            supported_sums = agg.pop('supported_sums')
             agg['p50_ms'] = round(ms[len(ms) // 2], 1) if ms else None
-            agg['steps_avg'] = round(agg.pop('steps') / agg['n'], 2)
-            agg['metrics'] = {k: round(sum(v) / len(v), 3) for k, v in agg['metrics'].items()}
+            agg['steps_avg'] = round(agg.pop('steps') / n, 2) if n else 0.0
+            # 错误留在端到端分母 n 中；若存在报错，另报仅非报错子集的 metrics_supported。
+            agg['metrics'] = {k: round(v / n, 3) for k, v in metric_sums.items()} if n else {}
+            if agg['errors'] > 0:
+                agg['metrics_supported'] = {k: round(supported_sums.get(k, 0.0) / succ, 3) for k in metric_sums} if succ else {}
     return out
 
 
+def _case_expected_label(case: dict | None) -> str:
+    if not case:
+        return ''
+    t = case.get('type')
+    if t in ('code', 'fuzzy'):
+        return ', '.join(f"{e['path']}:{e['anchor'][:18]}" for e in case.get('expected', []))
+    if t == 'relation':
+        rubric = case_rubric(case)
+        return f"entities={rubric['answer_entities']} last={rubric['last_edge_files']} path={rubric['path_files']}"
+    if t == 'condition':
+        return ', '.join(case.get('answer_files', []))
+    if t == 'count':
+        ec = case.get('expected_count', {})
+        return f"{ec.get('value')} {ec.get('unit')}"
+    if t == 'absent':
+        return 'empty'
+    if t == 'version':
+        return f"contains '{case.get('expect_text', '')}'"
+    return ''
+
+
+def _comparable_route_view(s: dict) -> dict:
+    """提取不含耗时抖动与辅助列表的可比核心指标视图。"""
+    if not s:
+        return {}
+    keep = (
+        'error', 'hit', 'all_hit', 'recall', 'rr', 'file_hit', 'file_recall',
+        'precision', 'exact', 'hops_exact', 'empty_ok', 'strict_zero_ok', 'outcome',
+        'count_ok', 'answer', 'unit', 'value_ok', 'unit_ok',
+        'ok', 'invalidation_ok', 'has_next_page', 'comparison_scope', 'complete_enumeration',
+        'entities', 'model_calls', 'steps',
+    )
+    out = {k: s[k] for k in keep if k in s}
+    if isinstance(s.get('evidence'), dict):
+        out['evidence'] = {k: v for k, v in s['evidence'].items() if k in ('precision', 'recall', 'exact')}
+    if isinstance(s.get('last_edge_evidence'), dict):
+        out['last_edge_evidence'] = {k: v for k, v in s['last_edge_evidence'].items() if k in ('precision', 'recall', 'exact')}
+    return out
+
+
+def _actual_evidence_label(s: dict) -> str:
+    if not s:
+        return ''
+    parts = []
+    if s.get('entities'):
+        parts.append(f"entities={s['entities']}")
+    if isinstance(s.get('evidence'), dict) and s['evidence'].get('actual_files') is not None:
+        parts.append(f"files={s['evidence']['actual_files']}")
+    elif s.get('actual_files') is not None:
+        parts.append(f"files={s['actual_files']}")
+    if isinstance(s.get('last_edge_evidence'), dict) and s['last_edge_evidence'].get('actual_files') is not None:
+        parts.append(f"last={s['last_edge_evidence']['actual_files']}")
+    if 'answer' in s and 'unit' in s:
+        parts.append(f"{s['answer']} {s['unit']}")
+    if s.get('error'):
+        parts.append(f"error={s['error']}")
+    return '; '.join(parts)
+
+
+def _dict_shared_equal(a, b) -> bool:
+    if isinstance(a, dict) and isinstance(b, dict):
+        shared = set(a) & set(b)
+        return all(_dict_shared_equal(a[k], b[k]) for k in shared)
+    return a == b
+
+
+def _primary_score(case_type: str, s: dict) -> dict:
+    if not s:
+        return {}
+    if case_type in ('code', 'fuzzy'):
+        keys = ('hit', 'all_hit', 'recall', 'rr', 'file_hit', 'error')
+    elif case_type == 'relation':
+        keys = ('precision', 'recall', 'exact', 'hops_exact', 'entities', 'evidence', 'last_edge_evidence', 'error')
+    elif case_type == 'condition':
+        keys = ('precision', 'recall', 'exact', 'has_next_page', 'comparison_scope', 'error')
+    elif case_type == 'count':
+        keys = ('answer', 'unit', 'count_ok', 'error')
+    elif case_type == 'absent':
+        keys = ('empty_ok', 'strict_zero_ok', 'returned', 'outcome', 'error')
+    elif case_type == 'version':
+        keys = ('ok', 'invalidation_ok', 'outcome', 'error')
+    else:
+        keys = ('error',)
+    view = _comparable_route_view(s)
+    return {k: view[k] for k in keys if k in view}
+
+
+def diff_reports(baseline: dict, candidate: dict, suite: dict | None = None) -> dict:
+    """先校验两份报告的可比性，再输出逐题差异表。"""
+    b_suite = (baseline.get('suite') or {}).get('revision')
+    c_suite = (candidate.get('suite') or {}).get('revision')
+    b_scorer = (baseline.get('scorer') or {}).get('revision') or b_suite
+    c_scorer = (candidate.get('scorer') or {}).get('revision') or c_suite
+    b_env = baseline.get('environment') or {}
+    c_env = candidate.get('environment') or {}
+    checks = {
+        'suite_revision_match': b_suite == c_suite,
+        'scorer_revision_match': b_scorer == c_scorer,
+        'corpus_sha256_match': b_env.get('corpus_sha256') == c_env.get('corpus_sha256'),
+        'seed_match': b_env.get('seed') == c_env.get('seed'),
+        'distractors_match': b_env.get('distractors') == c_env.get('distractors'),
+    }
+    warnings = []
+    if not checks['scorer_revision_match']:
+        warnings.append(f"scorer revision differs ({b_scorer} -> {c_scorer}): do NOT attribute score deltas to code gains")
+    if not checks['suite_revision_match']:
+        warnings.append(f"suite revision differs ({b_suite} -> {c_suite})")
+    if not checks['corpus_sha256_match']:
+        warnings.append('corpus_sha256 differs')
+    if not checks['seed_match'] or not checks['distractors_match']:
+        warnings.append('seed or distractors count differs')
+    comparable = all(checks.values())
+
+    case_lookup = {c['id']: c for c in (suite or {}).get('cases', [])}
+    rows = []
+    unchanged = 0
+    all_modes = sorted(set((baseline.get('modes') or {}).keys()) | set((candidate.get('modes') or {}).keys()))
+    for mode in all_modes:
+        bm = (baseline.get('modes') or {}).get(mode, {})
+        cm = (candidate.get('modes') or {}).get(mode, {})
+        if 'cases' not in bm or 'cases' not in cm:
+            continue
+        b_cases = {c['id']: c for c in bm['cases']}
+        c_cases = {c['id']: c for c in cm['cases']}
+        for cid in sorted(set(b_cases) | set(c_cases)):
+            bc = b_cases.get(cid, {})
+            cc = c_cases.get(cid, {})
+            ctype = cc.get('type') or bc.get('type') or ''
+            b_routes = bc.get('routes', {})
+            c_routes = cc.get('routes', {})
+            for route in sorted(set(b_routes) | set(c_routes)):
+                br = b_routes.get(route)
+                cr = c_routes.get(route)
+                bv = _primary_score(ctype, br or {})
+                cv = _primary_score(ctype, cr or {})
+                shared_keys = set(bv) & set(cv)
+                if br is not None and cr is not None and all(_dict_shared_equal(bv[k], cv[k]) for k in shared_keys):
+                    unchanged += 1
+                    continue
+                if br is None:
+                    change = 'route_added'
+                elif cr is None:
+                    change = 'route_removed'
+                else:
+                    changed_keys = sorted(k for k in shared_keys if not _dict_shared_equal(bv[k], cv[k]))
+                    change = 'changed:' + ','.join(changed_keys)
+                reason = ''
+                if not checks['scorer_revision_match'] and cid in SCORER_CHANGES:
+                    reason = f'scorer {b_scorer}->{c_scorer}: {SCORER_CHANGES[cid]}'
+                elif not checks['scorer_revision_match']:
+                    reason = f'scorer {b_scorer}->{c_scorer}'
+                else:
+                    reason = 'same scorer/corpus behavior delta'
+                rows.append({
+                    'mode': mode,
+                    'case_id': cid,
+                    'type': ctype,
+                    'route': route,
+                    'expected_evidence': _case_expected_label(case_lookup.get(cid)),
+                    'actual_evidence': _actual_evidence_label(cr or {}),
+                    'baseline': bv,
+                    'candidate': cv,
+                    'change': change,
+                    'reason': reason,
+                })
+    return {
+        'comparable_for_code_gain': comparable,
+        'checks': checks,
+        'warnings': warnings,
+        'baseline_meta': {'git_head': b_env.get('git_head'), 'suite_revision': b_suite, 'scorer_revision': b_scorer},
+        'candidate_meta': {'git_head': c_env.get('git_head'), 'suite_revision': c_suite, 'scorer_revision': c_scorer},
+        'unchanged_records': unchanged,
+        'changed_records': len(rows),
+        'rows': rows,
+    }
+
+
+def format_diff_markdown(diff: dict) -> str:
+    b = diff['baseline_meta']
+    c = diff['candidate_meta']
+    lines = [
+        '# 逐题差异表',
+        '',
+        f"- 基线：`{b.get('git_head')}` · suite `{b.get('suite_revision')}` · scorer `{b.get('scorer_revision')}`",
+        f"- 候选：`{c.get('git_head')}` · suite `{c.get('suite_revision')}` · scorer `{c.get('scorer_revision')}`",
+        f"- 可直接用于评价代码收益：`{diff['comparable_for_code_gain']}`（未变记录 {diff['unchanged_records']}，差异记录 {diff['changed_records']}）",
+    ]
+    for w in diff.get('warnings', []):
+        lines.append(f"- 警告：{w}")
+    lines += ['', '| 模式 | 题号 | 路线 | 预期证据 | 实际证据 | 基线结果 | 候选结果 | 变化 | 原因 |', '|---|---|---|---|---|---|---|---|---|']
+    for row in diff['rows']:
+        lines.append(
+            f"| {row['mode']} | {row['case_id']} | {row['route']} | {row['expected_evidence']} | {row.get('actual_evidence', '')} "
+            f"| `{json.dumps(row['baseline'], ensure_ascii=False)}` "
+            f"| `{json.dumps(row['candidate'], ensure_ascii=False)}` "
+            f"| {row['change']} | {row['reason']} |"
+        )
+    return '\n'.join(lines) + '\n'
+
+
 def markdown(report: dict) -> str:
-    lines = [f"# 查询路线对照（{report['suite']['revision']}）", '', report['model_note'], '']
+    scorer = report.get('scorer') or {}
+    lines = [
+        f"# 查询路线对照（题集 {report['suite']['revision']} / 评分 {scorer.get('revision', report['suite']['revision'])}）",
+        '',
+        report['model_note'],
+        '',
+    ]
+    if scorer.get('affected_cases'):
+        lines += [f"评分修订 `{scorer['revision']}`（基于 `{scorer.get('base_suite_revision')}`）影响题号：`{', '.join(scorer['affected_cases'])}`。", '']
     for mode, data in report['modes'].items():
         if 'not_run' in data:
             lines += [f'## {mode}', '', f"未运行：{data['not_run']}", '']
             continue
-        lines += [f'## {mode}', '', '| 题型 | 路线 | 题数 | 指标 | 平均步数 | 模型调用 | 报错 | p50 毫秒 |', '|---|---|---|---|---|---|---|---|']
+        lines += [f'## {mode}', '', '| 题型 | 路线 | 题数 | 成功/报错 | 指标 | 平均步数 | 模型调用 | p50 毫秒 |', '|---|---|---|---|---|---|---|---|']
         for t, routes in data['summary'].items():
             for route, a in routes.items():
                 m = '，'.join(f'{k}={v}' for k, v in a['metrics'].items())
-                lines.append(f"| {t} | {route} | {a['n']} | {m} | {a['steps_avg']} | {a['model_calls']} | {a['errors']} | {a['p50_ms']} |")
+                lines.append(f"| {t} | {route} | {a['n']} | {a['succeeded']}/{a['errors']} | {m} | {a['steps_avg']} | {a['model_calls']} | {a['p50_ms']} |")
         if data.get('note'):
             lines += ['', data['note']]
         if data.get('checks'):
@@ -503,8 +1193,22 @@ def main() -> int:
     parser.add_argument('--seed', type=int, default=20261216)
     parser.add_argument('--report', type=Path, default=ROOT / 'checks/route-eval.json')
     parser.add_argument('--summary', type=Path, default=ROOT / 'checks/route-eval.md')
+    parser.add_argument('--diff', nargs=2, metavar=('BASELINE', 'CANDIDATE'), type=Path, help='仅比较两份已有报告并生成逐题差异表，不构建服务')
+    parser.add_argument('--diff-out', type=Path, help='逐题差异表 Markdown 输出路径（默认打印到 stdout）')
     args = parser.parse_args()
     suite = json.loads(SUITE.read_text(encoding='utf-8'))
+    if args.diff:
+        baseline = json.loads(args.diff[0].read_text(encoding='utf-8'))
+        candidate = json.loads(args.diff[1].read_text(encoding='utf-8'))
+        diff = diff_reports(baseline, candidate, suite)
+        md = format_diff_markdown(diff)
+        if args.diff_out:
+            args.diff_out.parent.mkdir(parents=True, exist_ok=True)
+            args.diff_out.write_text(md, encoding='utf-8')
+            print(json.dumps({'diff_out': str(args.diff_out), 'comparable_for_code_gain': diff['comparable_for_code_gain'], 'changed_records': diff['changed_records']}, ensure_ascii=False))
+        else:
+            print(md)
+        return 0
     models = MockModels()
     procs = []
     with tempfile.TemporaryDirectory(prefix='xrag-route-eval-') as tmp:
@@ -515,9 +1219,14 @@ def main() -> int:
             sh(['go', 'build', '-o', bins / 'xrag', './cmd/xrag'], cwd=ROOT)
             corpus = tmp / 'corpus'
             materialize(corpus, args.distractors, args.seed, suite['forbidden_in_distractors'])
-            report = {'suite': {'name': suite['name'], 'revision': suite['revision'], 'cases': len(suite['cases'])},
-                      'environment': {'platform': platform.platform(), 'git_head': sh(['git', 'rev-parse', 'HEAD'], cwd=ROOT).strip(), 'distractors': args.distractors, 'seed': args.seed, 'corpus_sha256': corpus_hash(corpus)},
-                      'model_note': '语义与重排为本机模拟（字符二元组哈希向量、二元组重合度），数值只说明流程与调用次数，不代表真实语义质量。', 'modes': {}}
+            report = {
+                'suite': {'name': suite['name'], 'revision': suite['revision'], 'cases': len(suite['cases'])},
+                'scorer': scorer_metadata(suite['revision']),
+                'execution_params': {'k': K, 'search_limit': 10, 'per_file': 'default', 'max_chars': 'default', 'distractors': args.distractors, 'seed': args.seed},
+                'environment': {'platform': platform.platform(), 'git_head': sh(['git', 'rev-parse', 'HEAD'], cwd=ROOT).strip(), 'distractors': args.distractors, 'seed': args.seed, 'corpus_sha256': corpus_hash(corpus)},
+                'model_note': '语义与重排为本机模拟（字符二元组哈希向量、二元组重合度），数值只说明流程与调用次数，不代表真实语义质量。',
+                'modes': {},
+            }
 
             # server
             data, cfg = tmp / 'data', tmp / 'client.json'
