@@ -150,19 +150,6 @@ func (e *Engine) lazyPage(ctx context.Context, d resultData, offset, limit, maxC
 	return r, nil
 }
 
-func scopeMembers(h scopeData) int {
-	if h.Files {
-		return len(h.Refs)
-	}
-	return len(h.IDs)
-}
-func scopeUnit(h scopeData) string {
-	if h.Files {
-		return "files"
-	}
-	return "chunks"
-}
-
 // NativeIndexSelector lets a repository select operations with faithful backend
 // pushdown. Unsupported filter combinations keep the shared metadata path.
 type NativeIndexSelector interface{ CanSelectIndex(string, Request) bool }

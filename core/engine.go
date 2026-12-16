@@ -178,6 +178,7 @@ func (e *Engine) Run(ctx context.Context, action string, q Request, owner string
 	resp.Coverage = Coverage{Consistency: consistency(e.Mode), ScopeBasis: "corpus"}
 	allowed := map[string]bool{}
 	basis := "corpus"
+	withinWholeFiles := false
 	if q.Within != "" {
 		c, er := e.load(ctx, q.Within, "handle", owner, q.Kbs)
 		if er != nil {
@@ -187,6 +188,7 @@ func (e *Engine) Run(ctx context.Context, action string, q Request, owner string
 		if er = json.Unmarshal(c.Data, &h); er != nil {
 			return resp, er
 		}
+		withinWholeFiles = scopeIsWholeFiles(h)
 		if len(h.Refs) > 0 {
 			ir, ok := e.Repo.(IndexedReader)
 			if !ok {
@@ -200,7 +202,7 @@ func (e *Engine) Run(ctx context.Context, action string, q Request, owner string
 			if er != nil {
 				return resp, er
 			}
-			if h.Files {
+			if withinWholeFiles {
 				for _, d := range h.View.Documents {
 					for _, ch := range d.Chunks {
 						h.IDs = append(h.IDs, ch.ID)
@@ -221,12 +223,23 @@ func (e *Engine) Run(ctx context.Context, action string, q Request, owner string
 			allowed[id] = true
 		}
 	}
+	type fileGroup struct {
+		doc         Document
+		totalChunks int
+		chunkIDs    []string
+	}
 	chunks := map[string]Chunk{}
-	files := map[string]Document{}
+	files := map[string]*fileGroup{}
 	allKB := map[string]bool{}
 	for _, d := range view.Documents {
 		allKB[d.KB] = true
-		files[d.KB+":"+d.Path] = d
+		fkey := docIdentityKey(d)
+		fg, ok := files[fkey]
+		if !ok {
+			fg = &fileGroup{doc: d}
+			files[fkey] = fg
+		}
+		fg.totalChunks += len(d.Chunks)
 		for _, c := range d.Chunks {
 			if q.Within != "" && !allowed[c.ID] {
 				continue
@@ -244,6 +257,7 @@ func (e *Engine) Run(ctx context.Context, action string, q Request, owner string
 			}
 			if matches {
 				chunks[c.ID] = c
+				fg.chunkIDs = append(fg.chunkIDs, c.ID)
 			}
 		}
 	}
@@ -270,6 +284,8 @@ func (e *Engine) Run(ctx context.Context, action string, q Request, owner string
 	items := []Item{}
 	unit := "chunks"
 	complete := true
+	treeWholeFiles := false
+	matchedFileKeys := map[string]bool{}
 	trace := []Step{{Stage: "published_view", Count: len(chunks), Note: "file editions selected before retrieval"}}
 	if view.Compact {
 		resp.Strategy["execution"] = "metadata_projection_then_page_hydration"
@@ -307,25 +323,26 @@ func (e *Engine) Run(ctx context.Context, action string, q Request, owner string
 		return resp, nil
 	case "files.tree":
 		unit = "files"
-		keys := []string{}
+		keys := make([]string, 0, len(files))
 		for k := range files {
 			keys = append(keys, k)
 		}
 		sort.Strings(keys)
+		allComplete := (q.Within == "" || withinWholeFiles) && e.Mode != "direct"
 		for _, k := range keys {
-			d := files[k]
-			ids := []string{}
-			for _, c := range d.Chunks {
-				if _, ok := chunks[c.ID]; ok {
-					ids = append(ids, c.ID)
-				}
-			}
-			if len(ids) == 0 {
+			fg := files[k]
+			if len(fg.chunkIDs) == 0 {
 				continue
 			}
-			selected = append(selected, ids...)
+			if len(fg.chunkIDs) != fg.totalChunks {
+				allComplete = false
+			}
+			matchedFileKeys[k] = true
+			d := fg.doc
+			selected = append(selected, fg.chunkIDs...)
 			items = append(items, Item{Kind: "file", KB: d.KB, Path: d.Path, Edition: d.Edition, FileHash: d.FileHash, Title: d.Title, Fields: d.Fields, Ref: EncodeRef(Ref{Origin: view.Origin, KB: d.KB, Path: d.Path, Edition: d.Edition, FileHash: d.FileHash})})
 		}
+		treeWholeFiles = len(items) > 0 && allComplete
 	case "files.grep":
 		pattern := q.Pattern
 		if pattern == "" {
@@ -675,18 +692,39 @@ func (e *Engine) Run(ctx context.Context, action string, q Request, owner string
 			items[i].Ref = EncodeRef(Ref{Origin: view.Origin, ResultID: resultID, Index: i})
 		}
 	}
-	if q.SaveScope != "none" && len(selected) > 0 {
-		if len(selected) > e.capacity() {
+	handleCount := len(selected)
+	if treeWholeFiles {
+		handleCount = len(items)
+	}
+	if q.SaveScope != "none" && handleCount > 0 {
+		if handleCount > e.capacity() {
 			if q.SaveScope == "required" {
 				return resp, Err("HANDLE_TOO_LARGE", "scope exceeds saved member limit", 422)
 			}
 		} else {
-			h := scopeData{View: view, IDs: selected, Basis: cls.HandleBasis}
-			if view.Compact {
-				h.View = View{}
-				for _, id := range selected {
-					if c, ok := chunks[id]; ok {
-						h.Refs = append(h.Refs, Ref{Origin: view.Origin, KB: c.KB, Path: c.Path, Edition: c.Edition, FileHash: c.FileHash, ChunkID: c.ID})
+			var h scopeData
+			if treeWholeFiles {
+				if view.Compact {
+					refs := make([]Ref, 0, len(items))
+					for _, it := range items {
+						r, er := DecodeRef(it.Ref)
+						if er != nil {
+							return resp, er
+						}
+						refs = append(refs, r)
+					}
+					h = scopeData{Refs: refs, Basis: cls.HandleBasis, Files: true}
+				} else {
+					h = scopeData{View: filterViewDocs(view, matchedFileKeys), IDs: selected, Basis: cls.HandleBasis, Files: true}
+				}
+			} else {
+				h = scopeData{View: view, IDs: selected, Basis: cls.HandleBasis}
+				if view.Compact {
+					h.View = View{}
+					for _, id := range selected {
+						if c, ok := chunks[id]; ok {
+							h.Refs = append(h.Refs, Ref{Origin: view.Origin, KB: c.KB, Path: c.Path, Edition: c.Edition, FileHash: c.FileHash, ChunkID: c.ID})
+						}
 					}
 				}
 			}

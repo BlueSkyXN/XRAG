@@ -27,3 +27,87 @@ func classifyScope(action, upstreamBasis string, complete, approximate, trimmed 
 		Trimmed:     trimmed,
 	}
 }
+
+func docIdentityKey(d Document) string {
+	return d.KB + "\x00" + d.Path + "\x00" + d.Edition + "\x00" + d.FileHash
+}
+
+func refFileIdentityKey(r Ref) string {
+	return r.KB + "\x00" + r.Path + "\x00" + r.Edition + "\x00" + r.FileHash
+}
+
+// scopeIsWholeFiles reports whether h carries explicit, verifiable proof that
+// every member covers a complete file edition rather than a partial chunk subset.
+// Legacy or ambiguous handles without complete-scope proof return false so
+// restoration never widens a restricted chunk scope via file path.
+func scopeIsWholeFiles(h scopeData) bool {
+	if !h.Files {
+		return false
+	}
+	if len(h.Refs) > 0 {
+		for _, r := range h.Refs {
+			if r.ChunkID != "" || r.RangeStart != nil || r.RangeEnd != nil {
+				return false
+			}
+		}
+		return true
+	}
+	if len(h.View.Documents) == 0 || len(h.IDs) == 0 {
+		return false
+	}
+	allowed := make(map[string]bool, len(h.IDs))
+	for _, id := range h.IDs {
+		allowed[id] = true
+	}
+	for _, d := range h.View.Documents {
+		if len(d.Chunks) == 0 {
+			return false
+		}
+		for _, ch := range d.Chunks {
+			if !allowed[ch.ID] {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func scopeMembers(h scopeData) int {
+	if scopeIsWholeFiles(h) {
+		if len(h.Refs) > 0 {
+			seen := make(map[string]bool, len(h.Refs))
+			for _, r := range h.Refs {
+				seen[refFileIdentityKey(r)] = true
+			}
+			return len(seen)
+		}
+		seen := make(map[string]bool, len(h.View.Documents))
+		for _, d := range h.View.Documents {
+			seen[docIdentityKey(d)] = true
+		}
+		return len(seen)
+	}
+	return len(Unique(h.IDs))
+}
+
+func scopeUnit(h scopeData) string {
+	if scopeIsWholeFiles(h) {
+		return "files"
+	}
+	return "chunks"
+}
+
+// filterViewDocs keeps whole Documents (with all of their original Chunks intact)
+// matching the given file identity keys. Preserving each document's complete
+// chunk list is required so downstream allowedSpans and whole-file checks can
+// distinguish a complete file from a partial chunk projection.
+func filterViewDocs(v View, keys map[string]bool) View {
+	out := v
+	out.Documents = nil
+	for _, d := range v.Documents {
+		if keys[docIdentityKey(d)] {
+			out.Documents = append(out.Documents, d)
+		}
+	}
+	return out
+}
