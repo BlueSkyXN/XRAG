@@ -418,5 +418,242 @@ class AbsentVersionSummaryAndDiffTest(unittest.TestCase):
         self.assertIn('keyword_total', md)
 
 
+class _FakeModels:
+    def snapshot(self) -> dict:
+        return {'embedding_requests': 0, 'embedding_inputs': 0, 'rerank_requests': 0}
+
+
+class _FakeMCP:
+    def __init__(self, tools: list[str], handler):
+        self.tools = tools
+        self.handler = handler
+        self.calls: list[tuple[str, dict]] = []
+
+    def rpc(self, method: str, params: dict) -> dict:
+        if method == 'tools/list':
+            return {'result': {'tools': [{'name': name} for name in self.tools]}}
+        if method == 'tools/call':
+            name = params['name']
+            args = params['arguments']
+            self.calls.append((name, args))
+            body, is_error = self.handler(name, args)
+            return {'result': {'isError': is_error, 'content': [{'type': 'text', 'text': json.dumps(body, ensure_ascii=False)}]}}
+        raise AssertionError(f'unexpected rpc method: {method}')
+
+
+def _simulate_grep_items(text: str, pattern: str, path: str = 'codes/test.md') -> list[dict]:
+    """用与 Go files.grep 一致的 FindAllStringIndex 语义在单文本上模拟返回条目。"""
+    items = []
+    for m in re.finditer(pattern, text):
+        lo, hi = m.start(), m.end()
+        if hi == lo:
+            continue
+        line_start = text[:lo].count('\n') + 1
+        line_end = line_start + text[lo:hi].count('\n')
+        items.append({
+            'path': path,
+            'kind': 'match',
+            'text': text[lo:hi],
+            'line_start': line_start,
+            'line_end': line_end,
+            'char_start': lo,
+            'char_end': hi,
+            'ref': f'ref:{path}:{lo}:{hi}',
+        })
+    return items
+
+
+class C1CodeVariantTest(unittest.TestCase):
+    def test_extract_and_select_c1_target_codes(self):
+        # 正例：独立编号（半角、全角、带连字符、紧贴中文）
+        self.assertEqual(['E203'], r.extract_code_identifiers('错误码E203表示队列已满'))
+        self.assertEqual(['Ｅ２０３'], r.extract_code_identifiers('扫描件：Ｅ２０３出现时'))
+        self.assertEqual(['E-417', 'CTR-77'], r.extract_code_identifiers('检查 E-417 与 CTR-77'))
+        # 反例：纯数字、纯字母、版本号、下划线复合词、过短实体名
+        self.assertEqual([], r.extract_code_identifiers('报表时间对不上，差了 8 小时'))
+        self.assertEqual([], r.extract_code_identifiers('2025 年 VSU 和 ABC 整改'))
+        self.assertEqual([], r.extract_code_identifiers('版本 v1.2.3 与 foo_E203 不应拆分'))
+        self.assertEqual([], r.extract_code_identifiers('网关G1 部署在 站点S2'))
+
+        # 在 34 题套件上只选中单编号题（code-01..06、absent-01、absent-05）
+        selected = {cid: r.select_c1_target_code(case) for cid, case in BY_ID.items() if case['type'] in ('code', 'fuzzy', 'absent', 'relation', 'condition')}
+        non_empty = {cid: code for cid, code in selected.items() if code}
+        self.assertEqual({
+            'code-01': 'E203', 'code-02': 'E2030', 'code-03': 'E2031',
+            'code-04': 'E-417', 'code-05': 'E417', 'code-06': 'E203',
+            'absent-01': 'E9999', 'absent-05': 'QX-0000',
+        }, non_empty)
+        # 反例：多词合取查询含编号也不得丢弃其他约束词
+        self.assertIsNone(r.select_c1_target_code({'type': 'absent', 'question': 'E203 的出厂日期', 'plan': {'keyword': 'E203 出厂日期'}}))
+
+    def test_bounded_pattern_fullwidth_hyphens_repeated_and_adjacent_negatives(self):
+        spec_e203 = r.build_code_variant_spec('E203')
+        self.assertLessEqual(spec_e203['pattern_bytes'], r.C1_GREP_PATTERN_MAX_BYTES)
+
+        sample = '\n'.join([
+            'E203 表示日志写入队列已满。',
+            '全角：Ｅ２０３出现，以及小写ｅ２０３、带短横线 E-203 与 Ｅ－２０３。',
+            '重复连续：E203,E203 E203/E203 Ｅ２０３、Ｅ２０３ (E203) See E203.',
+            '混合边界：E2030,E203,E2031,Ｅ２０３',
+            '负例长编号：E2030 E2031 Ｅ２０３０ XE203 E203A E203_1 PRE_E203 E203-1 E203.1 v1.E203 E203E203 2025-E203',
+        ])
+        raw = _simulate_grep_items(sample, spec_e203['grep_pattern'])
+        res = r.filter_bounded_code_matches(raw, spec_e203)
+
+        kept_texts = [it['text'] for it in res['items']]
+        self.assertEqual([
+            'E203',
+            'Ｅ２０３', 'ｅ２０３', 'E-203', 'Ｅ－２０３',
+            'E203', 'E203', 'E203', 'E203', 'Ｅ２０３', 'Ｅ２０３', 'E203', 'E203',
+            'E203', 'Ｅ２０３',
+        ], kept_texts)
+        self.assertEqual(15, res['kept_matches'])
+        self.assertEqual(14, res['boundary_rejected'])
+        for bad in ('E2030', 'E2031', 'Ｅ２０３０', 'XE203', 'E203A', 'E203_1', 'PRE_E203', 'E203-1', 'E203.1', 'v1.E203', 'E203E203', '2025-E203'):
+            self.assertIn(bad, res['rejected_texts'])
+
+    def test_hyphen_variants_and_homographic_business_code_tradeoff(self):
+        # 正例：E417 找回 E-417、Ｅ－４１７、E–417，且拒绝 E-417-2 与 2025-E-417
+        spec_e417 = r.build_code_variant_spec('E417')
+        text = 'E-417;E417;Ｅ－４１７;E–417;E-417-2;2025-E-417;E--417'
+        res = r.filter_bounded_code_matches(_simulate_grep_items(text, spec_e417['grep_pattern']), spec_e417)
+        self.assertEqual(['E-417', 'E417', 'Ｅ－４１７', 'E–417'], [it['text'] for it in res['items']])
+        self.assertEqual(['E-417-2', '2025-E-417'], res['rejected_texts'])
+
+        # D4 反例：同形但不同业务编号（M-10 硬件模块 vs M10 公制螺栓）
+        # 开启连字符等价时会误召回不同业务编号；关闭 allow_hyphen_variants 可严格区分
+        homograph = '零件 M10 螺栓与模块 M-10 以及全角 Ｍ－１０ 是不同物料。'
+        loose = r.build_code_variant_spec('M-10', allow_hyphen_variants=True)
+        strict_hyphen = r.build_code_variant_spec('M-10', allow_hyphen_variants=False)
+        loose_res = r.filter_bounded_code_matches(_simulate_grep_items(homograph, loose['grep_pattern']), loose)
+        strict_res = r.filter_bounded_code_matches(_simulate_grep_items(homograph, strict_hyphen['grep_pattern']), strict_hyphen)
+        self.assertEqual(['M10', 'M-10', 'Ｍ－１０'], [it['text'] for it in loose_res['items']])
+        self.assertEqual(['M-10', 'Ｍ－１０'], [it['text'] for it in strict_res['items']])
+
+    def test_pattern_byte_cap_and_invalid_inputs_rejected(self):
+        with self.assertRaises(ValueError):
+            r.build_code_variant_spec('2025')
+        with self.assertRaises(ValueError):
+            r.build_code_variant_spec('VSU')
+        with self.assertRaises(ValueError):
+            r.build_code_variant_spec('E203_1')
+        with self.assertRaises(ValueError):
+            r.build_code_variant_spec('A' * 40 + '12345')
+
+    def test_c1_routes_code06_code05_absent_and_pagination(self):
+        err_text = (r.DOCS / 'codes/errors.md').read_text(encoding='utf-8')
+        leg_text = (r.DOCS / 'codes/legacy-scan.md').read_text(encoding='utf-8')
+        c1_text = (r.DOCS / 'cases/c1.md').read_text(encoding='utf-8')
+        corpus_docs = [
+            ('manual/cases/c1.md', c1_text),
+            ('manual/codes/errors.md', err_text),
+            ('manual/codes/legacy-scan.md', leg_text),
+        ]
+
+        pages: dict[str, list[dict]] = {}
+
+        def handler(tool: str, args: dict):
+            if tool == 'files_grep':
+                all_hits = []
+                for p, txt in corpus_docs:
+                    all_hits.extend(_simulate_grep_items(txt, args['pattern'], path=p))
+                # 模拟翻页：每次最多返回 5 条，测试 results_page 续读
+                rid = f'rs_{len(pages) + 1}'
+                pages[rid] = all_hits
+                lim = min(5, args.get('limit', 10))
+                page1 = all_hits[:lim]
+                cur = f'offset:{lim}' if len(all_hits) > lim else ''
+                return {
+                    'result_id': rid,
+                    'items': page1,
+                    'returned': len(page1),
+                    'next_cursor': cur,
+                    'cache_complete': True,
+                    'total': exact_total(len(all_hits), 'matches'),
+                    'coverage': {'execution_partial': False},
+                }, False
+            if tool == 'results_page':
+                all_hits = pages[args['result_id']]
+                off = int(args['cursor'].split(':')[1])
+                lim = min(5, args.get('limit', 10))
+                chunk = all_hits[off:off + lim]
+                cur = f'offset:{off + len(chunk)}' if off + len(chunk) < len(all_hits) else ''
+                return {
+                    'result_id': args['result_id'],
+                    'items': chunk,
+                    'returned': len(chunk),
+                    'next_cursor': cur,
+                    'cache_complete': True,
+                }, False
+            raise AssertionError(f'unexpected tool {tool}')
+
+        mcp = _FakeMCP(['files_grep', 'results_page', 'search_keyword', 'ask'], handler)
+        runner = r.Runner('server', mcp, _FakeModels(), 'manual/', kbs=['demo'], semantic=False)
+
+        # code-06：原 keyword 仅找到 errors.md（recall=0.5），C1 剔除 4 条 E2030/E2031 误匹配并补回 legacy-scan.md
+        c6 = BY_ID['code-06']
+        base_c6 = {
+            'keyword': {
+                'steps': 1, 'ms': 1.0, 'model_calls': 0, 'error': None,
+                'items': [
+                    {'path': 'manual/codes/errors.md', 'text': '## E203\nE203 表示日志写入队列已满', 'line_start': 6, 'line_end': 8},
+                    {'path': 'manual/codes/errors.md', 'text': '## E2030\nE2030 表示远程采集服务握手失败，和 E203 无关。', 'line_start': 9, 'line_end': 11},
+                    {'path': 'manual/cases/c1.md', 'text': '五月又出现一次 E203', 'line_start': 7, 'line_end': 9},
+                ],
+                'total': exact_total(3, 'chunks'), 'coverage': {'execution_partial': False},
+            },
+            'ask_lexical': {
+                'steps': 1, 'ms': 1.0, 'model_calls': 0, 'error': None,
+                'items': [
+                    {'path': 'manual/codes/errors.md', 'text': '## E203\nE203 表示日志写入队列已满', 'line_start': 6, 'line_end': 8},
+                    {'path': 'manual/notes/note-001.md', 'text': '出现干扰 1', 'line_start': 1, 'line_end': 3},
+                    {'path': 'manual/notes/note-002.md', 'text': '出现干扰 2', 'line_start': 1, 'line_end': 3},
+                    {'path': 'manual/notes/note-003.md', 'text': '出现干扰 3', 'line_start': 1, 'line_end': 3},
+                    {'path': 'manual/notes/note-004.md', 'text': '出现干扰 4', 'line_start': 1, 'line_end': 3},
+                ],
+                'total': {'value': None, 'accuracy': 'unknown', 'calculation_complete': False}, 'coverage': {},
+            },
+        }
+        c1_c6 = runner.c1_routes(c6, base_c6)
+        scored_c6 = r.score_case(c6, {**base_c6, **c1_c6}, 'manual/')
+        self.assertEqual((True, False, 0.5), (scored_c6['keyword']['hit'], scored_c6['keyword']['all_hit'], scored_c6['keyword']['recall']))
+        self.assertEqual((True, True, 1.0), (scored_c6['c1_variant_grep']['hit'], scored_c6['c1_variant_grep']['all_hit'], scored_c6['c1_variant_grep']['recall']))
+        self.assertEqual(9, scored_c6['c1_variant_grep']['c1']['raw_matches_scanned'])
+        self.assertEqual(4, scored_c6['c1_variant_grep']['c1']['boundary_rejected'])
+        self.assertEqual(5, scored_c6['c1_variant_grep']['c1']['kept_matches'])
+        self.assertEqual(2, scored_c6['c1_variant_grep']['steps'])  # 9 条经 2 页翻完
+        self.assertEqual((True, True, 1.0, 1.0), (
+            scored_c6['c1_keyword_plus_variant']['hit'],
+            scored_c6['c1_keyword_plus_variant']['all_hit'],
+            scored_c6['c1_keyword_plus_variant']['recall'],
+            scored_c6['c1_keyword_plus_variant']['rr'],
+        ))
+        self.assertEqual((True, True, 1.0, 1.0), (
+            scored_c6['c1_ask_lexical_plus_variant']['hit'],
+            scored_c6['c1_ask_lexical_plus_variant']['all_hit'],
+            scored_c6['c1_ask_lexical_plus_variant']['recall'],
+            scored_c6['c1_ask_lexical_plus_variant']['rr'],
+        ))
+
+        # code-05：原 keyword 0 命中，C1 找回 E-417
+        c5 = BY_ID['code-05']
+        base_c5 = {'keyword': {'steps': 1, 'ms': 1.0, 'model_calls': 0, 'error': None, 'items': [], 'returned': 0, 'total': exact_total(0, 'chunks'), 'coverage': {'execution_partial': False}}}
+        scored_c5 = r.score_case(c5, {**base_c5, **runner.c1_routes(c5, base_c5)}, 'manual/')
+        self.assertFalse(scored_c5['keyword']['hit'])
+        self.assertTrue(scored_c5['c1_keyword_plus_variant']['all_hit'])
+
+        # absent-01：E9999 严格确认 0 命中
+        a1 = BY_ID['absent-01']
+        base_a1 = {'keyword': {'steps': 1, 'ms': 1.0, 'model_calls': 0, 'error': None, 'items': [], 'returned': 0, 'total': exact_total(0, 'chunks'), 'coverage': {'execution_partial': False}}}
+        scored_a1 = r.score_case(a1, {**base_a1, **runner.c1_routes(a1, base_a1)}, 'manual/')
+        self.assertEqual('confirmed_zero', scored_a1['c1_variant_grep']['outcome'])
+        self.assertEqual('confirmed_zero', scored_a1['c1_keyword_plus_variant']['outcome'])
+
+        # 反例：若扫描达到 max_scan 上限仍有 next_cursor，不得宣称 confirmed_zero
+        capped = runner.c1_variant_grep('E203', max_scan=2)
+        self.assertTrue(capped['c1_meta']['truncated_by_scan_cap'])
+        self.assertFalse(capped['total']['calculation_complete'])
+
+
 if __name__ == '__main__':
     unittest.main()

@@ -16,6 +16,7 @@ import os
 from pathlib import Path
 import platform
 import random
+import re
 import shutil
 import socket
 import subprocess
@@ -636,6 +637,237 @@ def score_version_case(mode: str, step: str, case: dict, call_result: dict, text
     }
 
 
+# ---------- C1: bounded code/ID variants (opt-in experiment, R10/T10) ----------
+
+C1_HYPHEN_CHARS = '-－‐‑–−'
+C1_ID_CHAR_CLASS = r'[A-Za-z0-9_Ａ-Ｚａ-ｚ０-９＿]'
+C1_SEP_CHAR_CLASS = r'[-－‐‑–−._．]'
+# RE2 无前瞻/后顾且 \b 仅覆盖 ASCII，无法直接对全角字符或单分隔符连续出现（如 E203,E203）做零宽边界判断。
+# 用 LEFT + CORE + RIGHT 捕获完整扩展词元，再对 item['text'] 用 CORE 全串核验：
+# 既不消耗外部逗号/空格（保留重复与连续出现），又能精确排除 E2030/XE203/E203_1/E203-1/v1.E203 等长编号。
+C1_LEFT_EXT = rf'(?:{C1_ID_CHAR_CLASS}+{C1_SEP_CHAR_CLASS})*{C1_ID_CHAR_CLASS}*'
+C1_RIGHT_EXT = rf'{C1_ID_CHAR_CLASS}*(?:{C1_SEP_CHAR_CLASS}{C1_ID_CHAR_CLASS}+)*'
+C1_GREP_PATTERN_MAX_BYTES = 512
+C1_GREP_PAGE_LIMIT = 100
+C1_GREP_MAX_SCAN = 200
+
+_C1_FULLWIDTH_MAP = str.maketrans({
+    **{chr(0xFF10 + i): str(i) for i in range(10)},
+    **{chr(0xFF21 + i): chr(ord('A') + i) for i in range(26)},
+    **{chr(0xFF41 + i): chr(ord('a') + i) for i in range(26)},
+    '－': '-',
+    '‐': '-',
+    '‑': '-',
+    '–': '-',
+    '−': '-',
+    '＿': '_',
+    '．': '.',
+})
+_C1_EXTENDED_TOKEN_RE = re.compile(rf'{C1_ID_CHAR_CLASS}+(?:{C1_SEP_CHAR_CLASS}{C1_ID_CHAR_CLASS}+)*')
+_C1_PURE_CODE_RE = re.compile(r'^[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*$')
+_C1_SEGMENT_RE = re.compile(r'[A-Za-z]+|[0-9]+')
+
+
+def normalize_code_text(text: str) -> str:
+    """将全角字母/数字/连字符/下划线/点号与常见短横线折叠为半角 ASCII，不做宽泛 NFKC 转换。"""
+    return text.translate(_C1_FULLWIDTH_MAP)
+
+
+def extract_code_identifiers(text: str, *, min_alnum: int = 3) -> list[str]:
+    """从文本中提取独立的字母+数字编号词元；排除纯数字、纯字母以及含下划线或版本号点号的复合标识。"""
+    found: list[str] = []
+    seen: set[str] = set()
+    for m in _C1_EXTENDED_TOKEN_RE.finditer(text or ''):
+        raw = m.group(0)
+        norm = normalize_code_text(raw)
+        if not _C1_PURE_CODE_RE.fullmatch(norm):
+            continue
+        alnum = norm.replace('-', '')
+        if len(alnum) < min_alnum:
+            continue
+        if not (any(ch.isalpha() for ch in alnum) and any(ch.isdigit() for ch in alnum)):
+            continue
+        key = norm.upper()
+        if key not in seen:
+            seen.add(key)
+            found.append(raw)
+    return found
+
+
+def select_c1_target_code(case: dict, *, min_alnum: int = 3) -> str | None:
+    """选择单编号查询的目标编号；多词合取查询（如“网关G1 出厂日期”）不擅自丢弃其他词。"""
+    plan = case.get('plan') or {}
+    kw = (plan.get('keyword') or '').strip()
+    if kw:
+        if any(ch.isspace() for ch in kw):
+            return None
+        codes = extract_code_identifiers(kw, min_alnum=min_alnum)
+        if len(codes) == 1 and normalize_code_text(codes[0]).upper() == normalize_code_text(kw).upper():
+            return codes[0]
+        return None
+    codes = extract_code_identifiers(case.get('question', ''), min_alnum=min_alnum)
+    return codes[0] if len(codes) == 1 else None
+
+
+def _c1_char_class(ch: str, *, allow_fullwidth: bool, case_insensitive: bool) -> str:
+    if 'A' <= ch <= 'Z' or 'a' <= ch <= 'z':
+        u, l = ch.upper(), ch.lower()
+        chars = [u, l] if case_insensitive else [ch]
+        if allow_fullwidth:
+            if case_insensitive:
+                chars.extend([chr(ord(u) + 0xFEE0), chr(ord(l) + 0xFEE0)])
+            else:
+                chars.append(chr(ord(ch) + 0xFEE0))
+        return '[' + ''.join(dict.fromkeys(chars)) + ']' if len(chars) > 1 else chars[0]
+    if '0' <= ch <= '9':
+        if allow_fullwidth:
+            return f'[{ch}{chr(ord(ch) + 0xFEE0)}]'
+        return ch
+    raise ValueError(f'unsupported code character: {ch!r}')
+
+
+def build_code_variant_spec(
+    code: str,
+    *,
+    allow_fullwidth: bool = True,
+    allow_hyphen_variants: bool = True,
+    case_insensitive: bool = True,
+    max_bytes: int = C1_GREP_PATTERN_MAX_BYTES,
+) -> dict:
+    """为单个字母+数字编号构造有边界的 RE2 变体规格（覆盖全半角、连字符、并防相邻长编号误匹配）。"""
+    raw = (code or '').strip()
+    norm = normalize_code_text(raw)
+    if not _C1_PURE_CODE_RE.fullmatch(norm):
+        raise ValueError(f'not a bounded alphanumeric/hyphen code: {code!r}')
+    alnum = norm.replace('-', '')
+    if not (any(ch.isalpha() for ch in alnum) and any(ch.isdigit() for ch in alnum)):
+        raise ValueError(f'code must contain both letters and digits: {code!r}')
+
+    hyphen_parts = norm.split('-')
+    segments: list[str] = []
+    explicit_hyphen_after: list[bool] = []
+    for p_idx, part in enumerate(hyphen_parts):
+        sub_segs = _C1_SEGMENT_RE.findall(part)
+        for s_idx, seg in enumerate(sub_segs):
+            segments.append(seg)
+            is_last_in_part = s_idx == len(sub_segs) - 1
+            is_last_part = p_idx == len(hyphen_parts) - 1
+            if not (is_last_in_part and is_last_part):
+                explicit_hyphen_after.append(is_last_in_part)
+
+    hyphen_cls = f'[{C1_HYPHEN_CHARS}]' if allow_fullwidth else '-'
+    pieces: list[str] = []
+    for idx, seg in enumerate(segments):
+        pieces.append(''.join(_c1_char_class(ch, allow_fullwidth=allow_fullwidth, case_insensitive=case_insensitive) for ch in seg))
+        if idx < len(explicit_hyphen_after):
+            if allow_hyphen_variants:
+                pieces.append(f'{hyphen_cls}?')
+            elif explicit_hyphen_after[idx]:
+                pieces.append(hyphen_cls)
+
+    core_pattern = ''.join(pieces)
+    grep_pattern = C1_LEFT_EXT + core_pattern + C1_RIGHT_EXT
+    pattern_bytes = len(grep_pattern.encode('utf-8'))
+    if pattern_bytes > max_bytes:
+        raise ValueError(f'variant grep pattern exceeds {max_bytes} bytes ({pattern_bytes}) for {code!r}')
+    return {
+        'code': raw,
+        'normalized': norm,
+        'segments': segments,
+        'core_pattern': core_pattern,
+        'grep_pattern': grep_pattern,
+        'pattern_bytes': pattern_bytes,
+        'allow_fullwidth': allow_fullwidth,
+        'allow_hyphen_variants': allow_hyphen_variants,
+        'case_insensitive': case_insensitive,
+    }
+
+
+def filter_bounded_code_matches(items: list[dict], spec: dict) -> dict:
+    """用核心变体正则对 files.grep 返回的完整扩展词元做精确边界核验，剔除相邻长编号前缀误匹配。"""
+    core_re = re.compile(f'^(?:{spec["core_pattern"]})$')
+    kept: list[dict] = []
+    rejected_texts: list[str] = []
+    exact_matches = 0
+    variant_matches = 0
+    exact_code = spec['code']
+    for it in items:
+        text = it.get('text') or ''
+        if core_re.fullmatch(text):
+            kept.append(it)
+            if text == exact_code:
+                exact_matches += 1
+            else:
+                variant_matches += 1
+        else:
+            rejected_texts.append(text)
+    return {
+        'items': kept,
+        'raw_matches_scanned': len(items),
+        'kept_matches': len(kept),
+        'boundary_rejected': len(rejected_texts),
+        'rejected_texts': rejected_texts,
+        'exact_spelling_matches': exact_matches,
+        'variant_spelling_matches': variant_matches,
+    }
+
+
+def _span_covered_by(item: dict, container: dict) -> bool:
+    if not item.get('path') or item.get('path') != container.get('path'):
+        return False
+    i_lo, c_lo = item.get('line_start'), container.get('line_start')
+    i_hi = item.get('line_end') or i_lo
+    c_hi = container.get('line_end') or c_lo
+    if i_lo is None or c_lo is None or i_hi is None or c_hi is None:
+        return False
+    return c_lo <= i_lo and i_hi <= c_hi
+
+
+def merge_exact_and_variant_items(exact_items: list[dict], variant_items: list[dict]) -> dict:
+    """保留原词检索结果顺序，仅将尚未被原词命中区间覆盖的有边界变体匹配补充在后。"""
+    merged = list(exact_items)
+    supplemented = 0
+    deduped = 0
+    for vit in variant_items:
+        if any(_span_covered_by(vit, eit) for eit in exact_items):
+            deduped += 1
+            continue
+        merged.append(vit)
+        supplemented += 1
+    return {
+        'items': merged,
+        'exact_items': len(exact_items),
+        'supplemented_items': supplemented,
+        'deduped_items': deduped,
+    }
+
+
+def supplement_ranked_with_code_variants(base_items: list[dict], variant_items: list[dict]) -> dict:
+    """在宽松词法排序结果上叠加有边界编号变体：已含变体的基础块优先，其后补入未覆盖变体，其余候选殿后。"""
+    if not variant_items:
+        return {'items': list(base_items), 'matched_base_items': 0, 'supplemented_items': 0, 'deduped_items': 0}
+    matched_base: list[dict] = []
+    other_base: list[dict] = []
+    for bit in base_items:
+        if any(_span_covered_by(vit, bit) for vit in variant_items):
+            matched_base.append(bit)
+        else:
+            other_base.append(bit)
+    supplemented: list[dict] = []
+    deduped = 0
+    for vit in variant_items:
+        if any(_span_covered_by(vit, bit) for bit in matched_base):
+            deduped += 1
+            continue
+        supplemented.append(vit)
+    return {
+        'items': matched_base + supplemented + other_base,
+        'matched_base_items': len(matched_base),
+        'supplemented_items': len(supplemented),
+        'deduped_items': deduped,
+    }
+
+
 # ---------- route execution ----------
 
 class Runner:
@@ -679,6 +911,8 @@ class Runner:
                     'text': it.get('text', ''),
                     'kb': it.get('kb'),
                     'ref': it.get('ref'),
+                    'edition': it.get('edition'),
+                    'file_hash': it.get('file_hash'),
                     'kind': it.get('kind'),
                     'line_start': it.get('line_start'),
                     'line_end': it.get('line_end'),
@@ -687,6 +921,7 @@ class Runner:
                 } for it in b.get('items', [])],
                 total=b.get('total'),
                 returned=b.get('returned'),
+                result_id=b.get('result_id'),
                 cache_complete=b.get('cache_complete'),
                 handle=b.get('handle'),
                 next_cursor=b.get('next_cursor'),
@@ -759,6 +994,216 @@ class Runner:
         routes['ask_total'] = {**a, 'answer': (a.get('total') or {}).get('value'), 'unit': (a.get('total') or {}).get('unit')}
         return routes
 
+    def c1_variant_grep(
+        self,
+        code: str,
+        *,
+        within: str | None = None,
+        filters: list | None = None,
+        max_scan: int = C1_GREP_MAX_SCAN,
+        allow_fullwidth: bool = True,
+        allow_hyphen_variants: bool = True,
+    ) -> dict:
+        """C1 实验路线：用有边界的 RE2 变体正则调用 files_grep 并过滤相邻长编号。"""
+        if 'files_grep' not in self.tools:
+            return {'steps': 0, 'ms': 0.0, 'model_calls': 0, 'error': 'MODE_UNSUPPORTED'}
+        try:
+            spec = build_code_variant_spec(
+                code,
+                allow_fullwidth=allow_fullwidth,
+                allow_hyphen_variants=allow_hyphen_variants,
+            )
+        except ValueError as exc:
+            return {'steps': 0, 'ms': 0.0, 'model_calls': 0, 'error': f'C1_INVALID_CODE: {exc}'}
+
+        page_limit = max(1, min(C1_GREP_PAGE_LIMIT, max_scan))
+        args: dict = {'pattern': spec['grep_pattern'], 'limit': page_limit}
+        if within:
+            args['within'] = within
+        if filters:
+            args['filters'] = filters
+        first = self.call('files_grep', args)
+        steps = [first]
+        if 'body' not in first:
+            out = self.chain(steps)
+            out['c1_meta'] = {'code': spec['code'], 'pattern_bytes': spec['pattern_bytes']}
+            return out
+
+        def _extract_items(body: dict) -> list[dict]:
+            return [{
+                'path': it.get('path'),
+                'text': it.get('text', ''),
+                'kb': it.get('kb'),
+                'ref': it.get('ref'),
+                'edition': it.get('edition'),
+                'file_hash': it.get('file_hash'),
+                'kind': it.get('kind'),
+                'line_start': it.get('line_start'),
+                'line_end': it.get('line_end'),
+                'char_start': it.get('char_start'),
+                'char_end': it.get('char_end'),
+            } for it in body.get('items', [])]
+
+        first_body = first['body']
+        raw_items = _extract_items(first_body)
+        next_cursor = first_body.get('next_cursor') or ''
+        result_id = first_body.get('result_id') or ''
+        while next_cursor and len(raw_items) < max_scan and result_id and 'results_page' in self.tools:
+            rem = max_scan - len(raw_items)
+            nxt = self.call('results_page', {
+                'result_id': result_id,
+                'cursor': next_cursor,
+                'limit': max(1, min(C1_GREP_PAGE_LIMIT, rem)),
+            })
+            steps.append(nxt)
+            if 'body' not in nxt:
+                break
+            nb = nxt['body']
+            raw_items.extend(_extract_items(nb))
+            next_cursor = nb.get('next_cursor') or ''
+
+        truncated_by_cap = bool(next_cursor)
+        filtered = filter_bounded_code_matches(raw_items, spec)
+        out = self.chain(steps)
+        grep_total = first_body.get('total') or {}
+        grep_cov = dict(first_body.get('coverage') or {})
+        exact_complete = (
+            not out.get('error')
+            and not truncated_by_cap
+            and grep_total.get('accuracy') == 'exact'
+            and grep_total.get('calculation_complete') is True
+            and not grep_cov.get('execution_partial')
+        )
+        if exact_complete:
+            total = {
+                'value': filtered['kept_matches'],
+                'unit': 'matches',
+                'accuracy': 'exact',
+                'calculation_complete': True,
+                'scope': grep_total.get('scope', 'corpus'),
+            }
+        else:
+            total = {
+                'value': None,
+                'unit': 'matches',
+                'accuracy': 'unknown',
+                'calculation_complete': False,
+                'scope': 'candidate',
+            }
+        out.update(
+            items=filtered['items'],
+            returned=len(filtered['items']),
+            total=total,
+            cache_complete=not truncated_by_cap,
+            next_cursor=next_cursor,
+            coverage=grep_cov,
+            notes=first_body.get('notes'),
+            c1_meta={
+                'code': spec['code'],
+                'normalized_code': spec['normalized'],
+                'variant_pattern': spec['grep_pattern'],
+                'pattern_bytes': spec['pattern_bytes'],
+                'allow_fullwidth': allow_fullwidth,
+                'allow_hyphen_variants': allow_hyphen_variants,
+                'raw_matches_scanned': filtered['raw_matches_scanned'],
+                'kept_matches': filtered['kept_matches'],
+                'boundary_rejected': filtered['boundary_rejected'],
+                'rejected_texts': filtered['rejected_texts'],
+                'exact_spelling_matches': filtered['exact_spelling_matches'],
+                'variant_spelling_matches': filtered['variant_spelling_matches'],
+                'truncated_by_scan_cap': truncated_by_cap,
+                'grep_steps': len(steps),
+            },
+        )
+        return out
+
+    def c1_routes(
+        self,
+        case: dict,
+        base_routes: dict,
+        *,
+        allow_fullwidth: bool = True,
+        allow_hyphen_variants: bool = True,
+    ) -> dict:
+        """在保留原有精确检索路线的前提下，仅对单编号题叠加 C1 实验路线。"""
+        if case.get('type') not in ('code', 'absent') or 'files_grep' not in self.tools:
+            return {}
+        code = select_c1_target_code(case)
+        if not code:
+            return {}
+        vg = self.c1_variant_grep(
+            code,
+            allow_fullwidth=allow_fullwidth,
+            allow_hyphen_variants=allow_hyphen_variants,
+        )
+        routes = {'c1_variant_grep': vg}
+
+        kw = base_routes.get('keyword')
+        if kw is not None:
+            err = kw.get('error') or vg.get('error')
+            merged = merge_exact_and_variant_items(kw.get('items', []), vg.get('items', []))
+            kw_total = kw.get('total') or {}
+            kw_cov = kw.get('coverage') or {}
+            vg_total = vg.get('total') or {}
+            vg_cov = vg.get('coverage') or {}
+            both_confirmed_zero = (
+                not err
+                and len(merged['items']) == 0
+                and kw_total.get('accuracy') == 'exact'
+                and kw_total.get('calculation_complete') is True
+                and not kw_cov.get('execution_partial')
+                and vg_total.get('accuracy') == 'exact'
+                and vg_total.get('calculation_complete') is True
+                and not vg_cov.get('execution_partial')
+            )
+            routes['c1_keyword_plus_variant'] = {
+                'steps': kw.get('steps', 0) + vg.get('steps', 0),
+                'ms': kw.get('ms', 0.0) + vg.get('ms', 0.0),
+                'model_calls': kw.get('model_calls', 0) + vg.get('model_calls', 0),
+                'error': err,
+                'items': merged['items'],
+                'returned': len(merged['items']),
+                'total': (
+                    {'value': 0, 'unit': 'matches', 'accuracy': 'exact', 'calculation_complete': True, 'scope': kw_total.get('scope', 'corpus')}
+                    if both_confirmed_zero
+                    else {'value': None, 'unit': 'items', 'accuracy': 'unknown', 'calculation_complete': False, 'scope': 'candidate'}
+                ),
+                'coverage': {'execution_partial': bool(kw_cov.get('execution_partial') or vg_cov.get('execution_partial'))},
+                'c1_meta': {
+                    **(vg.get('c1_meta') or {}),
+                    'base_route': 'keyword',
+                    'extra_steps': vg.get('steps', 0),
+                    'exact_items': merged['exact_items'],
+                    'supplemented_items': merged['supplemented_items'],
+                    'deduped_items': merged['deduped_items'],
+                },
+            }
+
+        base_ask_name = 'ask_lexical' if 'ask_lexical' in base_routes else ('ask' if 'ask' in base_routes else None)
+        if base_ask_name is not None:
+            ba = base_routes[base_ask_name]
+            err = ba.get('error') or vg.get('error')
+            sup = supplement_ranked_with_code_variants(ba.get('items', []), vg.get('items', []))
+            routes['c1_ask_lexical_plus_variant'] = {
+                'steps': ba.get('steps', 0) + vg.get('steps', 0),
+                'ms': ba.get('ms', 0.0) + vg.get('ms', 0.0),
+                'model_calls': ba.get('model_calls', 0) + vg.get('model_calls', 0),
+                'error': err,
+                'items': sup['items'],
+                'returned': len(sup['items']),
+                'total': {'value': None, 'unit': 'items', 'accuracy': 'unknown', 'calculation_complete': False, 'scope': 'candidate'},
+                'coverage': dict(ba.get('coverage') or {}),
+                'c1_meta': {
+                    **(vg.get('c1_meta') or {}),
+                    'base_route': base_ask_name,
+                    'extra_steps': vg.get('steps', 0),
+                    'matched_base_items': sup['matched_base_items'],
+                    'supplemented_items': sup['supplemented_items'],
+                    'deduped_items': sup['deduped_items'],
+                },
+            }
+        return routes
+
 
 def score_case(case: dict, routes: dict, prefix: str) -> dict:
     t = case['type']
@@ -812,11 +1257,13 @@ def score_case(case: dict, routes: dict, prefix: str) -> dict:
                     s.update(empty_ok=False, strict_zero_ok=False, returned=returned, outcome='candidates_returned')
         elif t == 'count':
             s.update(score_count(r, case['expected_count']))
+        if r.get('c1_meta') is not None:
+            s['c1'] = dict(r['c1_meta'])
         scores[name] = s
     return scores
 
 
-def run_mode(mode: str, runner: Runner, suite: dict, apply_change, prefix: str) -> dict:
+def run_mode(mode: str, runner: Runner, suite: dict, apply_change, prefix: str, *, enable_c1: bool = False) -> dict:
     change = suite['version_change']
     before = runner.search('search_keyword', {'q': change['keyword']})
     old_ref = before['items'][0]['ref'] if before.get('items') else None
@@ -834,6 +1281,8 @@ def run_mode(mode: str, runner: Runner, suite: dict, apply_change, prefix: str) 
                 routes.update(runner.filtered_routes(plan))
             if plan.get('graph') and plan['graph']['tool'] in runner.tools:
                 routes['graph'] = runner.graph_route(plan['graph'])
+            if enable_c1:
+                routes.update(runner.c1_routes(case, routes))
         cases.append({'id': case['id'], 'type': case['type'], 'routes': score_case(case, routes, prefix)})
     apply_change()
     for case in [c for c in suite['cases'] if c['type'] == 'version']:
@@ -1195,6 +1644,7 @@ def main() -> int:
     parser.add_argument('--summary', type=Path, default=ROOT / 'checks/route-eval.md')
     parser.add_argument('--diff', nargs=2, metavar=('BASELINE', 'CANDIDATE'), type=Path, help='仅比较两份已有报告并生成逐题差异表，不构建服务')
     parser.add_argument('--diff-out', type=Path, help='逐题差异表 Markdown 输出路径（默认打印到 stdout）')
+    parser.add_argument('--enable-c1', action='store_true', help='启用 C1 编号变体实验路线（默认关闭，不改变原有默认路线）')
     args = parser.parse_args()
     suite = json.loads(SUITE.read_text(encoding='utf-8'))
     if args.diff:
@@ -1222,7 +1672,7 @@ def main() -> int:
             report = {
                 'suite': {'name': suite['name'], 'revision': suite['revision'], 'cases': len(suite['cases'])},
                 'scorer': scorer_metadata(suite['revision']),
-                'execution_params': {'k': K, 'search_limit': 10, 'per_file': 'default', 'max_chars': 'default', 'distractors': args.distractors, 'seed': args.seed},
+                'execution_params': {'k': K, 'search_limit': 10, 'per_file': 'default', 'max_chars': 'default', 'distractors': args.distractors, 'seed': args.seed, **({'experiments': {'c1': True}} if args.enable_c1 else {})},
                 'environment': {'platform': platform.platform(), 'git_head': sh(['git', 'rev-parse', 'HEAD'], cwd=ROOT).strip(), 'distractors': args.distractors, 'seed': args.seed, 'corpus_sha256': corpus_hash(corpus)},
                 'model_note': '语义与重排为本机模拟（字符二元组哈希向量、二元组重合度），数值只说明流程与调用次数，不代表真实语义质量。',
                 'modes': {},
@@ -1270,7 +1720,7 @@ def main() -> int:
                     raise RuntimeError(f'rebuild: {job}')
 
             runner = Runner('server', HttpMCP(url, key), models, 'manual/', kbs=[suite['kb']], rerank=True, graph=True)
-            result = run_mode('server', runner, suite, server_change, 'manual/')
+            result = run_mode('server', runner, suite, server_change, 'manual/', enable_c1=args.enable_c1)
             result['checks'] = server_checks(runner, suite['kb'])
             result['build_model_calls'] = build_calls
             result['summary'] = summarize(result['cases'])
@@ -1284,7 +1734,7 @@ def main() -> int:
                     raise RuntimeError(f'rebuild plain: {job}')
 
             runner = Runner('server_lexical', HttpMCP(url, key), models, 'manual/', kbs=['plain'], semantic=False, graph=True)
-            result = run_mode('server_lexical', runner, suite, plain_change, 'manual/')
+            result = run_mode('server_lexical', runner, suite, plain_change, 'manual/', enable_c1=args.enable_c1)
             result['note'] = '同一语料、未配置 embedding 和重排的知识库，用来单独看语义融合对 ask 的影响。'
             result['summary'] = summarize(result['cases'])
             report['modes']['server_lexical'] = result
@@ -1300,7 +1750,7 @@ def main() -> int:
             stdio = StdioMCP([str(bins / 'xrag'), '--config', str(tmp / 'client-local.json'), 'mcp', '--local', str(local), '--kb', suite['kb']])
             try:
                 runner = Runner('local', stdio, models, '')
-                result = run_mode('local', runner, suite, local_change, '')
+                result = run_mode('local', runner, suite, local_change, '', enable_c1=args.enable_c1)
                 result['checks'] = local_checks(runner)
                 result['summary'] = summarize(result['cases'])
                 report['modes']['local'] = result
