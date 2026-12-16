@@ -395,7 +395,11 @@ func (e *Engine) Run(ctx context.Context, action string, q Request, owner string
 				if relaxed, ok := e.Repo.(RelaxedLexical); action == "+ask" && ok {
 					lexical = relaxed.RelaxedLexical
 				}
-				rs, er := lexical(ctx, view, q.Q)
+				lexicalView := view
+				if q.Within != "" || len(q.Filters) > 0 {
+					lexicalView = subsetView(view, chunks)
+				}
+				rs, er := lexical(ctx, lexicalView, q.Q)
 				if er != nil {
 					return resp, er
 				}
