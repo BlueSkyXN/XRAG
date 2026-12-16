@@ -225,10 +225,20 @@ func (a *QueryAssembly) ConfigFor(kb string) (KBQueryConfig, bool) {
 
 // Engine constructs a read-only core.Engine backed by the pinned QueryAssembly.
 func (a *QueryAssembly) Engine() *core.Engine {
+	kbCaps := make(map[string]map[string]bool, len(a.byKB))
+	for kb, cfg := range a.byKB {
+		kbCaps[kb] = map[string]bool{
+			"semantic": cfg.HasEmbedding(),
+			"graph":    true,
+			"rerank":   cfg.HasRerank(),
+			"external": cfg.HasExternal(),
+		}
+	}
 	e := &core.Engine{
-		Repo:  a.Store,
-		Mode:  "server",
-		Graph: scopedGraph{Builder: &Builder{Store: a.Store}},
+		Repo:           a.Store,
+		Mode:           "server",
+		Graph:          scopedGraph{Builder: &Builder{Store: a.Store}},
+		KBCapabilities: kbCaps,
 	}
 	if a.Semantic {
 		e.Semantic = assembledSemantic{Assembly: a}

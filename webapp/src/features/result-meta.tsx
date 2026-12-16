@@ -1,4 +1,4 @@
-import type { Coverage, Item, Metric, QueryResponse, Route } from '../lib/api'
+import type { Coverage, Item, KBExecution, Metric, QueryResponse, Route } from '../lib/api'
 import type { Stage } from '../components/pipeline'
 import { Dot } from '../components/badge'
 import { cn } from '../lib/utils'
@@ -22,16 +22,47 @@ const stageNames: Record<string, { label: string; route?: Stage['route']; unit?:
   result: { label: '返回' }
 }
 
+const skipReasonLabels: Record<string, string> = {
+  explicit_off: '请求显式关闭语义检索，未执行',
+  not_configured: '未配置向量模型，未执行',
+  no_vector_projection: '当前知识库缺少可用向量投影，未执行',
+  aborted_after_sibling_failure: '同次跨库语义路线失败后中止'
+}
+
+export function kbExecutions(response: QueryResponse): KBExecution[] {
+  const raw = response.strategy?.by_kb
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return []
+  return Object.values(raw as Record<string, KBExecution>).filter(v => v && typeof v === 'object' && typeof v.kb === 'string')
+}
+
 export function pipelineStages(response: QueryResponse, semanticConfigured: boolean): Stage[] {
   const steps = response.trace ?? []
   const stages: Stage[] = steps.map(step => {
     const info = stageNames[step.stage] ?? { label: step.stage }
     return { label: info.label, value: step.count, unit: info.unit, route: info.route, title: step.note ? translateNote(step.note) ?? undefined : undefined }
   })
-  // 组合检索在未配置语义模型时不会产生语义阶段；补一格“跳过”，避免误以为语义路线执行后没有结果。
-  if (response.action === '+ask' && !semanticConfigured && !steps.some(s => s.stage === 'semantic')) {
+  // 组合检索在语义路线跳过或失败时不会产生 semantic 阶段；优先依据 strategy.by_kb 补一格明确状态，避免误以为未命中。
+  if (response.action === '+ask' && !steps.some(s => s.stage === 'semantic')) {
+    const execs = kbExecutions(response)
+    const semRoutes = execs.flatMap(ex => (ex.routes ?? []).filter(rt => rt.route === 'semantic').map(rt => ({ kb: ex.kb, rt })))
     const at = steps.findIndex(s => s.stage === 'keyword')
-    stages.splice(at >= 0 ? at + 1 : stages.length, 0, { label: '语义 · 跳过', value: '—', route: 'sem', skipped: true, title: '未配置向量模型，未执行' })
+    const insertAt = at >= 0 ? at + 1 : stages.length
+    if (semRoutes.length > 0) {
+      const failed = semRoutes.filter(x => x.rt.status === 'failed')
+      if (failed.length > 0) {
+        const detail = failed.map(x => `${x.kb}: ${x.rt.code || x.rt.reason || 'failed'}`).join('；')
+        stages.splice(insertAt, 0, { label: '语义 · 失败', value: '—', route: 'sem', skipped: true, title: `语义路线失败（${detail}）` })
+      } else {
+        const skipped = semRoutes.filter(x => x.rt.status === 'skipped')
+        if (skipped.length === semRoutes.length) {
+          const reason = skipped[0].rt.reason ?? ''
+          const title = skipReasonLabels[reason] ?? `语义路线跳过（${reason || 'skipped'}）`
+          stages.splice(insertAt, 0, { label: '语义 · 跳过', value: '—', route: 'sem', skipped: true, title })
+        }
+      }
+    } else if (!semanticConfigured) {
+      stages.splice(insertAt, 0, { label: '语义 · 跳过', value: '—', route: 'sem', skipped: true, title: '未配置向量模型，未执行' })
+    }
   }
   return stages
 }

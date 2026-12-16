@@ -225,7 +225,7 @@ func (a *App) Execute(ctx context.Context, p store.Principal, action string, b [
 		if result.QueryID == "" {
 			result.QueryID = core.ID("q_")
 		}
-		result.Trace = append(result.Trace, core.Step{Stage: "error", Note: result.Failure.Code})
+		result.Trace = append(result.Trace, core.Step{Stage: "error", Note: result.Failure.Code, Status: core.ExecStatusFailed})
 	}
 	if action == "kb.discover" && e == nil {
 		if data, ok := result.Data.(map[string]any); ok {

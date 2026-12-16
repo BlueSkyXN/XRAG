@@ -92,11 +92,35 @@ func (a *QueryAssembly) resolveKB(ctx context.Context, kb string) (KBQueryConfig
 	return (&QueryAssembler{Store: a.Store, Defaults: a.Defaults}).ResolveKB(ctx, kb)
 }
 
+func failureReasonFromError(err error) string {
+	switch core.AsError(err).Code {
+	case "BUDGET_EXCEEDED":
+		return "budget_exceeded"
+	case "CREDENTIAL_UNAVAILABLE":
+		return "credential_unavailable"
+	case "MODEL_MISMATCH":
+		return "model_mismatch"
+	case "CAPABILITY_UNAVAILABLE":
+		return "not_configured"
+	default:
+		return "backend_error"
+	}
+}
+
 func searchScopedSemantic(ctx context.Context, st *store.Store, resolve kbResolver, v core.View, q string) ([]core.Ranked, error) {
+	obs := core.ObserverFromContext(ctx)
 	groups := map[string]core.View{}
 	cfgs := map[string]adapters.Config{}
 	collections := map[string]map[string]string{}
+	hasVectors := map[string]bool{}
+	seenKBs := map[string]bool{}
+	if obs != nil {
+		for _, kb := range obs.KBs() {
+			seenKBs[kb] = true
+		}
+	}
 	for _, d := range v.Documents {
+		seenKBs[d.KB] = true
 		byGen := map[string][]core.Chunk{}
 		for _, c := range d.Chunks {
 			if c.VectorState == "failed" || c.Generation == "" {
@@ -105,21 +129,31 @@ func searchScopedSemantic(ctx context.Context, st *store.Store, resolve kbResolv
 			byGen[c.Generation] = append(byGen[c.Generation], c)
 		}
 		for g, ch := range byGen {
+			hasVectors[d.KB] = true
 			key := d.KB + ":" + g
 			cfg, e := st.Generation(ctx, d.KB, g)
 			if e != nil {
 				qcfg, er := resolve(ctx, d.KB)
 				if er != nil {
+					if obs != nil {
+						obs.RecordRoute(d.KB, core.RouteExecution{Route: "semantic", Status: core.ExecStatusFailed, Reason: failureReasonFromError(er), Code: core.AsError(er).Code})
+					}
 					return nil, er
 				}
 				cfg = qcfg.AsAdapterConfig()
 				if cfg.Embedding == nil || cfg.Embedding.SemanticID() != g {
+					if obs != nil {
+						obs.RecordRoute(d.KB, core.RouteExecution{Route: "semantic", Status: core.ExecStatusFailed, Reason: failureReasonFromError(e), Code: core.AsError(e).Code})
+					}
 					return nil, e
 				}
 			}
 			if cfg.Qdrant != nil {
 				physical, err := st.VectorCollection(ctx, d.Edition, cfg)
 				if err != nil {
+					if obs != nil {
+						obs.RecordRoute(d.KB, core.RouteExecution{Route: "semantic", Status: core.ExecStatusFailed, Reason: failureReasonFromError(err), Code: core.AsError(err).Code})
+					}
 					return nil, err
 				}
 				if collections[key] == nil {
@@ -140,6 +174,26 @@ func searchScopedSemantic(ctx context.Context, st *store.Store, resolve kbResolv
 			groups[key] = vv
 		}
 	}
+	if obs != nil {
+		sortedKBs := make([]string, 0, len(seenKBs))
+		for kb := range seenKBs {
+			sortedKBs = append(sortedKBs, kb)
+		}
+		sort.Strings(sortedKBs)
+		for _, kb := range sortedKBs {
+			if hasVectors[kb] {
+				continue
+			}
+			qcfg, er := resolve(ctx, kb)
+			if er == nil && !qcfg.HasEmbedding() {
+				obs.RecordRoute(kb, core.RouteExecution{Route: "semantic", Status: core.ExecStatusSkipped, Reason: "not_configured"})
+			} else if len(groups) == 0 {
+				obs.RecordRoute(kb, core.RouteExecution{Route: "semantic", Status: core.ExecStatusFailed, Reason: "no_vector_projection", Code: "CAPABILITY_UNAVAILABLE"})
+			} else {
+				obs.RecordRoute(kb, core.RouteExecution{Route: "semantic", Status: core.ExecStatusSkipped, Reason: "no_vector_projection"})
+			}
+		}
+	}
 	if len(groups) == 0 {
 		return nil, core.Err("CAPABILITY_UNAVAILABLE", "selected knowledge has no usable vector projection", 422)
 	}
@@ -149,11 +203,18 @@ func searchScopedSemantic(ctx context.Context, st *store.Store, resolve kbResolv
 	}
 	sort.Strings(keys)
 	out := []core.Ranked{}
-	for _, key := range keys {
+	kbCounts := map[string]int{}
+	kbDone := map[string]bool{}
+	for idx, key := range keys {
 		vv := groups[key]
+		kb := vv.Documents[0].KB
 		cfg := cfgs[key]
-		qcfg, e := resolve(ctx, vv.Documents[0].KB)
+		qcfg, e := resolve(ctx, kb)
 		if e != nil {
+			if obs != nil {
+				obs.RecordRoute(kb, core.RouteExecution{Route: "semantic", Status: core.ExecStatusFailed, Reason: failureReasonFromError(e), Code: core.AsError(e).Code})
+				recordRemainingSemanticSkipped(obs, groups, keys[idx+1:], kbDone)
+			}
 			return nil, e
 		}
 		// The run context, if already metered (build/eval), is kept across individual subqueries.
@@ -169,6 +230,10 @@ func searchScopedSemantic(ctx context.Context, st *store.Store, resolve kbResolv
 		if vv.Compact && cfg.Qdrant == nil {
 			vec, _, er := (&adapters.Embedder{Config: *cfg.Embedding}).Embed(callCtx, []string{q}, true)
 			if er != nil {
+				if obs != nil {
+					obs.RecordRoute(kb, core.RouteExecution{Route: "semantic", Status: core.ExecStatusFailed, Reason: failureReasonFromError(er), Code: core.AsError(er).Code})
+					recordRemainingSemanticSkipped(obs, groups, keys[idx+1:], kbDone)
+				}
 				return nil, er
 			}
 			rs, e = st.VectorTop(ctx, vv, vec[0], 200)
@@ -176,7 +241,16 @@ func searchScopedSemantic(ctx context.Context, st *store.Store, resolve kbResolv
 			rs, e = sem.Search(callCtx, vv, q)
 		}
 		if e != nil {
+			if obs != nil {
+				obs.RecordRoute(kb, core.RouteExecution{Route: "semantic", Status: core.ExecStatusFailed, Reason: failureReasonFromError(e), Code: core.AsError(e).Code})
+				recordRemainingSemanticSkipped(obs, groups, keys[idx+1:], kbDone)
+			}
 			return nil, e
+		}
+		kbCounts[kb] += len(rs)
+		kbDone[kb] = true
+		if obs != nil {
+			obs.RecordRoute(kb, core.RouteExecution{Route: "semantic", Status: core.ExecStatusExecuted, Count: core.IntPtr(kbCounts[kb])})
 		}
 		// Different embedding models have incomparable scores. Use rank contributions, not raw cosine addition.
 		for i, r := range rs {
@@ -189,6 +263,18 @@ func searchScopedSemantic(ctx context.Context, st *store.Store, resolve kbResolv
 		out = out[:200]
 	}
 	return out, nil
+}
+
+func recordRemainingSemanticSkipped(obs *core.ExecutionObserver, groups map[string]core.View, remainingKeys []string, kbDone map[string]bool) {
+	if obs == nil {
+		return
+	}
+	for _, remKey := range remainingKeys {
+		remKB := groups[remKey].Documents[0].KB
+		if !kbDone[remKB] && !obs.HasRoute(remKB, "semantic") {
+			obs.RecordRoute(remKB, core.RouteExecution{Route: "semantic", Status: core.ExecStatusSkipped, Reason: "aborted_after_sibling_failure"})
+		}
+	}
 }
 
 type scopedGraph struct{ Builder *Builder }
@@ -244,6 +330,7 @@ type resolvedRerankGroup struct {
 }
 
 func rankScopedRerank(ctx context.Context, st *store.Store, resolve kbResolver, q string, items []core.Item) ([]core.Item, error) {
+	obs := core.ObserverFromContext(ctx)
 	groups := map[string][]core.Item{}
 	for _, it := range items {
 		kb := it.KB
@@ -257,14 +344,38 @@ func rankScopedRerank(ctx context.Context, st *store.Store, resolve kbResolver, 
 		kbs = append(kbs, kb)
 	}
 	sort.Strings(kbs)
+	if obs != nil {
+		for _, kb := range obs.KBs() {
+			if len(groups[kb]) == 0 {
+				obs.RecordRoute(kb, core.RouteExecution{Route: "rerank", Status: core.ExecStatusSkipped, Reason: "no_candidates"})
+			}
+		}
+	}
 	resolved := make([]resolvedRerankGroup, 0, len(kbs))
 	for _, kb := range kbs {
 		qcfg, e := resolve(ctx, kb)
 		if e != nil {
+			if obs != nil {
+				obs.RecordRoute(kb, core.RouteExecution{Route: "rerank", Status: core.ExecStatusFailed, Reason: failureReasonFromError(e), Code: core.AsError(e).Code})
+				for _, other := range kbs {
+					if other != kb && !obs.HasRoute(other, "rerank") {
+						obs.RecordRoute(other, core.RouteExecution{Route: "rerank", Status: core.ExecStatusSkipped, Reason: "preflight_aborted"})
+					}
+				}
+			}
 			return nil, e
 		}
 		if qcfg.Rerank == nil || qcfg.Rerank.URL == "" {
-			return nil, core.Err("CAPABILITY_UNAVAILABLE", "reranker is not configured for "+kb, 422)
+			err := core.Err("CAPABILITY_UNAVAILABLE", "reranker is not configured for "+kb, 422)
+			if obs != nil {
+				obs.RecordRoute(kb, core.RouteExecution{Route: "rerank", Status: core.ExecStatusFailed, Reason: "not_configured", Code: "CAPABILITY_UNAVAILABLE"})
+				for _, other := range kbs {
+					if other != kb && !obs.HasRoute(other, "rerank") {
+						obs.RecordRoute(other, core.RouteExecution{Route: "rerank", Status: core.ExecStatusSkipped, Reason: "preflight_aborted"})
+					}
+				}
+			}
+			return nil, err
 		}
 		resolved = append(resolved, resolvedRerankGroup{
 			kb:     kb,
@@ -275,11 +386,19 @@ func rankScopedRerank(ctx context.Context, st *store.Store, resolve kbResolver, 
 	}
 	for _, g := range resolved {
 		if _, e := adapters.Auth(g.config.Key); e != nil {
+			if obs != nil {
+				obs.RecordRoute(g.kb, core.RouteExecution{Route: "rerank", Status: core.ExecStatusFailed, Reason: "credential_unavailable", Code: core.AsError(e).Code})
+				for _, other := range resolved {
+					if other.kb != g.kb && !obs.HasRoute(other.kb, "rerank") {
+						obs.RecordRoute(other.kb, core.RouteExecution{Route: "rerank", Status: core.ExecStatusSkipped, Reason: "preflight_aborted"})
+					}
+				}
+			}
 			return nil, e
 		}
 	}
 	out := []core.Item{}
-	for _, g := range resolved {
+	for idx, g := range resolved {
 		cctx := ctx
 		if !adapters.HasMeter(ctx) {
 			cctx = g.qcfg.MeterContext(ctx, st, adapters.RequestID(ctx), "query")
@@ -287,7 +406,18 @@ func rankScopedRerank(ctx context.Context, st *store.Store, resolve kbResolver, 
 		rr := adapters.Reranker{Config: g.config}
 		ranked, e := rr.Rank(cctx, q, g.items)
 		if e != nil {
+			if obs != nil {
+				obs.RecordRoute(g.kb, core.RouteExecution{Route: "rerank", Status: core.ExecStatusFailed, Reason: failureReasonFromError(e), Code: core.AsError(e).Code})
+				for _, rem := range resolved[idx+1:] {
+					if !obs.HasRoute(rem.kb, "rerank") {
+						obs.RecordRoute(rem.kb, core.RouteExecution{Route: "rerank", Status: core.ExecStatusSkipped, Reason: "aborted_after_sibling_failure"})
+					}
+				}
+			}
 			return nil, e
+		}
+		if obs != nil {
+			obs.RecordRoute(g.kb, core.RouteExecution{Route: "rerank", Status: core.ExecStatusExecuted, Count: core.IntPtr(len(ranked))})
 		}
 		for i, it := range ranked {
 			it.Score = 1 / (60 + float64(i+1))
@@ -346,28 +476,60 @@ func externalConfigsForKBs(ctx context.Context, resolve kbResolver, kbs []string
 	return out, byKB, nil
 }
 func searchScopedExternal(ctx context.Context, resolve kbResolver, q core.Request) ([]core.Item, error) {
+	obs := core.ObserverFromContext(ctx)
 	ps, byKB, e := externalConfigsForKBs(ctx, resolve, q.Kbs)
 	if e != nil {
+		if obs != nil {
+			for _, kb := range core.Unique(q.Kbs) {
+				obs.RecordRoute(kb, core.RouteExecution{Route: "external", Status: core.ExecStatusFailed, Reason: failureReasonFromError(e), Code: core.AsError(e).Code})
+			}
+		}
 		return nil, e
 	}
 	if len(ps) == 0 {
-		return nil, core.Err("CAPABILITY_UNAVAILABLE", "no external providers for selected KBs", 422)
+		err := core.Err("CAPABILITY_UNAVAILABLE", "no external providers for selected KBs", 422)
+		if obs != nil {
+			for _, kb := range core.Unique(q.Kbs) {
+				obs.RecordRoute(kb, core.RouteExecution{Route: "external", Status: core.ExecStatusFailed, Reason: "not_configured", Code: "CAPABILITY_UNAVAILABLE"})
+			}
+		}
+		return nil, err
 	}
 	items, e := (&adapters.External{Configs: ps}).SearchExternal(ctx, q)
 	if e != nil {
+		if obs != nil {
+			for _, kb := range core.Unique(q.Kbs) {
+				if byKB[kb].HasExternal() {
+					obs.RecordRoute(kb, core.RouteExecution{Route: "external", Status: core.ExecStatusFailed, Reason: failureReasonFromError(e), Code: core.AsError(e).Code})
+				} else {
+					obs.RecordRoute(kb, core.RouteExecution{Route: "external", Status: core.ExecStatusSkipped, Reason: "not_configured"})
+				}
+			}
+		}
 		return nil, e
 	}
+	kbCounts := map[string]int{}
 	for i := range items {
 		for _, kb := range q.Kbs {
 			qcfg := byKB[kb]
 			for _, p := range qcfg.External {
 				if items[i].External != nil && p.ID == items[i].External.Provider && p.Revision() == items[i].External.Revision {
 					items[i].External.BindingKB = kb
+					kbCounts[kb]++
 					break
 				}
 			}
 			if items[i].External != nil && items[i].External.BindingKB != "" {
 				break
+			}
+		}
+	}
+	if obs != nil {
+		for _, kb := range core.Unique(q.Kbs) {
+			if byKB[kb].HasExternal() {
+				obs.RecordRoute(kb, core.RouteExecution{Route: "external", Status: core.ExecStatusExecuted, Count: core.IntPtr(kbCounts[kb])})
+			} else {
+				obs.RecordRoute(kb, core.RouteExecution{Route: "external", Status: core.ExecStatusSkipped, Reason: "not_configured"})
 			}
 		}
 	}

@@ -153,4 +153,49 @@ assert.ok(readerSrc.includes('const read = data?.data'), 'reader must read respo
 assert.ok(readerSrc.includes("typeof read?.text === 'string'"), 'reader must inspect data.text')
 assert.ok(readerSrc.includes('text={read.text}') && readerSrc.includes('text={window.text}'), 'reader must render data.text and data.window.text')
 
-console.log('ALL 8 webapp result-meta & rendered UI assertions PASSED')
+// 9. Verify pipelineStages uses strategy.by_kb to distinguish skipped vs failed semantic routes.
+const semExplicitOff = makeResponse({
+  action: '+ask',
+  trace: [{ stage: 'keyword', count: 3, duration_ms: 1 }, { stage: 'fusion', count: 3, duration_ms: 0 }],
+  strategy: {
+    name: '+ask',
+    semantic: false,
+    by_kb: {
+      demo: {
+        kb: 'demo',
+        status: 'executed',
+        routes: [
+          { route: 'keyword', status: 'executed', count: 3 },
+          { route: 'semantic', status: 'skipped', reason: 'explicit_off' }
+        ]
+      }
+    }
+  }
+})
+const offStages = meta.pipelineStages(semExplicitOff, true)
+assert.equal(offStages[1].label, '语义 · 跳过')
+assert.ok(offStages[1].title.includes('显式关闭'), offStages[1].title)
+
+const semFailed = makeResponse({
+  action: '+ask',
+  trace: [{ stage: 'keyword', count: 2, duration_ms: 1 }],
+  strategy: {
+    name: '+ask',
+    semantic: false,
+    by_kb: {
+      kb_fail: {
+        kb: 'kb_fail',
+        status: 'failed',
+        routes: [
+          { route: 'keyword', status: 'executed', count: 2 },
+          { route: 'semantic', status: 'failed', reason: 'backend_error', code: 'BACKEND_UNAVAILABLE' }
+        ]
+      }
+    }
+  }
+})
+const failStages = meta.pipelineStages(semFailed, true)
+assert.equal(failStages[1].label, '语义 · 失败')
+assert.ok(failStages[1].title.includes('BACKEND_UNAVAILABLE'), failStages[1].title)
+
+console.log('ALL 9 webapp result-meta & rendered UI assertions PASSED')

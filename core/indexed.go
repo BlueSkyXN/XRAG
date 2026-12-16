@@ -43,9 +43,46 @@ func (e *Engine) indexed(ctx context.Context, plan QueryPlan, owner string, resp
 	start := time.Now()
 	action := plan.Action
 	q := plan.Request
+	obs := ObserverFromContext(ctx)
 	sel, err := ir.SelectIndex(ctx, action, q, plan.Capacity)
 	if err != nil {
 		return resp, err
+	}
+	counts := countItemsByKB(sel.Items)
+	switch action {
+	case "files.tree":
+		recordMissingPerKBCounts(obs, q.Kbs, "files_tree", counts)
+	case "search.keyword":
+		recordMissingPerKBCounts(obs, q.Kbs, "keyword", counts)
+	case "search.semantic":
+		recordMissingPerKBCounts(obs, q.Kbs, "semantic", counts)
+		resp.Strategy["semantic"] = true
+	case "+ask":
+		recordMissingPerKBCounts(obs, q.Kbs, "keyword", counts)
+		semAny := false
+		if obs != nil {
+			byKB := obs.ByKB(q.Kbs)
+			for _, kb := range Unique(q.Kbs) {
+				for _, rt := range byKB[kb].Routes {
+					if rt.Route == "semantic" && rt.Status == ExecStatusExecuted {
+						semAny = true
+					}
+				}
+				if !obs.HasRoute(kb, "semantic") {
+					obs.RecordRoute(kb, RouteExecution{Route: "semantic", Status: ExecStatusSkipped, Reason: plan.Semantic.Reason})
+				}
+				if !obs.HasRoute(kb, "graph") {
+					obs.RecordRoute(kb, RouteExecution{Route: "graph", Status: ExecStatusSkipped, Reason: plan.Graph.Reason})
+				}
+				if !obs.HasRoute(kb, "external") {
+					obs.RecordRoute(kb, RouteExecution{Route: "external", Status: ExecStatusSkipped, Reason: plan.External.Reason})
+				}
+				if !obs.HasRoute(kb, "rerank") {
+					obs.RecordRoute(kb, RouteExecution{Route: "rerank", Status: ExecStatusSkipped, Reason: plan.Rerank.Reason})
+				}
+			}
+		}
+		resp.Strategy["semantic"] = semAny
 	}
 	complete := true
 	if sel.Metric != nil {
@@ -111,8 +148,9 @@ func (e *Engine) indexed(ctx context.Context, plan QueryPlan, owner string, resp
 	}
 	resp.ResultID = ID("rs_")
 	resp.SummaryRef = EncodeRef(Ref{Origin: sel.Origin, ResultID: resp.ResultID, Index: -1})
+	attachExecution(&resp, obs, action, e.Mode, q, nil)
 	if q.Trace {
-		resp.Trace = []Step{{Stage: "indexed_scope", Count: len(sel.Dependencies), Note: "metadata-only file scope; no corpus body or vectors loaded"}, {Stage: "index_match", Count: sel.Total, Note: "total fields determine exactness; a missing numeric total is not zero"}, {Stage: "result_window", Count: len(sel.Items), DurationMS: time.Since(start).Milliseconds()}}
+		resp.Trace = []Step{{Stage: "indexed_scope", Count: len(sel.Dependencies), Note: "metadata-only file scope; no corpus body or vectors loaded"}, {Stage: "index_match", Count: sel.Total, Note: "total fields determine exactness; a missing numeric total is not zero", Status: ExecStatusExecuted}, {Stage: "result_window", Count: len(sel.Items), DurationMS: time.Since(start).Milliseconds()}}
 	}
 	d := resultData{Response: resp, Items: sel.Items, Dependencies: sel.Dependencies, Request: q, Lazy: true, ViewEpoch: sel.Epoch}
 	if err = e.Repo.PutCache(ctx, resp.ResultID, Cache{Kind: "result", Owner: owner, Expires: time.Now().Add(10 * time.Minute).Unix(), Epoch: sel.Epoch, Kbs: q.Kbs, Data: json.RawMessage(JSON(d))}); err != nil {

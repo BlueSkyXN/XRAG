@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 )
@@ -152,7 +153,13 @@ func LocalEngine(p Profile, cacheDir string) (*core.Engine, error) {
 			return nil, core.Err("INVALID_ARGUMENT", "local profile needs fixed origin_id and one default_kbs entry", 400)
 		}
 		r := &adapters.Local{Root: root, Origin: p.Origin, KB: p.KBs[0], CacheDir: cacheDir}
-		return &core.Engine{Repo: r, Mode: "local"}, nil
+		return &core.Engine{
+			Repo: r,
+			Mode: "local",
+			KBCapabilities: map[string]map[string]bool{
+				p.KBs[0]: {"semantic": false, "graph": false, "rerank": false, "external": false},
+			},
+		}, nil
 	}
 	if p.Type == "direct" {
 		bindings := p.Bindings
@@ -163,6 +170,7 @@ func LocalEngine(p Profile, cacheDir string) (*core.Engine, error) {
 			bindings = []DirectBinding{{KB: p.KBs[0], Collection: p.Collection, Qdrant: p.Qdrant, Neo4j: p.Neo4j, Embedding: p.Embedding, Origin: p.Origin}}
 		}
 		group := &adapters.DirectGroup{Readers: map[string]*adapters.Direct{}, CacheDir: cacheDir}
+		kbCaps := map[string]map[string]bool{}
 		hasSemantic, hasGraph := false, false
 		for _, bind := range bindings {
 			if !core.ValidKB(bind.KB) || group.Readers[bind.KB] != nil {
@@ -193,8 +201,14 @@ func LocalEngine(p Profile, cacheDir string) (*core.Engine, error) {
 				hasGraph = true
 			}
 			group.Readers[bind.KB] = d
+			kbCaps[bind.KB] = map[string]bool{
+				"semantic": d.Q != nil && d.Q.Embed != nil,
+				"graph":    d.Neo != nil,
+				"rerank":   false,
+				"external": false,
+			}
 		}
-		engine := &core.Engine{Repo: group, Mode: "direct"}
+		engine := &core.Engine{Repo: group, Mode: "direct", KBCapabilities: kbCaps}
 		if hasSemantic {
 			engine.Semantic = group
 		}
@@ -1055,6 +1069,51 @@ func table(out io.Writer, v any) error {
 	}
 	for _, note := range r.Notes {
 		fmt.Fprintf(out, "note: %s\n", note)
+	}
+	if byKB, ok := core.ExtractKBExecutions(r.Strategy); ok {
+		showByKB := len(byKB) > 1
+		if !showByKB {
+			for _, ex := range byKB {
+				if ex.Status == core.ExecStatusFailed || ex.Status == core.ExecStatusInsufficientRecord {
+					showByKB = true
+					break
+				}
+				for _, rt := range ex.Routes {
+					if rt.Status == core.ExecStatusFailed || (rt.Status == core.ExecStatusSkipped && rt.Reason != "not_requested" && rt.Reason != "not_applicable") {
+						showByKB = true
+						break
+					}
+				}
+			}
+		}
+		if showByKB {
+			kbs := make([]string, 0, len(byKB))
+			for kb := range byKB {
+				kbs = append(kbs, kb)
+			}
+			sort.Strings(kbs)
+			for _, kb := range kbs {
+				ex := byKB[kb]
+				parts := []string{}
+				for _, rt := range ex.Routes {
+					if rt.Status == core.ExecStatusSkipped && (rt.Reason == "not_requested" || rt.Reason == "not_applicable") {
+						continue
+					}
+					label := rt.Route + "=" + rt.Status
+					if rt.Code != "" {
+						label += ":" + rt.Code
+					} else if rt.Reason != "" {
+						label += ":" + rt.Reason
+					}
+					parts = append(parts, label)
+				}
+				if len(parts) > 0 {
+					fmt.Fprintf(out, "kb %s: %s (%s)\n", kb, ex.Status, strings.Join(parts, ", "))
+				} else {
+					fmt.Fprintf(out, "kb %s: %s\n", kb, ex.Status)
+				}
+			}
+		}
 	}
 	if r.Action == "files.read" {
 		if data, ok := r.Data.(map[string]any); ok {

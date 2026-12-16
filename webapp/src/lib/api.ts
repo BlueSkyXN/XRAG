@@ -74,7 +74,25 @@ export type Coverage = {
   scope_basis: string
 }
 
-export type TraceStep = { stage: string; count: number; duration_ms: number; note?: string; ids?: string[] }
+export type ExecutionStatus = 'executed' | 'skipped' | 'failed' | 'insufficient_record'
+
+export type RouteExecution = {
+  route: string
+  status: ExecutionStatus | string
+  reason?: string
+  code?: string
+  count?: number
+}
+
+export type KBExecution = {
+  kb: string
+  status: ExecutionStatus | string
+  capabilities?: Record<string, boolean>
+  routes?: RouteExecution[]
+  note?: string
+}
+
+export type TraceStep = { stage: string; count: number; duration_ms: number; note?: string; ids?: string[]; kb?: string; status?: string; reason?: string }
 
 export type Edge = {
   support_id: string
