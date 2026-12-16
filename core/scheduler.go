@@ -520,31 +520,48 @@ func BuildVariantLexicalQuery(spec CodeVariantSpec) string {
 // ---------- C2 causal/phenomenon & ambiguity detection (pure) ----------
 
 var (
-	causalQueryCues = []string{
-		"为什么", "为何", "原因", "根因", "怎么处理", "如何处理", "怎么办", "怎么解决", "如何解决",
+	causeQueryCues = []string{
+		"为什么", "为何", "原因", "根因", "why", "cause", "root cause",
+	}
+	actionQueryCues = []string{
+		"怎么处理", "如何处理", "怎么办", "怎么解决", "如何解决",
 		"处理方法", "措施", "排查", "解决", "怎么修复", "如何修复",
-		"why", "cause", "root cause", "how to fix", "remediation", "troubleshoot",
+		"how to fix", "remediation", "troubleshoot",
 	}
 	phenomenonCues = []string{
 		"现象", "症状", "故障现象", "异常现象", "问题描述", "symptom", "phenomenon", "observation",
 	}
-	causeOrActionCues = []string{
-		"原因", "根因", "处理", "措施", "解决", "修复", "处置", "整改",
-		"cause", "root cause", "resolution", "remediation", "fix", "mitigation",
+	causeSectionCues = []string{
+		"原因", "根因", "cause", "root cause",
 	}
+	actionSectionCues = []string{
+		"处理", "措施", "解决", "修复", "处置", "整改", "resolution", "remediation", "fix", "mitigation",
+	}
+	causeOrActionCues = append(append([]string{}, causeSectionCues...), actionSectionCues...)
 )
 
-func isCausalOrActionQuery(q string) bool {
+func queryTargetSectionCues(q string) (isCausalOrAction bool, wantCues []string) {
 	lower := strings.ToLower(strings.TrimSpace(q))
 	if lower == "" {
-		return false
+		return false, nil
 	}
-	for _, cue := range causalQueryCues {
-		if strings.Contains(lower, cue) {
-			return true
-		}
+	wantCause := containsAnyCue(lower, causeQueryCues)
+	wantAction := containsAnyCue(lower, actionQueryCues)
+	switch {
+	case wantCause && wantAction:
+		return true, causeOrActionCues
+	case wantCause:
+		return true, causeSectionCues
+	case wantAction:
+		return true, actionSectionCues
+	default:
+		return false, nil
 	}
-	return false
+}
+
+func isCausalOrActionQuery(q string) bool {
+	ok, _ := queryTargetSectionCues(q)
+	return ok
 }
 
 func containsAnyCue(s string, cues []string) bool {
@@ -1057,7 +1074,7 @@ func (e *Engine) runBoundedSchedule(ctx context.Context, in scheduleInput) ([]It
 
 	// Priority 2: Bounded same-version contextual readback when asking cause/action
 	// and the top hit lands on a phenomenon section (SPEC §6.2, C2/T11).
-	if isCausalOrActionQuery(in.Request.Q) && len(baseline) > 0 && baseline[0].External == nil && baseline[0].Kind == "chunk" && baseline[0].ChunkID != "" && baseline[0].Ref != "" {
+	if wantReadback, targetCues := queryTargetSectionCues(in.Request.Q); wantReadback && len(baseline) > 0 && baseline[0].External == nil && baseline[0].Kind == "chunk" && baseline[0].ChunkID != "" && baseline[0].Ref != "" {
 		topHit := baseline[0]
 		topChunk, ok := in.Chunks[topHit.ChunkID]
 		topText := topHit.Text
@@ -1072,8 +1089,8 @@ func (e *Engine) runBoundedSchedule(ctx context.Context, in scheduleInput) ([]It
 			report.FollowUpAction = ScheduleActionContextReadback
 			report.Trigger = "causal_query_on_phenomenon_hit"
 
-			// Check if adjacent causal/remediation chunk in the ±contextLines window is already returned.
-			if adjacentCauseAlreadyReturned(baseline, in.Request.Limit, topChunk, in.Chunks, budget.ContextLines) {
+			// Check if adjacent target section (cause for "why", action for "how to fix") in the ±contextLines window is already returned.
+			if adjacentCauseAlreadyReturned(baseline, in.Request.Limit, topChunk, in.Chunks, budget.ContextLines, targetCues) {
 				return finish(
 					baseline,
 					ScheduleStopNotTriggered,
@@ -1272,7 +1289,7 @@ func (e *Engine) runBoundedSchedule(ctx context.Context, in scheduleInput) ([]It
 			}
 
 			// Select the best adjacent allowed chunk overlapping the verified ±N line window.
-			adjChunk := selectAdjacentWindowChunk(doc.Chunks, *ch, *win, in.Chunks, baseline)
+			adjChunk := selectAdjacentWindowChunk(doc.Chunks, *ch, *win, in.Chunks, baseline, targetCues)
 			if adjChunk == nil {
 				return finish(
 					baseline,
@@ -1603,11 +1620,14 @@ func mergeCodeVariantItems(baseline, variantItems []Item, exactMatchedKeys map[s
 	return merged, added, promoted, extraChars, targetRefs, budgetClipped
 }
 
-func adjacentCauseAlreadyReturned(baseline []Item, limit int, topChunk Chunk, allowed map[string]Chunk, ctxLines int) bool {
+func adjacentCauseAlreadyReturned(baseline []Item, limit int, topChunk Chunk, allowed map[string]Chunk, ctxLines int, targetCues []string) bool {
 	if limit <= 0 {
 		limit = DefaultLimit
 	}
-	topN := min(len(baseline), limit)
+	if len(targetCues) == 0 {
+		targetCues = causeOrActionCues
+	}
+	topN := min(len(baseline), min(limit, 5))
 	winLo := max(1, topChunk.LineStart-ctxLines)
 	winHi := topChunk.LineEnd + ctxLines
 
@@ -1633,7 +1653,7 @@ func adjacentCauseAlreadyReturned(baseline []Item, limit int, topChunk Chunk, al
 		adjacentTotal++
 		if inBaseline[id] {
 			adjacentPresent++
-			if len(c.Heading) > 0 && containsAnyCue(c.Heading[len(c.Heading)-1], causeOrActionCues) {
+			if len(c.Heading) > 0 && containsAnyCue(c.Heading[len(c.Heading)-1], targetCues) {
 				return true
 			}
 		}
@@ -1641,7 +1661,10 @@ func adjacentCauseAlreadyReturned(baseline []Item, limit int, topChunk Chunk, al
 	return adjacentTotal > 0 && adjacentTotal == adjacentPresent
 }
 
-func selectAdjacentWindowChunk(docChunks []Chunk, citeChunk Chunk, win ReadWindow, allowed map[string]Chunk, baseline []Item) *Chunk {
+func selectAdjacentWindowChunk(docChunks []Chunk, citeChunk Chunk, win ReadWindow, allowed map[string]Chunk, baseline []Item, targetCues []string) *Chunk {
+	if len(targetCues) == 0 {
+		targetCues = causeOrActionCues
+	}
 	inBase := map[string]bool{}
 	for _, it := range baseline {
 		if it.ChunkID != "" {
@@ -1675,10 +1698,12 @@ func selectAdjacentWindowChunk(docChunks []Chunk, citeChunk Chunk, win ReadWindo
 		if c.LineStart >= citeChunk.LineEnd {
 			sc += 10 // prefer following section (cause/action typically follows phenomenon)
 		}
-		if len(c.Heading) > 0 && containsAnyCue(c.Heading[len(c.Heading)-1], causeOrActionCues) {
-			sc += 20
-		} else if containsAnyCue(trimmed, causeOrActionCues) {
-			sc += 5
+		if len(c.Heading) > 0 && containsAnyCue(c.Heading[len(c.Heading)-1], targetCues) {
+			sc += 30
+		} else if len(c.Heading) > 0 && containsAnyCue(c.Heading[len(c.Heading)-1], causeOrActionCues) {
+			sc += 15
+		} else if containsAnyCue(trimmed, targetCues) {
+			sc += 8
 		}
 		cands = append(cands, candidate{chunk: c, score: sc})
 	}
