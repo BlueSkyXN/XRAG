@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"regexp"
+	"strings"
 	"testing"
 
 	"github.com/BlueSkyXN/XRAG/adapters"
@@ -222,3 +223,165 @@ title: "编号边界与连续出现样本"
 		})
 	}
 }
+
+// TestC2ContextualReadbackSameVersionAndScopeGuards verifies R11/T11 on real
+// Server and Local engines: ±4-line window readback on the same historical ref,
+// partial-chunk handle scope guards (handles.describe unit check), wrong-file
+// and adjacent unrelated section noise fixtures, and local SCOPE_CHANGED invalidation.
+func TestC2ContextualReadbackSameVersionAndScopeGuards(t *testing.T) {
+	logGapV1 := `---
+title: "现场案例：运行记录中断"
+---
+# 现场案例：运行记录中断
+
+## 现象
+设备连续运行约两周后，后台再也看不到新的运行记录，但设备本身工作正常。
+
+## 原因
+写入队列被长期占满，后续条目全部被丢弃；队列满时设备只上报一次告警。
+
+## 处理
+清理存储空间并调低采样频率后，运行记录恢复。
+`
+	logGapV2 := strings.Replace(logGapV1, "写入队列被长期占满", "新版改写原因：磁盘自动休眠", 1)
+
+	restrictedDoc := `---
+title: "受限分段文档"
+---
+# 受限分段文档
+
+## 现象
+受限案例的现象线索：采样延迟突然升高。
+
+## 原因
+受限内部原因SECRET99：仅授权全文件范围时才可阅读。
+`
+	noiseAdjDoc := `---
+title: "邻段无关噪声样本"
+---
+# 邻段无关噪声样本
+
+## 现象
+噪声样本中只写了后台告警灯闪烁现象。
+
+## 值班表与联系方式
+周一至周五值班室 A 分机 8001，与故障原因无关。
+`
+
+	s, srvEngine := setup(t)
+	pub(t, s, "cases/log-gap.md", logGapV1)
+	pub(t, s, "cases/restricted.md", restrictedDoc)
+	pub(t, s, "cases/noise-adj.md", noiseAdjDoc)
+
+	// 1. Positive + same-version ref check (Server):
+	//    Top hit lands on ## 现象 (does not contain cause); update doc to v2;
+	//    files.read(ref=topHit.Ref, context_lines=4) must still read v1's window!
+	askV1 := run(t, srvEngine, "+ask", core.Request{Q: "为什么后台看不到新的运行记录", Limit: 5})
+	if askV1.Returned == 0 || askV1.Items[0].Path != "cases/log-gap.md" {
+		t.Fatalf("expected top hit in cases/log-gap.md, got %+v", askV1.Items)
+	}
+	topHit := askV1.Items[0]
+	if strings.Contains(topHit.Text, "写入队列被长期占满") {
+		t.Fatalf("expected initial hit to land on phenomenon section only, got %q", topHit.Text)
+	}
+
+	// Publish v2 after initial hit was obtained.
+	pub(t, s, "cases/log-gap.md", logGapV2)
+
+	// Read ±4 lines using the SAME v1 ref.
+	rb := run(t, srvEngine, "files.read", core.Request{Ref: topHit.Ref, ContextLines: 4})
+	data, ok := rb.Data.(core.ReadData)
+	if !ok || data.Window == nil {
+		t.Fatalf("expected ReadData with Window, got %+v", rb.Data)
+	}
+	if data.Edition != topHit.Edition || data.FileHash != topHit.FileHash {
+		t.Fatalf("version drift: got edition=%q hash=%q, want edition=%q hash=%q", data.Edition, data.FileHash, topHit.Edition, topHit.FileHash)
+	}
+	if data.Freshness != "historical" {
+		t.Fatalf("expected freshness=historical after v2 publish, got %q", data.Freshness)
+	}
+	if !strings.Contains(data.Window.Text, "写入队列被长期占满") {
+		t.Fatalf("expected v1 cause sentence in ±4-line window, got %q", data.Window.Text)
+	}
+	if strings.Contains(data.Window.Text, "磁盘自动休眠") {
+		t.Fatalf("v2 text leaked into v1 ref readback: %q", data.Window.Text)
+	}
+	if data.Window.LineStart != 2 || data.Window.LineEnd != 12 {
+		t.Fatalf("unexpected window line bounds: [%d, %d]", data.Window.LineStart, data.Window.LineEnd)
+	}
+	if len([]rune(data.Window.Text)) <= len([]rune(data.Text)) {
+		t.Fatalf("expected extra chars read in window beyond chunk text")
+	}
+
+	// Contrast: reading by path gets v2.
+	curr := run(t, srvEngine, "files.read", core.Request{Path: "cases/log-gap.md", Kbs: []string{"demo"}})
+	currData := curr.Data.(core.ReadData)
+	if !strings.Contains(currData.Text, "磁盘自动休眠") {
+		t.Fatalf("expected current path read to return v2, got %q", currData.Text)
+	}
+
+	// 2. Negative (b): Partial-chunk scope guard via handles.describe.
+	//    Save a handle containing ONLY chunk 1 (## 现象) of cases/restricted.md.
+	partialKW := run(t, srvEngine, "search.keyword", core.Request{Q: "现象线索", SaveScope: "required"})
+	if partialKW.Handle == "" || partialKW.Returned != 1 {
+		t.Fatalf("expected 1-chunk handle, got %+v", partialKW)
+	}
+	descPartial := run(t, srvEngine, "handles.describe", core.Request{ID: partialKW.Handle})
+	if descPartial.Total.Unit != "chunks" {
+		t.Fatalf("partial scope handle unit = %q, want chunks", descPartial.Total.Unit)
+	}
+	// Verify why C2 MUST stop when unit != "files": raw files.read with context_lines=4
+	// on that chunk ref would expose chunk 2 ("受限内部原因SECRET99") from the same file body.
+	rawBypass := run(t, srvEngine, "files.read", core.Request{Ref: partialKW.Items[0].Ref, ContextLines: 4})
+	rawBypassData := rawBypass.Data.(core.ReadData)
+	if rawBypassData.Window == nil || !strings.Contains(rawBypassData.Window.Text, "受限内部原因SECRET99") {
+		t.Fatalf("fixture sanity check failed: expected raw unguarded context_lines=4 to cross into chunk 2")
+	}
+	// Contrast: whole-file handle reports unit == "files" -> verified whole-file scope.
+	wholeTree := run(t, srvEngine, "files.tree", core.Request{
+		Filters:   []core.Filter{{Field: "path", Op: "eq", Value: "cases/restricted.md"}},
+		SaveScope: "required",
+	})
+	descWhole := run(t, srvEngine, "handles.describe", core.Request{ID: wholeTree.Handle})
+	if descWhole.Total.Unit != "files" {
+		t.Fatalf("whole-file handle unit = %q, want files", descWhole.Total.Unit)
+	}
+
+	// 3. Negative (c): Adjacent section is unrelated noise.
+	noiseKW := run(t, srvEngine, "search.keyword", core.Request{Q: "告警灯闪烁"})
+	if noiseKW.Returned != 1 {
+		t.Fatalf("expected 1 hit in noise-adj.md, got %+v", noiseKW)
+	}
+	noiseRB := run(t, srvEngine, "files.read", core.Request{Ref: noiseKW.Items[0].Ref, ContextLines: 4})
+	noiseData := noiseRB.Data.(core.ReadData)
+	if noiseData.Window == nil || !strings.Contains(noiseData.Window.Text, "值班表与联系方式") {
+		t.Fatalf("expected unrelated adjacent section in window, got %+v", noiseData.Window)
+	}
+	if strings.Contains(noiseData.Window.Text, "写入队列被长期占满") {
+		t.Fatalf("unexpected target evidence in unrelated noise doc")
+	}
+
+	// 4. Local mode: ±4-line readback recovers cause before change, and fails with SCOPE_CHANGED after change.
+	localRoot := t.TempDir()
+	localPath := filepath.Join(localRoot, "cases", "log-gap.md")
+	must(t, os.MkdirAll(filepath.Dir(localPath), 0755))
+	must(t, os.WriteFile(localPath, []byte(logGapV1), 0600))
+	localEngine := &core.Engine{
+		Repo: &adapters.Local{Root: localRoot, Origin: "local-c2", KB: "demo", CacheDir: t.TempDir()},
+		Mode: "local",
+	}
+	locAsk := run(t, localEngine, "+ask", core.Request{Q: "为什么后台看不到新的运行记录", Limit: 5})
+	if locAsk.Returned == 0 || strings.Contains(locAsk.Items[0].Text, "写入队列被长期占满") {
+		t.Fatalf("unexpected local initial hit: %+v", locAsk.Items)
+	}
+	locRB := run(t, localEngine, "files.read", core.Request{Ref: locAsk.Items[0].Ref, ContextLines: 4})
+	locData := locRB.Data.(core.ReadData)
+	if locData.Window == nil || !strings.Contains(locData.Window.Text, "写入队列被长期占满") {
+		t.Fatalf("expected local ±4-line window to recover cause, got %+v", locData.Window)
+	}
+	// Modify file on disk -> same-ref readback must reject with SCOPE_CHANGED rather than silently mixing versions.
+	must(t, os.WriteFile(localPath, []byte(logGapV2), 0600))
+	_, err := localEngine.Run(ctx, "files.read", core.Request{Kbs: []string{"demo"}, Ref: locAsk.Items[0].Ref, ContextLines: 4}, "owner")
+	code(t, err, "SCOPE_CHANGED")
+}
+

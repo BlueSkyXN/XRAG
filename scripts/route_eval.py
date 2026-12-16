@@ -868,6 +868,191 @@ def supplement_ranked_with_code_variants(base_items: list[dict], variant_items: 
     }
 
 
+# ---------- C2: bounded contextual readback (opt-in experiment, R11/T11) ----------
+
+C2_DEFAULT_CONTEXT_LINES = 4
+
+
+def clip_window_to_allowed_lines(window: dict, allowed_line_range: tuple[int, int] | None) -> dict:
+    """将 files.read 返回的 window 严格裁剪到已验证的允许行区间内，绝不暴露越界行。"""
+    if not window or allowed_line_range is None:
+        return dict(window or {})
+    al_lo, al_hi = allowed_line_range
+    w_lo = window.get('line_start')
+    w_hi = window.get('line_end')
+    text = window.get('text') or ''
+    if w_lo is None or w_hi is None or w_lo > w_hi:
+        return {**window, 'text': '', 'clipped': True}
+    new_lo = max(w_lo, al_lo)
+    new_hi = min(w_hi, al_hi)
+    if new_lo > new_hi:
+        return {**window, 'line_start': new_lo, 'line_end': new_hi, 'text': '', 'clipped': True}
+    lines = text.split('\n')
+    start_idx = new_lo - w_lo
+    end_idx = new_hi - w_lo + 1
+    clipped_lines = lines[start_idx:end_idx]
+    return {
+        **window,
+        'line_start': new_lo,
+        'line_end': new_hi,
+        'text': '\n'.join(clipped_lines),
+        'clipped': (new_lo != w_lo) or (new_hi != w_hi),
+    }
+
+
+def verify_readback_scope(
+    base_route: dict,
+    *,
+    context_lines: int = C2_DEFAULT_CONTEXT_LINES,
+    scope_policy: dict | None = None,
+    describe_handle_fn=None,
+) -> dict:
+    """在执行 ±N 行补读前校验允许区间；无法证明上下文位于允许范围时必须停止补读。"""
+    if base_route.get('error'):
+        return {'allowed': False, 'reason': 'base_route_error', 'scope_check_steps': 0, 'allowed_line_range': None}
+    items = base_route.get('items') or []
+    if not items:
+        return {'allowed': False, 'reason': 'no_top_hit', 'scope_check_steps': 0, 'allowed_line_range': None}
+    top_hit = items[0]
+    if not top_hit.get('ref'):
+        return {'allowed': False, 'reason': 'missing_ref', 'scope_check_steps': 0, 'allowed_line_range': None}
+    if context_lines <= 0:
+        return {'allowed': False, 'reason': 'zero_context_lines', 'scope_check_steps': 0, 'allowed_line_range': None}
+
+    policy = dict(scope_policy or {})
+    mode = policy.get('mode')
+    within_handle = policy.get('within_handle') or base_route.get('within')
+    allowed_line_range = policy.get('allowed_line_range')
+
+    if mode == 'unverified':
+        return {'allowed': False, 'reason': 'unverified_allowed_bounds', 'scope_check_steps': 0, 'allowed_line_range': None}
+
+    # 若存在 within 句柄，必须通过 handle_describe 验证其是否为整文件范围；局部块句柄不可越块补读。
+    if within_handle:
+        if describe_handle_fn is None:
+            return {'allowed': False, 'reason': 'unverified_allowed_bounds', 'scope_check_steps': 0, 'allowed_line_range': None}
+        desc = describe_handle_fn(within_handle)
+        if desc.get('error') or 'body' not in desc:
+            return {'allowed': False, 'reason': 'unverified_allowed_bounds', 'scope_check_steps': 1, 'allowed_line_range': None, 'describe_error': desc.get('error')}
+        body = desc['body']
+        total = body.get('total') or {}
+        unit = total.get('unit')
+        if unit != 'files':
+            return {
+                'allowed': False,
+                'reason': 'partial_chunk_scope_unverified_bounds',
+                'scope_check_steps': 1,
+                'allowed_line_range': None,
+                'handle_unit': unit,
+                'handle_basis': (body.get('data') or {}).get('set_semantics') or total.get('scope'),
+            }
+        return {
+            'allowed': True,
+            'reason': 'whole_file_handle_verified',
+            'scope_check_steps': 1,
+            'allowed_line_range': allowed_line_range,
+            'handle_unit': unit,
+            'handle_basis': (body.get('data') or {}).get('set_semantics') or total.get('scope'),
+        }
+
+    # 局部/片段授权模式：必须提供明确且可核验的 allowed_line_range，且须覆盖命中行之外的允许上下文。
+    if mode == 'partial_scope':
+        if not allowed_line_range or len(allowed_line_range) != 2:
+            return {'allowed': False, 'reason': 'unverified_allowed_bounds', 'scope_check_steps': 0, 'allowed_line_range': None}
+        al_lo, al_hi = int(allowed_line_range[0]), int(allowed_line_range[1])
+        c_lo, c_hi = top_hit.get('line_start'), top_hit.get('line_end') or top_hit.get('line_start')
+        if c_lo is None or c_hi is None or al_lo > al_hi:
+            return {'allowed': False, 'reason': 'unverified_allowed_bounds', 'scope_check_steps': 0, 'allowed_line_range': None}
+        if al_lo > c_lo or al_hi < c_hi:
+            return {'allowed': False, 'reason': 'hit_outside_allowed_range', 'scope_check_steps': 0, 'allowed_line_range': None}
+        if al_lo == c_lo and al_hi == c_hi:
+            return {'allowed': False, 'reason': 'allowed_range_equals_hit_only', 'scope_check_steps': 0, 'allowed_line_range': None}
+        if policy.get('strict_bounds') and (al_lo > max(1, c_lo - context_lines) or al_hi < c_hi + context_lines):
+            return {'allowed': False, 'reason': 'unverified_allowed_bounds', 'scope_check_steps': 0, 'allowed_line_range': None}
+        return {'allowed': True, 'reason': 'partial_scope_bounds_verified', 'scope_check_steps': 0, 'allowed_line_range': (al_lo, al_hi)}
+
+    # 默认（无 within 限制的整库查询，且未被标记为未知/局部范围）
+    return {'allowed': True, 'reason': 'whole_kb_scope_verified', 'scope_check_steps': 0, 'allowed_line_range': allowed_line_range}
+
+
+def score_c2_readback(route: dict, expected: list[dict], prefix: str, k: int = K) -> dict:
+    """分开报告首次命中证据与补读新增证据，以及额外阅读字符与额外步数。"""
+    base_items = route.get('base_items') or []
+    readback_item = route.get('readback_item')
+    c2_meta = dict(route.get('c2_meta') or {})
+    if route.get('error') and not base_items:
+        return {
+            'hit': False, 'all_hit': False, 'recall': 0.0, 'rr': 0.0,
+            'file_hit': False, 'file_recall': 0.0,
+            'matched_targets': 0, 'expected_targets': len(expected),
+            'actual_files': [],
+            'initial': {
+                'hit': False, 'all_hit': False, 'recall': 0.0, 'rr': 0.0,
+                'file_hit': False, 'file_recall': 0.0,
+                'matched_targets': 0, 'expected_targets': len(expected),
+            },
+            'c2': {
+                **c2_meta,
+                'top_hit_file': None,
+                'top_hit_file_matches_expected': False,
+                'readback_hit': False,
+                'readback_matched_targets': 0,
+                'newly_gained_hit': False,
+                'newly_gained_targets': 0,
+                'readback_gained_evidence': False,
+                'wasted_readback': False,
+            },
+        }
+
+    initial = retrieval_scores(base_items, expected, prefix, k=k)
+    top_k = base_items[:k]
+    initial_matched = {
+        idx for idx, exp in enumerate(expected)
+        if any(item_matches(it, exp, prefix) for it in top_k)
+    }
+    readback_matched = {
+        idx for idx, exp in enumerate(expected)
+        if readback_item is not None and item_matches(readback_item, exp, prefix)
+    }
+    newly_gained = readback_matched - initial_matched
+    combined_matched = initial_matched | readback_matched
+
+    combined_hit = bool(combined_matched)
+    combined_all_hit = bool(expected) and len(combined_matched) == len(expected)
+    combined_recall = len(combined_matched) / len(expected) if expected else 0.0
+    combined_rr = max(initial['rr'], 1.0) if readback_matched else initial['rr']
+
+    top_path = base_items[0].get('path') if base_items else None
+    top_rel = next(iter(strip([top_path], prefix)), None) if top_path else None
+    expected_rel_files = {exp['path'] for exp in expected}
+    top_file_matches = bool(top_rel and top_rel in expected_rel_files)
+    executed = bool(c2_meta.get('executed'))
+
+    return {
+        'hit': combined_hit,
+        'all_hit': combined_all_hit,
+        'recall': combined_recall,
+        'rr': combined_rr,
+        'file_hit': initial['file_hit'],
+        'file_recall': initial['file_recall'],
+        'matched_targets': len(combined_matched),
+        'expected_targets': len(expected),
+        'actual_files': sorted(strip({it.get('path') for it in top_k if it.get('path')}, prefix)),
+        'initial': initial,
+        'c2': {
+            **c2_meta,
+            'top_hit_file': top_rel,
+            'top_hit_file_matches_expected': top_file_matches,
+            'readback_hit': bool(readback_matched),
+            'readback_matched_targets': len(readback_matched),
+            'newly_gained_hit': (not initial['hit']) and combined_hit,
+            'newly_gained_targets': len(newly_gained),
+            'readback_gained_evidence': bool(newly_gained),
+            'wasted_readback': executed and not newly_gained,
+        },
+    }
+
+
 # ---------- route execution ----------
 
 class Runner:
@@ -1204,6 +1389,285 @@ class Runner:
             }
         return routes
 
+    def c2_context_readback(
+        self,
+        base_route: dict,
+        *,
+        base_route_name: str = '',
+        context_lines: int = C2_DEFAULT_CONTEXT_LINES,
+        scope_policy: dict | None = None,
+    ) -> dict:
+        """C2 独立回读步骤（在 text_routes 之外）：使用首条命中的同版本 ref 补读前后 ±4 行。"""
+        base_items = list(base_route.get('items') or [])
+        base_steps = base_route.get('steps', 0)
+        base_ms = base_route.get('ms', 0.0)
+        base_model_calls = base_route.get('model_calls', 0)
+        base_err = base_route.get('error')
+
+        extra_step_records: list[dict] = []
+
+        def _describe_handle(hid: str) -> dict:
+            if 'handle_describe' not in self.tools:
+                return {'error': 'MODE_UNSUPPORTED', 'ms': 0.0, 'model_calls': 0}
+            res = self.call('handle_describe', {'id': hid})
+            extra_step_records.append(res)
+            return res
+
+        check = verify_readback_scope(
+            base_route,
+            context_lines=context_lines,
+            scope_policy=scope_policy,
+            describe_handle_fn=_describe_handle,
+        )
+        scope_check_steps = len(extra_step_records)
+        if not check['allowed']:
+            extra_ms = sum(s.get('ms', 0.0) for s in extra_step_records)
+            extra_mc = sum(s.get('model_calls', 0) for s in extra_step_records)
+            return {
+                'steps': base_steps + scope_check_steps,
+                'ms': base_ms + extra_ms,
+                'model_calls': base_model_calls + extra_mc,
+                'error': base_err,
+                'items': base_items,
+                'base_items': base_items,
+                'readback_item': None,
+                'c2_readback': True,
+                'c1_meta': base_route.get('c1_meta'),
+                'c2_meta': {
+                    'base_route': base_route_name,
+                    'context_lines': context_lines,
+                    'executed': False,
+                    'scope_verified': False,
+                    'stop_reason': check['reason'],
+                    'same_version_verified': None,
+                    'extra_steps': scope_check_steps,
+                    'scope_check_steps': scope_check_steps,
+                    'readback_calls': 0,
+                    'initial_hit_chars': len(base_items[0].get('text') or '') if base_items else 0,
+                    'read_base_chars': 0,
+                    'window_total_chars': 0,
+                    'extra_chars': 0,
+                    'window_line_start': None,
+                    'window_line_end': None,
+                    'cite_start': base_items[0].get('line_start') if base_items else None,
+                    'cite_end': base_items[0].get('line_end') if base_items else None,
+                    'total_lines': None,
+                    'edition': base_items[0].get('edition') if base_items else None,
+                    'freshness': None,
+                },
+            }
+
+        if 'files_read' not in self.tools:
+            return {
+                'steps': base_steps + scope_check_steps,
+                'ms': base_ms + sum(s.get('ms', 0.0) for s in extra_step_records),
+                'model_calls': base_model_calls,
+                'error': 'MODE_UNSUPPORTED',
+                'items': base_items,
+                'base_items': base_items,
+                'readback_item': None,
+                'c2_readback': True,
+                'c1_meta': base_route.get('c1_meta'),
+                'c2_meta': {
+                    'base_route': base_route_name,
+                    'context_lines': context_lines,
+                    'executed': False,
+                    'scope_verified': True,
+                    'stop_reason': 'files_read_unavailable',
+                    'same_version_verified': False,
+                    'extra_steps': scope_check_steps,
+                    'scope_check_steps': scope_check_steps,
+                    'readback_calls': 0,
+                    'initial_hit_chars': len(base_items[0].get('text') or ''),
+                    'read_base_chars': 0,
+                    'window_total_chars': 0,
+                    'extra_chars': 0,
+                },
+            }
+
+        top_hit = base_items[0]
+        read_args: dict = {'ref': top_hit['ref'], 'context_lines': context_lines}
+        if self.kbs:
+            read_args['kbs'] = self.kbs
+        rr = self.call('files_read', read_args)
+        extra_step_records.append(rr)
+        extra_ms = sum(s.get('ms', 0.0) for s in extra_step_records)
+        extra_mc = sum(s.get('model_calls', 0) for s in extra_step_records)
+        initial_hit_chars = len(top_hit.get('text') or '')
+
+        if 'body' not in rr:
+            return {
+                'steps': base_steps + len(extra_step_records),
+                'ms': base_ms + extra_ms,
+                'model_calls': base_model_calls + extra_mc,
+                'error': rr.get('error'),
+                'items': base_items,
+                'base_items': base_items,
+                'readback_item': None,
+                'c2_readback': True,
+                'c1_meta': base_route.get('c1_meta'),
+                'c2_meta': {
+                    'base_route': base_route_name,
+                    'context_lines': context_lines,
+                    'executed': True,
+                    'scope_verified': True,
+                    'stop_reason': 'readback_error',
+                    'readback_error': rr.get('error'),
+                    'same_version_verified': False,
+                    'extra_steps': len(extra_step_records),
+                    'scope_check_steps': scope_check_steps,
+                    'readback_calls': 1,
+                    'initial_hit_chars': initial_hit_chars,
+                    'read_base_chars': 0,
+                    'window_total_chars': 0,
+                    'extra_chars': 0,
+                },
+            }
+
+        data = (rr['body'].get('data') or {})
+        raw_window = data.get('window')
+        same_path = (data.get('path') == top_hit.get('path'))
+        same_edition = (not top_hit.get('edition')) or (data.get('edition') == top_hit.get('edition'))
+        same_hash = (not top_hit.get('file_hash')) or (data.get('file_hash') == top_hit.get('file_hash'))
+        same_version_verified = bool(same_path and same_edition and same_hash)
+
+        read_base_chars = len(data.get('text') or '')
+        if not raw_window or not raw_window.get('text'):
+            return {
+                'steps': base_steps + len(extra_step_records),
+                'ms': base_ms + extra_ms,
+                'model_calls': base_model_calls + extra_mc,
+                'error': None,
+                'items': base_items,
+                'base_items': base_items,
+                'readback_item': None,
+                'c2_readback': True,
+                'c1_meta': base_route.get('c1_meta'),
+                'c2_meta': {
+                    'base_route': base_route_name,
+                    'context_lines': context_lines,
+                    'executed': True,
+                    'scope_verified': True,
+                    'stop_reason': 'window_unavailable',
+                    'same_version_verified': same_version_verified,
+                    'extra_steps': len(extra_step_records),
+                    'scope_check_steps': scope_check_steps,
+                    'readback_calls': 1,
+                    'initial_hit_chars': initial_hit_chars,
+                    'read_base_chars': read_base_chars,
+                    'window_total_chars': 0,
+                    'extra_chars': 0,
+                    'window_line_start': None,
+                    'window_line_end': None,
+                    'cite_start': top_hit.get('line_start'),
+                    'cite_end': top_hit.get('line_end'),
+                    'total_lines': None,
+                    'edition': data.get('edition'),
+                    'freshness': data.get('freshness'),
+                },
+            }
+
+        window = clip_window_to_allowed_lines(raw_window, check.get('allowed_line_range'))
+        window_text = window.get('text') or ''
+        window_total_chars = len(window_text)
+        extra_chars = max(0, window_total_chars - read_base_chars)
+        readback_item = {
+            'path': data.get('path') or top_hit.get('path'),
+            'text': window_text,
+            'kb': data.get('kb') or top_hit.get('kb'),
+            'ref': data.get('ref') or top_hit.get('ref'),
+            'edition': data.get('edition'),
+            'file_hash': data.get('file_hash'),
+            'kind': 'readback_window',
+            'line_start': window.get('line_start'),
+            'line_end': window.get('line_end'),
+            'cite_start': window.get('cite_start'),
+            'cite_end': window.get('cite_end'),
+        }
+        return {
+            'steps': base_steps + len(extra_step_records),
+            'ms': base_ms + extra_ms,
+            'model_calls': base_model_calls + extra_mc,
+            'error': None,
+            'items': [readback_item, *base_items[1:]],
+            'base_items': base_items,
+            'readback_item': readback_item,
+            'c2_readback': True,
+            'c1_meta': base_route.get('c1_meta'),
+            'c2_meta': {
+                'base_route': base_route_name,
+                'context_lines': context_lines,
+                'executed': True,
+                'scope_verified': True,
+                'scope_reason': check['reason'],
+                'stop_reason': 'readback_completed',
+                'same_version_verified': same_version_verified,
+                'window_clipped': bool(window.get('clipped')),
+                'extra_steps': len(extra_step_records),
+                'scope_check_steps': scope_check_steps,
+                'readback_calls': 1,
+                'initial_hit_chars': initial_hit_chars,
+                'read_base_chars': read_base_chars,
+                'window_total_chars': window_total_chars,
+                'extra_chars': extra_chars,
+                'window_line_start': window.get('line_start'),
+                'window_line_end': window.get('line_end'),
+                'cite_start': window.get('cite_start'),
+                'cite_end': window.get('cite_end'),
+                'total_lines': window.get('total_lines'),
+                'edition': data.get('edition'),
+                'freshness': data.get('freshness'),
+            },
+        }
+
+    def c2_routes(
+        self,
+        case: dict,
+        base_routes: dict,
+        *,
+        context_lines: int = C2_DEFAULT_CONTEXT_LINES,
+        include_c1_combined: bool = False,
+    ) -> dict:
+        """在 text_routes 之外单列 C2 补读实验路线（以及可选的 C1+C2 组合路线）。"""
+        if case.get('type') not in ('code', 'fuzzy') or 'files_read' not in self.tools:
+            return {}
+        out: dict = {}
+        lex_name = 'ask_lexical' if 'ask_lexical' in base_routes else ('ask' if 'ask' in base_routes else None)
+        if lex_name is not None:
+            out['c2_readback_ask_lexical'] = self.c2_context_readback(
+                base_routes[lex_name],
+                base_route_name=lex_name,
+                context_lines=context_lines,
+            )
+        if self.semantic and 'ask' in base_routes:
+            out['c2_readback_ask'] = self.c2_context_readback(
+                base_routes['ask'],
+                base_route_name='ask',
+                context_lines=context_lines,
+            )
+        if 'keyword' in base_routes:
+            out['c2_readback_keyword'] = self.c2_context_readback(
+                base_routes['keyword'],
+                base_route_name='keyword',
+                context_lines=context_lines,
+            )
+        if include_c1_combined:
+            c1_lex_name = 'c1_ask_lexical_plus_variant' if 'c1_ask_lexical_plus_variant' in base_routes else lex_name
+            if c1_lex_name is not None:
+                out['c1_c2_ask_lexical'] = self.c2_context_readback(
+                    base_routes[c1_lex_name],
+                    base_route_name=c1_lex_name,
+                    context_lines=context_lines,
+                )
+            c1_kw_name = 'c1_keyword_plus_variant' if 'c1_keyword_plus_variant' in base_routes else ('keyword' if 'keyword' in base_routes else None)
+            if c1_kw_name is not None:
+                out['c1_c2_keyword'] = self.c2_context_readback(
+                    base_routes[c1_kw_name],
+                    base_route_name=c1_kw_name,
+                    context_lines=context_lines,
+                )
+        return out
+
 
 def score_case(case: dict, routes: dict, prefix: str) -> dict:
     t = case['type']
@@ -1212,7 +1676,9 @@ def score_case(case: dict, routes: dict, prefix: str) -> dict:
         s = {'steps': r.get('steps', 0), 'ms': round(r.get('ms', 0), 1), 'model_calls': r.get('model_calls', 0), 'error': r.get('error')}
         items = r.get('items', [])
         if t in ('code', 'fuzzy'):
-            if r.get('error') or 'items' not in r:
+            if r.get('c2_readback'):
+                s.update(score_c2_readback(r, case['expected'], prefix))
+            elif r.get('error') or 'items' not in r:
                 s.update(hit=False, all_hit=False, recall=0.0, rr=0.0, file_hit=False, file_recall=0.0,
                          matched_targets=0, expected_targets=len(case['expected']), actual_files=[])
             else:
@@ -1263,7 +1729,7 @@ def score_case(case: dict, routes: dict, prefix: str) -> dict:
     return scores
 
 
-def run_mode(mode: str, runner: Runner, suite: dict, apply_change, prefix: str, *, enable_c1: bool = False) -> dict:
+def run_mode(mode: str, runner: Runner, suite: dict, apply_change, prefix: str, *, enable_c1: bool = False, enable_c2: bool = False, context_lines: int = C2_DEFAULT_CONTEXT_LINES) -> dict:
     change = suite['version_change']
     before = runner.search('search_keyword', {'q': change['keyword']})
     old_ref = before['items'][0]['ref'] if before.get('items') else None
@@ -1283,6 +1749,8 @@ def run_mode(mode: str, runner: Runner, suite: dict, apply_change, prefix: str, 
                 routes['graph'] = runner.graph_route(plan['graph'])
             if enable_c1:
                 routes.update(runner.c1_routes(case, routes))
+            if enable_c2:
+                routes.update(runner.c2_routes(case, routes, context_lines=context_lines, include_c1_combined=enable_c1))
         cases.append({'id': case['id'], 'type': case['type'], 'routes': score_case(case, routes, prefix)})
     apply_change()
     for case in [c for c in suite['cases'] if c['type'] == 'version']:
@@ -1645,6 +2113,8 @@ def main() -> int:
     parser.add_argument('--diff', nargs=2, metavar=('BASELINE', 'CANDIDATE'), type=Path, help='仅比较两份已有报告并生成逐题差异表，不构建服务')
     parser.add_argument('--diff-out', type=Path, help='逐题差异表 Markdown 输出路径（默认打印到 stdout）')
     parser.add_argument('--enable-c1', action='store_true', help='启用 C1 编号变体实验路线（默认关闭，不改变原有默认路线）')
+    parser.add_argument('--enable-c2', action='store_true', help='启用 C2 上下文 ±N 行补读实验路线（默认关闭，在 text_routes 之外单列）')
+    parser.add_argument('--c2-context-lines', type=int, default=C2_DEFAULT_CONTEXT_LINES, help='C2 补读上下文行数（默认 4）')
     args = parser.parse_args()
     suite = json.loads(SUITE.read_text(encoding='utf-8'))
     if args.diff:
@@ -1669,10 +2139,16 @@ def main() -> int:
             sh(['go', 'build', '-o', bins / 'xrag', './cmd/xrag'], cwd=ROOT)
             corpus = tmp / 'corpus'
             materialize(corpus, args.distractors, args.seed, suite['forbidden_in_distractors'])
+            exp_meta = {}
+            if args.enable_c1:
+                exp_meta['c1'] = True
+            if args.enable_c2:
+                exp_meta['c2'] = True
+                exp_meta['c2_context_lines'] = args.c2_context_lines
             report = {
                 'suite': {'name': suite['name'], 'revision': suite['revision'], 'cases': len(suite['cases'])},
                 'scorer': scorer_metadata(suite['revision']),
-                'execution_params': {'k': K, 'search_limit': 10, 'per_file': 'default', 'max_chars': 'default', 'distractors': args.distractors, 'seed': args.seed, **({'experiments': {'c1': True}} if args.enable_c1 else {})},
+                'execution_params': {'k': K, 'search_limit': 10, 'per_file': 'default', 'max_chars': 'default', 'distractors': args.distractors, 'seed': args.seed, **({'experiments': exp_meta} if exp_meta else {})},
                 'environment': {'platform': platform.platform(), 'git_head': sh(['git', 'rev-parse', 'HEAD'], cwd=ROOT).strip(), 'distractors': args.distractors, 'seed': args.seed, 'corpus_sha256': corpus_hash(corpus)},
                 'model_note': '语义与重排为本机模拟（字符二元组哈希向量、二元组重合度），数值只说明流程与调用次数，不代表真实语义质量。',
                 'modes': {},
@@ -1720,7 +2196,7 @@ def main() -> int:
                     raise RuntimeError(f'rebuild: {job}')
 
             runner = Runner('server', HttpMCP(url, key), models, 'manual/', kbs=[suite['kb']], rerank=True, graph=True)
-            result = run_mode('server', runner, suite, server_change, 'manual/', enable_c1=args.enable_c1)
+            result = run_mode('server', runner, suite, server_change, 'manual/', enable_c1=args.enable_c1, enable_c2=args.enable_c2, context_lines=args.c2_context_lines)
             result['checks'] = server_checks(runner, suite['kb'])
             result['build_model_calls'] = build_calls
             result['summary'] = summarize(result['cases'])
@@ -1734,7 +2210,7 @@ def main() -> int:
                     raise RuntimeError(f'rebuild plain: {job}')
 
             runner = Runner('server_lexical', HttpMCP(url, key), models, 'manual/', kbs=['plain'], semantic=False, graph=True)
-            result = run_mode('server_lexical', runner, suite, plain_change, 'manual/', enable_c1=args.enable_c1)
+            result = run_mode('server_lexical', runner, suite, plain_change, 'manual/', enable_c1=args.enable_c1, enable_c2=args.enable_c2, context_lines=args.c2_context_lines)
             result['note'] = '同一语料、未配置 embedding 和重排的知识库，用来单独看语义融合对 ask 的影响。'
             result['summary'] = summarize(result['cases'])
             report['modes']['server_lexical'] = result
@@ -1750,7 +2226,7 @@ def main() -> int:
             stdio = StdioMCP([str(bins / 'xrag'), '--config', str(tmp / 'client-local.json'), 'mcp', '--local', str(local), '--kb', suite['kb']])
             try:
                 runner = Runner('local', stdio, models, '')
-                result = run_mode('local', runner, suite, local_change, '', enable_c1=args.enable_c1)
+                result = run_mode('local', runner, suite, local_change, '', enable_c1=args.enable_c1, enable_c2=args.enable_c2, context_lines=args.c2_context_lines)
                 result['checks'] = local_checks(runner)
                 result['summary'] = summarize(result['cases'])
                 report['modes']['local'] = result

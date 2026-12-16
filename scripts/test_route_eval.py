@@ -655,5 +655,296 @@ class C1CodeVariantTest(unittest.TestCase):
         self.assertFalse(capped['total']['calculation_complete'])
 
 
+def _make_window(body: str, cite_start: int, cite_end: int, context_lines: int) -> dict:
+    lines = body.replace('\r\n', '\n').split('\n')
+    if len(lines) > 1 and lines[-1] == '':
+        lines = lines[:-1]
+    lo = max(1, cite_start - context_lines)
+    hi = min(len(lines), cite_end + context_lines)
+    return {
+        'line_start': lo,
+        'line_end': hi,
+        'cite_start': cite_start,
+        'cite_end': cite_end,
+        'total_lines': len(lines),
+        'text': '\n'.join(lines[lo - 1:hi]),
+    }
+
+
+class C2ContextReadbackTest(unittest.TestCase):
+    def test_c2_fuzzy02_positive_same_version_recovers_cause_and_reports_separately(self):
+        case = BY_ID['fuzzy-02']
+        log_gap = (r.DOCS / 'cases/log-gap.md').read_text(encoding='utf-8')
+        phenomenon_chunk = '## 现象\n设备连续运行约两周后，后台再也看不到新的运行记录，但设备本身工作正常。\n'
+
+        def handler(tool: str, args: dict):
+            self.assertEqual('files_read', tool)
+            self.assertEqual('ref_log_gap_ed1_phenom', args['ref'])
+            self.assertEqual(4, args['context_lines'])
+            return {
+                'data': {
+                    'ref': args['ref'],
+                    'kb': 'demo',
+                    'path': 'manual/cases/log-gap.md',
+                    'edition': 'ed_v1',
+                    'file_hash': 'hash_v1',
+                    'freshness': 'historical',
+                    'kind': 'chunk',
+                    'text': phenomenon_chunk,
+                    'window': _make_window(log_gap, 6, 8, args['context_lines']),
+                },
+            }, False
+
+        mcp = _FakeMCP(['files_read', 'handle_describe', 'ask'], handler)
+        runner = r.Runner('server', mcp, _FakeModels(), 'manual/', kbs=['demo'], semantic=False)
+        base = {
+            'steps': 1, 'ms': 3.0, 'model_calls': 0, 'error': None,
+            'items': [{
+                'path': 'manual/cases/log-gap.md',
+                'text': phenomenon_chunk,
+                'kb': 'demo',
+                'ref': 'ref_log_gap_ed1_phenom',
+                'edition': 'ed_v1',
+                'file_hash': 'hash_v1',
+                'kind': 'chunk',
+                'line_start': 6,
+                'line_end': 8,
+            }],
+        }
+        rb = runner.c2_context_readback(base, base_route_name='ask_lexical', context_lines=4)
+        scored = r.score_case(case, {'c2_readback_ask_lexical': rb}, 'manual/')['c2_readback_ask_lexical']
+
+        # 首次命中未覆盖原因段，补读后新增找回 1 个目标，且版本一致
+        self.assertFalse(scored['initial']['hit'])
+        self.assertEqual(0.0, scored['initial']['recall'])
+        self.assertTrue(scored['hit'])
+        self.assertTrue(scored['all_hit'])
+        self.assertEqual(1.0, scored['recall'])
+        self.assertEqual(2, scored['steps'])
+        c2 = scored['c2']
+        self.assertTrue(c2['executed'])
+        self.assertTrue(c2['scope_verified'])
+        self.assertTrue(c2['same_version_verified'])
+        self.assertEqual('historical', c2['freshness'])
+        self.assertTrue(c2['top_hit_file_matches_expected'])
+        self.assertTrue(c2['newly_gained_hit'])
+        self.assertEqual(1, c2['newly_gained_targets'])
+        self.assertFalse(c2['wasted_readback'])
+        self.assertEqual(1, c2['extra_steps'])
+        self.assertEqual(1, c2['readback_calls'])
+        self.assertGreater(c2['extra_chars'], 0)
+        self.assertEqual((2, 12), (c2['window_line_start'], c2['window_line_end']))
+
+    def test_c2_negative_wrong_file_top_hit(self):
+        """反例 (a)：首条命错文件 -> 消耗步骤和字符，但新增证据为 0 且标记 wasted_readback。"""
+        case = BY_ID['fuzzy-02']  # 目标在 cases/log-gap.md
+        clock_body = (r.DOCS / 'cases/clock.md').read_text(encoding='utf-8')
+        wrong_chunk = '## 现象\n报表里的事件时间比实际早了八个小时。\n'
+
+        def handler(tool: str, args: dict):
+            self.assertEqual('files_read', tool)
+            return {
+                'data': {
+                    'ref': args['ref'],
+                    'kb': 'demo',
+                    'path': 'manual/cases/clock.md',
+                    'edition': 'ed_clock_1',
+                    'file_hash': 'hash_clock_1',
+                    'freshness': 'current',
+                    'kind': 'chunk',
+                    'text': wrong_chunk,
+                    'window': _make_window(clock_body, 6, 7, args['context_lines']),
+                },
+            }, False
+
+        mcp = _FakeMCP(['files_read'], handler)
+        runner = r.Runner('server', mcp, _FakeModels(), 'manual/', kbs=['demo'], semantic=False)
+        base = {
+            'steps': 1, 'ms': 2.0, 'model_calls': 0, 'error': None,
+            'items': [{
+                'path': 'manual/cases/clock.md',
+                'text': wrong_chunk,
+                'kb': 'demo',
+                'ref': 'ref_wrong_file',
+                'edition': 'ed_clock_1',
+                'file_hash': 'hash_clock_1',
+                'kind': 'chunk',
+                'line_start': 6,
+                'line_end': 7,
+            }],
+        }
+        rb = runner.c2_context_readback(base, base_route_name='ask', context_lines=4)
+        scored = r.score_case(case, {'c2_readback_ask': rb}, 'manual/')['c2_readback_ask']
+        self.assertFalse(scored['initial']['hit'])
+        self.assertFalse(scored['hit'])
+        self.assertEqual(0, scored['c2']['newly_gained_targets'])
+        self.assertFalse(scored['c2']['top_hit_file_matches_expected'])
+        self.assertEqual('cases/clock.md', scored['c2']['top_hit_file'])
+        self.assertTrue(scored['c2']['wasted_readback'])
+        self.assertEqual(1, scored['c2']['extra_steps'])
+        self.assertGreater(scored['c2']['extra_chars'], 0)
+
+    def test_c2_negative_partial_or_unverified_scope_must_stop(self):
+        """反例 (b)：局部/未核验范围无法证明允许区间时必须停止补读，不得调用 files_read。"""
+        case = BY_ID['fuzzy-02']
+        log_gap = (r.DOCS / 'cases/log-gap.md').read_text(encoding='utf-8')
+        phenom = '## 现象\n设备连续运行约两周后，后台再也看不到新的运行记录，但设备本身工作正常。\n'
+        base = {
+            'steps': 1, 'ms': 2.0, 'model_calls': 0, 'error': None,
+            'items': [{
+                'path': 'manual/cases/log-gap.md',
+                'text': phenom,
+                'kb': 'demo',
+                'ref': 'ref_phenom',
+                'edition': 'ed_1',
+                'file_hash': 'hash_1',
+                'kind': 'chunk',
+                'line_start': 6,
+                'line_end': 8,
+            }],
+        }
+
+        # b1: within 句柄经 handle_describe 返回 unit=chunks（局部块范围）-> 必须停止，0 次 files_read
+        def partial_handle_handler(tool: str, args: dict):
+            if tool == 'handle_describe':
+                return {'data': {'handle': args['id'], 'members': 1, 'set_semantics': 'candidate'}, 'total': exact_total(1, 'chunks', scope='candidate')}, False
+            raise AssertionError(f'files_read MUST NOT be called under partial chunk handle: {tool}')
+
+        mcp_partial = _FakeMCP(['files_read', 'handle_describe'], partial_handle_handler)
+        runner_partial = r.Runner('server', mcp_partial, _FakeModels(), 'manual/', kbs=['demo'], semantic=False)
+        rb_partial = runner_partial.c2_context_readback(base, base_route_name='ask_lexical', scope_policy={'within_handle': 'h_partial_1'})
+        s_partial = r.score_case(case, {'c2': rb_partial}, 'manual/')['c2']
+        self.assertFalse(s_partial['c2']['executed'])
+        self.assertEqual('partial_chunk_scope_unverified_bounds', s_partial['c2']['stop_reason'])
+        self.assertEqual(0, s_partial['c2']['readback_calls'])
+        self.assertEqual(0, s_partial['c2']['extra_chars'])
+        self.assertEqual(1, s_partial['c2']['scope_check_steps'])
+        self.assertFalse(s_partial['hit'])
+
+        # b2: 显式 unverified 局部范围 -> 立即停止，0 次任何工具调用
+        mcp_unv = _FakeMCP(['files_read'], lambda tool, args: (_ for _ in ()).throw(AssertionError(f'must not call {tool}')))
+        runner_unv = r.Runner('local', mcp_unv, _FakeModels(), '', semantic=False)
+        rb_unv = runner_unv.c2_context_readback(base, scope_policy={'mode': 'unverified'})
+        self.assertFalse(rb_unv['c2_meta']['executed'])
+        self.assertEqual('unverified_allowed_bounds', rb_unv['c2_meta']['stop_reason'])
+        self.assertEqual([], mcp_unv.calls)
+
+        # b3: within 句柄但 handle_describe 报错（或缺失）-> 停止补读
+        mcp_err = _FakeMCP(['files_read', 'handle_describe'], lambda tool, args: ({'error': {'code': 'HANDLE_EXPIRED'}}, True) if tool == 'handle_describe' else (_ for _ in ()).throw(AssertionError('must not read')))
+        runner_err = r.Runner('server', mcp_err, _FakeModels(), 'manual/', kbs=['demo'], semantic=False)
+        rb_err = runner_err.c2_context_readback(base, scope_policy={'within_handle': 'h_expired'})
+        self.assertFalse(rb_err['c2_meta']['executed'])
+        self.assertEqual('unverified_allowed_bounds', rb_err['c2_meta']['stop_reason'])
+        self.assertEqual(0, rb_err['c2_meta']['readback_calls'])
+
+        # b4: partial_scope 仅授权命中块本身 [6, 8] -> 0 行可扩，必须停止
+        rb_eq = runner_unv.c2_context_readback(base, scope_policy={'mode': 'partial_scope', 'allowed_line_range': (6, 8)})
+        self.assertFalse(rb_eq['c2_meta']['executed'])
+        self.assertEqual('allowed_range_equals_hit_only', rb_eq['c2_meta']['stop_reason'])
+
+        # b5: partial_scope 仅允许到第 9 行（不包含第 10 行原因句）-> 裁剪窗口，绝不泄露第 10 行
+        def read_log_gap(tool: str, args: dict):
+            if tool == 'handle_describe':
+                return {'data': {'handle': args['id'], 'members': 1, 'set_semantics': 'corpus'}, 'total': exact_total(1, 'files')}, False
+            self.assertEqual('files_read', tool)
+            return {
+                'data': {
+                    'ref': args['ref'], 'kb': 'demo', 'path': 'manual/cases/log-gap.md',
+                    'edition': 'ed_1', 'file_hash': 'hash_1', 'freshness': 'current', 'kind': 'chunk',
+                    'text': phenom, 'window': _make_window(log_gap, 6, 8, args['context_lines']),
+                },
+            }, False
+
+        mcp_clip = _FakeMCP(['files_read', 'handle_describe'], read_log_gap)
+        runner_clip = r.Runner('server', mcp_clip, _FakeModels(), 'manual/', kbs=['demo'], semantic=False)
+        rb_clip = runner_clip.c2_context_readback(base, scope_policy={'mode': 'partial_scope', 'allowed_line_range': (5, 9)})
+        s_clip = r.score_case(case, {'c2': rb_clip}, 'manual/')['c2']
+        self.assertTrue(s_clip['c2']['executed'])
+        self.assertTrue(s_clip['c2']['window_clipped'])
+        self.assertEqual((5, 9), (s_clip['c2']['window_line_start'], s_clip['c2']['window_line_end']))
+        self.assertFalse(s_clip['hit'])
+        self.assertNotIn('写入队列被长期占满', rb_clip['readback_item']['text'])
+
+        # b6: 整文件句柄（handle_describe 返回 unit=files）-> 允许补读并找回原因句
+        rb_whole = runner_clip.c2_context_readback(base, scope_policy={'within_handle': 'h_whole_files'})
+        s_whole = r.score_case(case, {'c2': rb_whole}, 'manual/')['c2']
+        self.assertTrue(s_whole['c2']['executed'])
+        self.assertEqual('whole_file_handle_verified', s_whole['c2']['scope_reason'])
+        self.assertEqual(1, s_whole['c2']['scope_check_steps'])
+        self.assertEqual(2, s_whole['c2']['extra_steps'])
+        self.assertTrue(s_whole['hit'])
+
+    def test_c2_negative_adjacent_section_unrelated_noise(self):
+        """反例 (c)：相邻章节是无关噪声 -> 补读消耗字符与步数但新增目标证据为 0。"""
+        doc = '\n'.join([
+            '---',
+            'title: "噪声邻段样本"',
+            '---',
+            '# 噪声邻段样本',
+            '',
+            '## 现象',
+            '后台看不到新的运行记录。',
+            '',
+            '## 值班表与联系方式',
+            '周一至周五由值班室 A 接听电话，分机 8001。',
+            '节假日值班表另见内网公告。',
+        ]) + '\n'
+        phenom = '## 现象\n后台看不到新的运行记录。\n'
+        expected = [{'path': 'cases/log-gap.md', 'anchor': '写入队列被长期占满'}]
+        custom_case = {'id': 'c2-noise-adj', 'type': 'fuzzy', 'question': '为什么看不到记录', 'expected': expected}
+
+        def handler(tool: str, args: dict):
+            return {
+                'data': {
+                    'ref': args['ref'], 'kb': 'demo', 'path': 'manual/cases/log-gap.md',
+                    'edition': 'ed_noise', 'file_hash': 'hash_noise', 'freshness': 'current', 'kind': 'chunk',
+                    'text': phenom, 'window': _make_window(doc, 6, 7, args['context_lines']),
+                },
+            }, False
+
+        mcp = _FakeMCP(['files_read'], handler)
+        runner = r.Runner('server', mcp, _FakeModels(), 'manual/', kbs=['demo'], semantic=False)
+        base = {
+            'steps': 1, 'ms': 2.0, 'model_calls': 0, 'error': None,
+            'items': [{
+                'path': 'manual/cases/log-gap.md', 'text': phenom, 'kb': 'demo',
+                'ref': 'ref_noise', 'edition': 'ed_noise', 'file_hash': 'hash_noise',
+                'kind': 'chunk', 'line_start': 6, 'line_end': 7,
+            }],
+        }
+        rb = runner.c2_context_readback(base, base_route_name='ask_lexical', context_lines=4)
+        scored = r.score_case(custom_case, {'c2': rb}, 'manual/')['c2']
+        self.assertTrue(scored['c2']['executed'])
+        self.assertTrue(scored['c2']['top_hit_file_matches_expected'])
+        self.assertFalse(scored['hit'])
+        self.assertEqual(0, scored['c2']['newly_gained_targets'])
+        self.assertTrue(scored['c2']['wasted_readback'])
+        self.assertIn('值班表与联系方式', rb['readback_item']['text'])
+        self.assertGreater(scored['c2']['extra_chars'], 0)
+
+    def test_c2_no_top_hit_and_window_unavailable_and_text_routes_untouched(self):
+        # 空结果不触发 files_read
+        mcp_empty = _FakeMCP(['files_read'], lambda tool, args: (_ for _ in ()).throw(AssertionError('must not read')))
+        runner_empty = r.Runner('server', mcp_empty, _FakeModels(), 'manual/', kbs=['demo'], semantic=False)
+        rb_empty = runner_empty.c2_context_readback({'steps': 1, 'ms': 1.0, 'model_calls': 0, 'error': None, 'items': []})
+        self.assertFalse(rb_empty['c2_meta']['executed'])
+        self.assertEqual('no_top_hit', rb_empty['c2_meta']['stop_reason'])
+
+        # Direct 等无正文存储返回 window=None -> 记录 window_unavailable，不报错
+        mcp_nowin = _FakeMCP(['files_read'], lambda tool, args: ({'data': {'ref': args['ref'], 'path': 'manual/cases/log-gap.md', 'text': 'x', 'window': None}}, False))
+        runner_nowin = r.Runner('direct', mcp_nowin, _FakeModels(), 'manual/', kbs=['demo'], semantic=False)
+        rb_nowin = runner_nowin.c2_context_readback({'steps': 1, 'ms': 1.0, 'model_calls': 0, 'error': None, 'items': [{'path': 'manual/cases/log-gap.md', 'text': 'x', 'ref': 'r1'}]})
+        self.assertEqual('window_unavailable', rb_nowin['c2_meta']['stop_reason'])
+        self.assertIsNone(rb_nowin['readback_item'])
+
+        # 确认 text_routes 保持纯粹，不含任何 c1_* 或 c2_* 实验路线
+        mcp_tr = _FakeMCP(['search_keyword', 'files_grep', 'ask'], lambda tool, args: ({'items': [], 'returned': 0, 'total': exact_total(0, 'chunks'), 'coverage': {}}, False))
+        runner_tr = r.Runner('server_lexical', mcp_tr, _FakeModels(), 'manual/', kbs=['plain'], semantic=False)
+        tr = runner_tr.text_routes(BY_ID['code-06'])
+        self.assertEqual({'keyword', 'keyword_question', 'grep', 'ask'}, set(tr.keys()))
+        tr_fuzzy = runner_tr.text_routes(BY_ID['fuzzy-02'])
+        self.assertEqual({'keyword', 'keyword_question', 'ask'}, set(tr_fuzzy.keys()))
+
+
 if __name__ == '__main__':
     unittest.main()
