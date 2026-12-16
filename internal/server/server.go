@@ -43,6 +43,7 @@ type session struct {
 type App struct {
 	Store         *store.Store
 	Builder       *build.Builder
+	Query         *build.QueryAssembler
 	Logger        *log.Logger
 	Workers       bool
 	DisableWeb    bool
@@ -169,6 +170,16 @@ func (a *App) principal(r *http.Request) (store.Principal, error) {
 	}
 	return a.Store.Authenticate(r.Context(), token)
 }
+func (a *App) queryAssembler() *build.QueryAssembler {
+	if a.Query != nil {
+		return a.Query
+	}
+	if a.Builder != nil {
+		return a.Builder.QueryAssembler()
+	}
+	return &build.QueryAssembler{Store: a.Store}
+}
+
 func (a *App) Execute(ctx context.Context, p store.Principal, action string, b []byte) (any, error) {
 	if v, handled, err := a.ExecuteTask(ctx, p, action, b, ""); handled {
 		return v, err
@@ -199,10 +210,11 @@ func (a *App) Execute(ctx context.Context, p store.Principal, action string, b [
 	}
 	wantTrace := req.Trace
 	req.Trace = true
-	eng, e := a.Builder.EngineFor(ctx, req.Kbs)
+	assembly, e := a.queryAssembler().Assemble(ctx, req.Kbs)
 	if e != nil {
 		return nil, e
 	}
+	eng := assembly.Engine()
 	result, e := eng.Run(ctx, action, req, p.ID)
 	if e != nil {
 		result.Failure = core.AsError(e)

@@ -67,12 +67,32 @@ func (b *Builder) MeterContext(ctx context.Context, kb, run, owner string) conte
 	return adapters.WithMeter(ctx, &store.Meter{Store: b.Store, KB: kb, Run: run, Owner: owner, Policy: b.Options.Budget})
 }
 
+type kbResolver func(context.Context, string) (KBQueryConfig, error)
+
+type assembledSemantic struct{ Assembly *QueryAssembly }
+
+func (s assembledSemantic) CompactSemantic() {}
+func (s assembledSemantic) Label() string    { return "per_kb_model" }
+func (s assembledSemantic) Search(ctx context.Context, v core.View, q string) ([]core.Ranked, error) {
+	return searchScopedSemantic(ctx, s.Assembly.Store, s.Assembly.resolveKB, v, q)
+}
+
 type scopedSemantic struct{ Builder *Builder }
 
 func (s scopedSemantic) CompactSemantic() {}
-
-func (s scopedSemantic) Label() string { return "per_kb_model" }
+func (s scopedSemantic) Label() string    { return "per_kb_model" }
 func (s scopedSemantic) Search(ctx context.Context, v core.View, q string) ([]core.Ranked, error) {
+	return searchScopedSemantic(ctx, s.Builder.Store, s.Builder.QueryAssembler().ResolveKB, v, q)
+}
+
+func (a *QueryAssembly) resolveKB(ctx context.Context, kb string) (KBQueryConfig, error) {
+	if cfg, ok := a.ConfigFor(kb); ok {
+		return cfg, nil
+	}
+	return (&QueryAssembler{Store: a.Store, Defaults: a.Defaults}).ResolveKB(ctx, kb)
+}
+
+func searchScopedSemantic(ctx context.Context, st *store.Store, resolve kbResolver, v core.View, q string) ([]core.Ranked, error) {
 	groups := map[string]core.View{}
 	cfgs := map[string]adapters.Config{}
 	collections := map[string]map[string]string{}
@@ -86,19 +106,19 @@ func (s scopedSemantic) Search(ctx context.Context, v core.View, q string) ([]co
 		}
 		for g, ch := range byGen {
 			key := d.KB + ":" + g
-			cfg, e := s.Builder.Store.Generation(ctx, d.KB, g)
+			cfg, e := st.Generation(ctx, d.KB, g)
 			if e != nil {
-				b, er := s.Builder.ForQuery(ctx, d.KB)
+				qcfg, er := resolve(ctx, d.KB)
 				if er != nil {
 					return nil, er
 				}
-				cfg = b.Config
+				cfg = qcfg.AsAdapterConfig()
 				if cfg.Embedding == nil || cfg.Embedding.SemanticID() != g {
 					return nil, e
 				}
 			}
 			if cfg.Qdrant != nil {
-				physical, err := s.Builder.Store.VectorCollection(ctx, d.Edition, cfg)
+				physical, err := st.VectorCollection(ctx, d.Edition, cfg)
 				if err != nil {
 					return nil, err
 				}
@@ -132,14 +152,14 @@ func (s scopedSemantic) Search(ctx context.Context, v core.View, q string) ([]co
 	for _, key := range keys {
 		vv := groups[key]
 		cfg := cfgs[key]
-		b, e := s.Builder.ForQuery(ctx, vv.Documents[0].KB)
+		qcfg, e := resolve(ctx, vv.Documents[0].KB)
 		if e != nil {
 			return nil, e
 		}
 		// The run context, if already metered (build/eval), is kept across individual subqueries.
 		callCtx := ctx
 		if !adapters.HasMeter(ctx) {
-			callCtx = b.MeterContext(ctx, vv.Documents[0].KB, adapters.RequestID(ctx), "query")
+			callCtx = qcfg.MeterContext(ctx, st, adapters.RequestID(ctx), "query")
 		}
 		var sem core.Semantic = &adapters.ExactSemantic{Embed: &adapters.Embedder{Config: *cfg.Embedding}}
 		if cfg.Qdrant != nil {
@@ -151,7 +171,7 @@ func (s scopedSemantic) Search(ctx context.Context, v core.View, q string) ([]co
 			if er != nil {
 				return nil, er
 			}
-			rs, e = s.Builder.Store.VectorTop(ctx, vv, vec[0], 200)
+			rs, e = st.VectorTop(ctx, vv, vec[0], 200)
 		} else {
 			rs, e = sem.Search(callCtx, vv, q)
 		}
@@ -204,16 +224,26 @@ func (g scopedGraph) Supports(ctx context.Context, v core.View) ([]core.Support,
 	return out, nil
 }
 
-type scopedRerank struct{ Builder *Builder }
+type assembledRerank struct{ Assembly *QueryAssembly }
 
-type resolvedRerankGroup struct {
-	kb      string
-	builder *Builder
-	config  adapters.Endpoint
-	items   []core.Item
+func (r assembledRerank) Rank(ctx context.Context, q string, items []core.Item) ([]core.Item, error) {
+	return rankScopedRerank(ctx, r.Assembly.Store, r.Assembly.resolveKB, q, items)
 }
 
+type scopedRerank struct{ Builder *Builder }
+
 func (r scopedRerank) Rank(ctx context.Context, q string, items []core.Item) ([]core.Item, error) {
+	return rankScopedRerank(ctx, r.Builder.Store, r.Builder.QueryAssembler().ResolveKB, q, items)
+}
+
+type resolvedRerankGroup struct {
+	kb     string
+	qcfg   KBQueryConfig
+	config adapters.Endpoint
+	items  []core.Item
+}
+
+func rankScopedRerank(ctx context.Context, st *store.Store, resolve kbResolver, q string, items []core.Item) ([]core.Item, error) {
 	groups := map[string][]core.Item{}
 	for _, it := range items {
 		kb := it.KB
@@ -229,18 +259,18 @@ func (r scopedRerank) Rank(ctx context.Context, q string, items []core.Item) ([]
 	sort.Strings(kbs)
 	resolved := make([]resolvedRerankGroup, 0, len(kbs))
 	for _, kb := range kbs {
-		b, e := r.Builder.ForQuery(ctx, kb)
+		qcfg, e := resolve(ctx, kb)
 		if e != nil {
 			return nil, e
 		}
-		if b.Config.Rerank == nil || b.Config.Rerank.URL == "" {
+		if qcfg.Rerank == nil || qcfg.Rerank.URL == "" {
 			return nil, core.Err("CAPABILITY_UNAVAILABLE", "reranker is not configured for "+kb, 422)
 		}
 		resolved = append(resolved, resolvedRerankGroup{
-			kb:      kb,
-			builder: b,
-			config:  *b.Config.Rerank,
-			items:   groups[kb],
+			kb:     kb,
+			qcfg:   qcfg,
+			config: *qcfg.Rerank,
+			items:  groups[kb],
 		})
 	}
 	for _, g := range resolved {
@@ -252,7 +282,7 @@ func (r scopedRerank) Rank(ctx context.Context, q string, items []core.Item) ([]
 	for _, g := range resolved {
 		cctx := ctx
 		if !adapters.HasMeter(ctx) {
-			cctx = g.builder.MeterContext(ctx, g.kb, adapters.RequestID(ctx), "query")
+			cctx = g.qcfg.MeterContext(ctx, st, adapters.RequestID(ctx), "query")
 		}
 		rr := adapters.Reranker{Config: g.config}
 		ranked, e := rr.Rank(cctx, q, g.items)
@@ -274,20 +304,38 @@ func (r scopedRerank) Rank(ctx context.Context, q string, items []core.Item) ([]
 	return out, nil
 }
 
+type assembledExternal struct{ Assembly *QueryAssembly }
+
+func (s assembledExternal) SearchExternal(ctx context.Context, q core.Request) ([]core.Item, error) {
+	return searchScopedExternal(ctx, s.Assembly.resolveKB, q)
+}
+func (s assembledExternal) ReadExternal(ctx context.Context, r core.ExternalReference) (any, error) {
+	return readScopedExternal(ctx, s.Assembly.Store, s.Assembly.resolveKB, r)
+}
+
 type scopedExternal struct{ Builder *Builder }
 
-func (s scopedExternal) configs(ctx context.Context, kbs []string) ([]adapters.ExternalConfig, error) {
+func (s scopedExternal) SearchExternal(ctx context.Context, q core.Request) ([]core.Item, error) {
+	return searchScopedExternal(ctx, s.Builder.QueryAssembler().ResolveKB, q)
+}
+func (s scopedExternal) ReadExternal(ctx context.Context, r core.ExternalReference) (any, error) {
+	return readScopedExternal(ctx, s.Builder.Store, s.Builder.QueryAssembler().ResolveKB, r)
+}
+
+func externalConfigsForKBs(ctx context.Context, resolve kbResolver, kbs []string) ([]adapters.ExternalConfig, map[string]KBQueryConfig, error) {
 	out := []adapters.ExternalConfig{}
+	byKB := make(map[string]KBQueryConfig, len(kbs))
 	seen := map[string]string{}
 	for _, kb := range kbs {
-		b, e := s.Builder.ForQuery(ctx, kb)
+		qcfg, e := resolve(ctx, kb)
 		if e != nil {
-			return nil, e
+			return nil, nil, e
 		}
-		for _, p := range b.Config.External {
+		byKB[kb] = qcfg
+		for _, p := range qcfg.External {
 			if old, ok := seen[p.ID]; ok {
 				if old != p.Revision() {
-					return nil, core.Err("VERSION_CONFLICT", "external provider ID has different KB bindings", 409)
+					return nil, nil, core.Err("VERSION_CONFLICT", "external provider ID has different KB bindings", 409)
 				}
 				continue
 			}
@@ -295,10 +343,10 @@ func (s scopedExternal) configs(ctx context.Context, kbs []string) ([]adapters.E
 			out = append(out, p)
 		}
 	}
-	return out, nil
+	return out, byKB, nil
 }
-func (s scopedExternal) SearchExternal(ctx context.Context, q core.Request) ([]core.Item, error) {
-	ps, e := s.configs(ctx, q.Kbs)
+func searchScopedExternal(ctx context.Context, resolve kbResolver, q core.Request) ([]core.Item, error) {
+	ps, byKB, e := externalConfigsForKBs(ctx, resolve, q.Kbs)
 	if e != nil {
 		return nil, e
 	}
@@ -311,11 +359,8 @@ func (s scopedExternal) SearchExternal(ctx context.Context, q core.Request) ([]c
 	}
 	for i := range items {
 		for _, kb := range q.Kbs {
-			b, err := s.Builder.ForQuery(ctx, kb)
-			if err != nil {
-				return nil, err
-			}
-			for _, p := range b.Config.External {
+			qcfg := byKB[kb]
+			for _, p := range qcfg.External {
 				if items[i].External != nil && p.ID == items[i].External.Provider && p.Revision() == items[i].External.Revision {
 					items[i].External.BindingKB = kb
 					break
@@ -328,8 +373,8 @@ func (s scopedExternal) SearchExternal(ctx context.Context, q core.Request) ([]c
 	}
 	return items, nil
 }
-func (s scopedExternal) ReadExternal(ctx context.Context, r core.ExternalReference) (any, error) {
-	kbs, e := s.Builder.Store.KBs(ctx)
+func readScopedExternal(ctx context.Context, st *store.Store, resolve kbResolver, r core.ExternalReference) (any, error) {
+	kbs, e := st.KBs(ctx)
 	if e != nil {
 		return nil, e
 	}
@@ -337,7 +382,7 @@ func (s scopedExternal) ReadExternal(ctx context.Context, r core.ExternalReferen
 	for _, k := range kbs {
 		ids = append(ids, k["id"].(string))
 	}
-	ps, e := s.configs(ctx, ids)
+	ps, _, e := externalConfigsForKBs(ctx, resolve, ids)
 	if e != nil {
 		return nil, e
 	}
