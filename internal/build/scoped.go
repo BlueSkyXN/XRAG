@@ -206,6 +206,13 @@ func (g scopedGraph) Supports(ctx context.Context, v core.View) ([]core.Support,
 
 type scopedRerank struct{ Builder *Builder }
 
+type resolvedRerankGroup struct {
+	kb      string
+	builder *Builder
+	config  adapters.Endpoint
+	items   []core.Item
+}
+
 func (r scopedRerank) Rank(ctx context.Context, q string, items []core.Item) ([]core.Item, error) {
 	groups := map[string][]core.Item{}
 	for _, it := range items {
@@ -215,21 +222,40 @@ func (r scopedRerank) Rank(ctx context.Context, q string, items []core.Item) ([]
 		}
 		groups[kb] = append(groups[kb], it)
 	}
-	out := []core.Item{}
-	for kb, ii := range groups {
+	kbs := make([]string, 0, len(groups))
+	for kb := range groups {
+		kbs = append(kbs, kb)
+	}
+	sort.Strings(kbs)
+	resolved := make([]resolvedRerankGroup, 0, len(kbs))
+	for _, kb := range kbs {
 		b, e := r.Builder.ForQuery(ctx, kb)
 		if e != nil {
 			return nil, e
 		}
-		if b.Config.Rerank == nil {
+		if b.Config.Rerank == nil || b.Config.Rerank.URL == "" {
 			return nil, core.Err("CAPABILITY_UNAVAILABLE", "reranker is not configured for "+kb, 422)
 		}
+		resolved = append(resolved, resolvedRerankGroup{
+			kb:      kb,
+			builder: b,
+			config:  *b.Config.Rerank,
+			items:   groups[kb],
+		})
+	}
+	for _, g := range resolved {
+		if _, e := adapters.Auth(g.config.Key); e != nil {
+			return nil, e
+		}
+	}
+	out := []core.Item{}
+	for _, g := range resolved {
 		cctx := ctx
 		if !adapters.HasMeter(ctx) {
-			cctx = b.MeterContext(ctx, kb, adapters.RequestID(ctx), "query")
+			cctx = g.builder.MeterContext(ctx, g.kb, adapters.RequestID(ctx), "query")
 		}
-		rr := adapters.Reranker{Config: *b.Config.Rerank}
-		ranked, e := rr.Rank(cctx, q, ii)
+		rr := adapters.Reranker{Config: g.config}
+		ranked, e := rr.Rank(cctx, q, g.items)
 		if e != nil {
 			return nil, e
 		}
