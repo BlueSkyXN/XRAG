@@ -9,7 +9,9 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"sort"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -79,9 +81,11 @@ type Request struct {
 	Trace           bool     `json:"trace,omitempty"`
 	Graph           *bool    `json:"graph,omitempty"`
 	Rerank          *bool    `json:"rerank,omitempty"`
-	External        *bool    `json:"external,omitempty"`
-	Semantic        *bool    `json:"semantic,omitempty"`
-	RequireComplete bool     `json:"require_complete,omitempty"`
+	External        *bool           `json:"external,omitempty"`
+	Semantic        *bool           `json:"semantic,omitempty"`
+	Schedule        *bool           `json:"schedule,omitempty"`
+	ScheduleBudget  *ScheduleBudget `json:"schedule_budget,omitempty"`
+	RequireComplete bool            `json:"require_complete,omitempty"`
 	Snippet         bool     `json:"snippet,omitempty"`
 	Path            string   `json:"path,omitempty"`
 	Ref             string   `json:"ref,omitempty"`
@@ -110,13 +114,249 @@ type Coverage struct {
 	Consistency      string `json:"consistency"`
 	ScopeBasis       string `json:"scope_basis"`
 }
+// Execution status constants distinguish what actually happened for a KB or route.
+// Consumers must never infer "no match" merely from an absent stage or missing IDs.
+const (
+	ExecStatusExecuted           = "executed"
+	ExecStatusSkipped            = "skipped"
+	ExecStatusFailed             = "failed"
+	ExecStatusInsufficientRecord = "insufficient_record"
+)
+
 type Step struct {
 	Stage      string   `json:"stage"`
 	Count      int      `json:"count"`
 	IDs        []string `json:"ids,omitempty"`
 	DurationMS int64    `json:"duration_ms"`
 	Note       string   `json:"note,omitempty"`
+	KB         string   `json:"kb,omitempty"`
+	Status     string   `json:"status,omitempty"`
+	Reason     string   `json:"reason,omitempty"`
 }
+
+// RouteExecution records the actual runtime outcome of one retrieval or ranking
+// route for a specific knowledge base.
+type RouteExecution struct {
+	Route  string `json:"route"`
+	Status string `json:"status"`
+	Reason string `json:"reason,omitempty"`
+	Code   string `json:"code,omitempty"`
+	Count  *int   `json:"count,omitempty"`
+}
+
+// KBExecution summarizes observed capabilities and actual route outcomes for a
+// single knowledge base during one query.
+type KBExecution struct {
+	KB           string           `json:"kb"`
+	Status       string           `json:"status"`
+	Capabilities map[string]bool  `json:"capabilities,omitempty"`
+	Routes       []RouteExecution `json:"routes,omitempty"`
+	Note         string           `json:"note,omitempty"`
+}
+
+type execObserverKey struct{}
+
+// ExecutionObserver collects per-KB capability and route execution facts during
+// a query without altering existing adapter interfaces.
+type ExecutionObserver struct {
+	mu           sync.Mutex
+	kbs          []string
+	capabilities map[string]map[string]bool
+	routes       map[string]map[string]RouteExecution
+	routeOrder   map[string][]string
+}
+
+func NewExecutionObserver(kbs []string) *ExecutionObserver {
+	return &ExecutionObserver{
+		kbs:          Unique(kbs),
+		capabilities: map[string]map[string]bool{},
+		routes:       map[string]map[string]RouteExecution{},
+		routeOrder:   map[string][]string{},
+	}
+}
+
+func WithExecutionObserver(ctx context.Context, obs *ExecutionObserver) context.Context {
+	if obs == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, execObserverKey{}, obs)
+}
+
+func ObserverFromContext(ctx context.Context) *ExecutionObserver {
+	if ctx == nil {
+		return nil
+	}
+	obs, _ := ctx.Value(execObserverKey{}).(*ExecutionObserver)
+	return obs
+}
+
+func (o *ExecutionObserver) KBs() []string {
+	if o == nil {
+		return nil
+	}
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return append([]string(nil), o.kbs...)
+}
+
+func (o *ExecutionObserver) SetCapabilities(kb string, caps map[string]bool) {
+	if o == nil || kb == "" {
+		return
+	}
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if o.capabilities[kb] == nil {
+		o.capabilities[kb] = map[string]bool{}
+	}
+	for k, v := range caps {
+		o.capabilities[kb][k] = v
+	}
+}
+
+func (o *ExecutionObserver) RecordRoute(kb string, rec RouteExecution) {
+	if o == nil || kb == "" || rec.Route == "" {
+		return
+	}
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if o.routes[kb] == nil {
+		o.routes[kb] = map[string]RouteExecution{}
+	}
+	if _, exists := o.routes[kb][rec.Route]; !exists {
+		o.routeOrder[kb] = append(o.routeOrder[kb], rec.Route)
+	}
+	o.routes[kb][rec.Route] = rec
+}
+
+func (o *ExecutionObserver) HasRoute(kb, route string) bool {
+	if o == nil || kb == "" || route == "" {
+		return false
+	}
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	_, ok := o.routes[kb][route]
+	return ok
+}
+
+// ByKB builds a deterministic map of KBExecution keyed by KB ID.
+func (o *ExecutionObserver) ByKB(kbs []string) map[string]KBExecution {
+	if o == nil {
+		return nil
+	}
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	seen := map[string]bool{}
+	order := []string{}
+	add := func(kb string) {
+		if kb != "" && !seen[kb] {
+			seen[kb] = true
+			order = append(order, kb)
+		}
+	}
+	for _, kb := range kbs {
+		add(kb)
+	}
+	for _, kb := range o.kbs {
+		add(kb)
+	}
+	extra := []string{}
+	for kb := range o.routes {
+		if !seen[kb] {
+			extra = append(extra, kb)
+		}
+	}
+	for kb := range o.capabilities {
+		if !seen[kb] {
+			extra = append(extra, kb)
+		}
+	}
+	sort.Strings(extra)
+	for _, kb := range extra {
+		add(kb)
+	}
+
+	out := make(map[string]KBExecution, len(order))
+	for _, kb := range order {
+		var caps map[string]bool
+		if len(o.capabilities[kb]) > 0 {
+			caps = make(map[string]bool, len(o.capabilities[kb]))
+			for k, v := range o.capabilities[kb] {
+				caps[k] = v
+			}
+		}
+		routes := make([]RouteExecution, 0, len(o.routeOrder[kb]))
+		hasFailed, hasExecuted, hasSkipped := false, false, false
+		for _, rname := range o.routeOrder[kb] {
+			rec := o.routes[kb][rname]
+			routes = append(routes, rec)
+			switch rec.Status {
+			case ExecStatusFailed:
+				hasFailed = true
+			case ExecStatusExecuted:
+				hasExecuted = true
+			case ExecStatusSkipped:
+				hasSkipped = true
+			}
+		}
+		status := ExecStatusInsufficientRecord
+		switch {
+		case hasFailed:
+			status = ExecStatusFailed
+		case hasExecuted:
+			status = ExecStatusExecuted
+		case hasSkipped:
+			status = ExecStatusSkipped
+		}
+		out[kb] = KBExecution{
+			KB:           kb,
+			Status:       status,
+			Capabilities: caps,
+			Routes:       routes,
+		}
+	}
+	return out
+}
+
+// ExtractKBExecutions decodes strategy["by_kb"] from either an in-memory
+// map[string]KBExecution or a JSON-decoded map[string]any.
+func ExtractKBExecutions(strategy map[string]any) (map[string]KBExecution, bool) {
+	if strategy == nil {
+		return nil, false
+	}
+	raw, ok := strategy["by_kb"]
+	if !ok || raw == nil {
+		return nil, false
+	}
+	if direct, ok := raw.(map[string]KBExecution); ok {
+		cp := make(map[string]KBExecution, len(direct))
+		for k, v := range direct {
+			cp[k] = v
+		}
+		return cp, len(cp) > 0
+	}
+	b, err := json.Marshal(raw)
+	if err != nil {
+		return nil, false
+	}
+	var out map[string]KBExecution
+	if err := json.Unmarshal(b, &out); err != nil || len(out) == 0 {
+		return nil, false
+	}
+	return out, true
+}
+
+// ExtractKBExecution decodes the per-KB execution record for kb from strategy["by_kb"].
+func ExtractKBExecution(strategy map[string]any, kb string) (KBExecution, bool) {
+	all, ok := ExtractKBExecutions(strategy)
+	if !ok {
+		return KBExecution{}, false
+	}
+	exec, found := all[kb]
+	return exec, found
+}
+
+// IntPtr returns a pointer to n for optional structured counts.
+func IntPtr(n int) *int { return &n }
 type Item struct {
 	Kind          string             `json:"kind"`
 	ID            string             `json:"id,omitempty"`

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"sort"
 	"time"
+
 	"github.com/BlueSkyXN/XRAG/core"
 	db "github.com/BlueSkyXN/XRAG/internal/sqlite"
 )
@@ -43,7 +44,23 @@ func (s *Store) CurrentReference(ctx context.Context, kb, path string) (core.Ref
 	})
 	return r, err
 }
+
+func parseFieldsJSON(raw string) (map[string]any, error) {
+	if raw == "" || raw == "{}" {
+		return map[string]any{}, nil
+	}
+	var out map[string]any
+	if err := json.Unmarshal([]byte(raw), &out); err != nil {
+		return nil, err
+	}
+	if out == nil {
+		out = map[string]any{}
+	}
+	return out, nil
+}
+
 func (s *Store) SelectIndex(ctx context.Context, action string, q core.Request, limit int) (core.IndexSelection, error) {
+	st := queryStats(ctx)
 	out := core.IndexSelection{Origin: s.Origin, Items: []core.Item{}, Dependencies: []core.Ref{}, Unit: "chunks"}
 	if action == "files.tree" {
 		out.Unit = "files"
@@ -56,7 +73,22 @@ func (s *Store) SelectIndex(ctx context.Context, action string, q core.Request, 
 	if q.PerFile < 0 {
 		return out, core.Err("INVALID_ARGUMENT", "per_file cannot be negative", 400)
 	}
-	err := s.DB.Tx(ctx, false, func(c *db.Conn) error {
+	plan, err := compilePushdown(q.Kbs, q.Filters)
+	if err != nil {
+		return out, err
+	}
+
+	type indexedDoc struct {
+		doc           core.Document
+		fieldsRaw     string
+		fieldsDecoded bool
+	}
+	type dictEntry struct {
+		key   string
+		words []string
+	}
+
+	err = s.DB.Tx(ctx, false, func(c *db.Conn) error {
 		var e error
 		out.Epoch, e = epoch(c)
 		if e != nil {
@@ -64,93 +96,218 @@ func (s *Store) SelectIndex(ctx context.Context, action string, q core.Request, 
 		}
 		groups := map[string][]string{}
 		words := map[string][]string{}
-		docs := map[string]core.Document{}
-		knownFields := map[string]bool{}
-		// Only catalog records are scanned here, not edition.data.
-		e = c.Each(`SELECT m.* FROM file f JOIN edition_catalog m ON m.id=f.active WHERE f.withdrawn=0 AND f.kb IN(SELECT value FROM json_each(?)) AND NOT EXISTS(SELECT 1 FROM kb_options o WHERE o.kb=f.kb AND o.deleted=1) ORDER BY f.kb,f.path`, []any{core.JSON(core.Unique(q.Kbs))}, func(row db.Row) error {
-			d := core.Document{KB: db.String(row, "kb"), Path: db.String(row, "path"), Edition: db.String(row, "id"), FileHash: db.String(row, "hash"), Title: db.String(row, "title"), Kind: db.String(row, "kind")}
-			if er := json.Unmarshal([]byte(db.String(row, "fields")), &d.Fields); er != nil {
-				return er
+		docs := map[string]*indexedDoc{}
+		seenKeys := map[string]bool{}
+		dictCache := map[string]dictEntry{}
+		isTree := action == "files.tree"
+		needFieldEval := len(plan.fieldFilters) > 0
+
+		if !plan.impossible {
+			cols := "m.id,m.kb,m.path,m.hash,m.title,m.fields"
+			if !isTree {
+				cols += ",m.dictionary"
 			}
-			if er := json.Unmarshal([]byte(db.String(row, "dictionary")), &d.Dictionary); er != nil {
-				return er
-			}
-			for name := range d.Fields {
-				knownFields[name] = true
-			}
-			ok, er := core.MatchesFilters(core.Chunk{KB: d.KB, Path: d.Path, Title: d.Title, Fields: d.Fields}, q.Filters)
-			if er != nil {
-				return er
-			}
-			if !ok {
+			sqlQuery, sqlArgs := buildCatalogQuery(cols, plan, true)
+			// Only catalog records matching pushed-down predicates are scanned, never edition.data.
+			e = c.Each(sqlQuery, sqlArgs, func(row db.Row) error {
+				if st != nil {
+					st.CatalogRowsScanned++
+				}
+				d := core.Document{
+					KB:       db.String(row, "kb"),
+					Path:     db.String(row, "path"),
+					Edition:  db.String(row, "id"),
+					FileHash: db.String(row, "hash"),
+					Title:    db.String(row, "title"),
+				}
+				fieldsRaw := db.String(row, "fields")
+				fieldsDecoded := false
+				if needFieldEval {
+					var er error
+					d.Fields, er = parseFieldsJSON(fieldsRaw)
+					if er != nil {
+						return er
+					}
+					fieldsDecoded = true
+					for name := range d.Fields {
+						seenKeys[name] = true
+					}
+					ok, er := core.MatchesFilters(core.Chunk{KB: d.KB, Path: d.Path, Title: d.Title, Fields: d.Fields}, plan.fieldFilters)
+					if er != nil {
+						return er
+					}
+					if !ok {
+						return nil
+					}
+				}
+
+				ref := core.Ref{Origin: s.Origin, KB: d.KB, Path: d.Path, Edition: d.Edition, FileHash: d.FileHash}
+				out.Dependencies = append(out.Dependencies, ref)
+				if isTree {
+					if len(out.Items) < limit {
+						if !fieldsDecoded {
+							var er error
+							d.Fields, er = parseFieldsJSON(fieldsRaw)
+							if er != nil {
+								return er
+							}
+						}
+						out.Items = append(out.Items, core.Item{
+							Kind:     "file",
+							KB:       d.KB,
+							Path:     d.Path,
+							Title:    d.Title,
+							Edition:  d.Edition,
+							FileHash: d.FileHash,
+							Ref:      core.EncodeRef(ref),
+							Fields:   d.Fields,
+						})
+					}
+					return nil
+				}
+
+				rawDict := db.String(row, "dictionary")
+				de, ok := dictCache[rawDict]
+				if !ok {
+					var dict []string
+					if rawDict == "" || rawDict == "[]" {
+						dict = []string{}
+					} else if er := json.Unmarshal([]byte(rawDict), &dict); er != nil {
+						return er
+					}
+					de = dictEntry{key: core.Hash(dict), words: dict}
+					dictCache[rawDict] = de
+				}
+				docs[d.Edition] = &indexedDoc{doc: d, fieldsRaw: fieldsRaw, fieldsDecoded: fieldsDecoded}
+				groups[de.key] = append(groups[de.key], d.Edition)
+				words[de.key] = de.words
 				return nil
-			}
-			docs[d.Edition] = d
-			key := core.Hash(d.Dictionary)
-			groups[key] = append(groups[key], d.Edition)
-			words[key] = d.Dictionary
-			out.Dependencies = append(out.Dependencies, core.Ref{Origin: s.Origin, KB: d.KB, Path: d.Path, Edition: d.Edition, FileHash: d.FileHash})
-			return nil
-		})
-		if e != nil {
-			return e
-		}
-		for _, f := range q.Filters {
-			if len(f.Field) > 7 && f.Field[:7] == "fields." && !knownFields[f.Field[7:]] {
-				return core.Err("FILTER_UNSUPPORTED", "unknown field: "+f.Field, 422)
+			})
+			if e != nil {
+				return e
 			}
 		}
-		if action == "files.tree" {
+
+		if err := ensureKnownFields(c, plan.allKBs, plan.requiredKeys, seenKeys, st); err != nil {
+			return err
+		}
+
+		if isTree {
 			out.Total = len(out.Dependencies)
 			out.SelectedTotal = out.Total
-			for _, r := range out.Dependencies {
-				if len(out.Items) >= limit {
-					break
-				}
-				d := docs[r.Edition]
-				out.Items = append(out.Items, core.Item{Kind: "file", KB: d.KB, Path: d.Path, Title: d.Title, Edition: d.Edition, FileHash: d.FileHash, Ref: core.EncodeRef(r), Fields: d.Fields})
-			}
 			return nil
 		}
-		for k, editions := range groups {
+
+		groupKeys := make([]string, 0, len(groups))
+		for k := range groups {
+			groupKeys = append(groupKeys, k)
+		}
+		sort.Strings(groupKeys)
+
+		for _, k := range groupKeys {
+			editions := groups[k]
 			expression, er := core.DictionaryQuery(q.Q, words[k])
 			if er != nil {
 				return er
 			}
-			join := ` FROM fts JOIN chunk_catalog ck ON ck.id=fts.chunk_id WHERE fts MATCH ? AND ck.edition IN(SELECT value FROM json_each(?))`
-			args := []any{expression, core.JSON(editions)}
-			rs, er := c.Query(`SELECT COUNT(*) n`+join, args...)
-			if er != nil {
-				return er
+			// Unary + on ck.edition prevents SQLite from choosing chunk_catalog_edition(edition,id)
+			// as an outer loop or repeated probe; instead it scans FTS once and probes ck.id PK
+			// with a Bloom filter on editions.
+			var join string
+			var args []any
+			if len(editions) == 1 {
+				join = ` FROM fts JOIN chunk_catalog ck ON ck.id=fts.chunk_id WHERE fts MATCH ? AND +ck.edition=?`
+				args = []any{expression, editions[0]}
+			} else {
+				join = ` FROM fts JOIN chunk_catalog ck ON ck.id=fts.chunk_id WHERE fts MATCH ? AND +ck.edition IN(SELECT value FROM json_each(?))`
+				args = []any{expression, core.JSON(editions)}
 			}
-			out.Total += int(db.Int(rs[0], "n"))
-			if q.PerFile > 0 {
-				rs, er = c.Query(`SELECT COALESCE(SUM(MIN(n,?)),0) n FROM(SELECT COUNT(*) n`+join+` GROUP BY ck.edition)`, append([]any{q.PerFile}, args...)...)
-			}
-			if er != nil {
-				return er
-			}
-			out.SelectedTotal += int(db.Int(rs[0], "n"))
-			counts := map[string]int{}
+
+			hitLimit := limit <= 0
+			groupTotal := 0
+			groupSelected := 0
 			groupItems := []core.Item{}
-			stop := errors.New("selected enough")
-			er = c.Each(`SELECT ck.*,bm25(fts) score`+join+` ORDER BY score,ck.id`, args, func(row db.Row) error {
-				ed := db.String(row, "edition")
-				if q.PerFile > 0 && counts[ed] >= q.PerFile {
+			if limit > 0 {
+				counts := map[string]int{}
+				stop := errors.New("selected enough")
+				if st != nil {
+					st.FTSQueriesRun++
+				}
+				er = c.Each(`SELECT ck.id,ck.edition,ck.line_start,ck.line_end,bm25(fts) score`+join+` ORDER BY score,ck.id`, args, func(row db.Row) error {
+					if st != nil {
+						st.FTSScannedRows++
+					}
+					if len(groupItems) >= limit {
+						hitLimit = true
+						return stop
+					}
+					ed := db.String(row, "edition")
+					groupTotal++
+					if q.PerFile > 0 && counts[ed] >= q.PerFile {
+						return nil
+					}
+					counts[ed]++
+					groupSelected++
+					entry := docs[ed]
+					if !entry.fieldsDecoded {
+						var ferr error
+						entry.doc.Fields, ferr = parseFieldsJSON(entry.fieldsRaw)
+						if ferr != nil {
+							return ferr
+						}
+						entry.fieldsDecoded = true
+					}
+					d := entry.doc
+					r := core.Ref{Origin: s.Origin, KB: d.KB, Path: d.Path, Edition: ed, FileHash: d.FileHash, ChunkID: db.String(row, "id")}
+					it := core.Item{
+						Kind:      "chunk",
+						ID:        r.ChunkID,
+						ChunkID:   r.ChunkID,
+						KB:        d.KB,
+						Path:      d.Path,
+						Edition:   ed,
+						FileHash:  d.FileHash,
+						Title:     d.Title,
+						Fields:    d.Fields,
+						Ref:       core.EncodeRef(r),
+						Score:     -db.Float(row, "score"),
+						Ranking:   "bm25",
+						LineStart: int(db.Int(row, "line_start")),
+						LineEnd:   int(db.Int(row, "line_end")),
+					}
+					groupItems = append(groupItems, it)
 					return nil
+				})
+				if er != nil && !errors.Is(er, stop) {
+					return er
 				}
-				counts[ed]++
-				d := docs[ed]
-				r := core.Ref{Origin: s.Origin, KB: d.KB, Path: d.Path, Edition: ed, FileHash: d.FileHash, ChunkID: db.String(row, "id")}
-				it := core.Item{Kind: "chunk", ID: r.ChunkID, ChunkID: r.ChunkID, KB: d.KB, Path: d.Path, Edition: ed, FileHash: d.FileHash, Title: d.Title, Fields: d.Fields, Ref: core.EncodeRef(r), Score: -db.Float(row, "score"), Ranking: "bm25", LineStart: int(db.Int(row, "line_start")), LineEnd: int(db.Int(row, "line_end"))}
-				groupItems = append(groupItems, it)
-				if len(groupItems) >= limit {
-					return stop
+			}
+
+			if !hitLimit {
+				out.Total += groupTotal
+				out.SelectedTotal += groupSelected
+			} else {
+				if st != nil {
+					st.FTSQueriesRun++
 				}
-				return nil
-			})
-			if er != nil && !errors.Is(er, stop) {
-				return er
+				rs, er := c.Query(`SELECT COUNT(*) n`+join, args...)
+				if er != nil {
+					return er
+				}
+				n := int(db.Int(rs[0], "n"))
+				out.Total += n
+				if q.PerFile > 0 {
+					if st != nil {
+						st.FTSQueriesRun++
+					}
+					rs, er = c.Query(`SELECT COALESCE(SUM(MIN(n,?)),0) n FROM(SELECT COUNT(*) n`+join+` GROUP BY ck.edition)`, append([]any{q.PerFile}, args...)...)
+					if er != nil {
+						return er
+					}
+					out.SelectedTotal += int(db.Int(rs[0], "n"))
+				} else {
+					out.SelectedTotal += n
+				}
 			}
 			out.Items = append(out.Items, groupItems...)
 		}
@@ -167,6 +324,7 @@ func (s *Store) SelectIndex(ctx context.Context, action string, q core.Request, 
 	})
 	return out, err
 }
+
 func (s *Store) HydrateItems(ctx context.Context, items []core.Item) ([]core.Item, error) {
 	out := append([]core.Item(nil), items...)
 	err := s.DB.Tx(ctx, false, func(c *db.Conn) error {
@@ -213,6 +371,7 @@ func (s *Store) HydrateItems(ctx context.Context, items []core.Item) ([]core.Ite
 	})
 	return out, err
 }
+
 func (s *Store) ViewFromReferences(ctx context.Context, refs []core.Ref) (core.View, error) {
 	v := core.View{Origin: s.Origin, Mode: "server", At: time.Now().UTC(), Documents: []core.Document{}}
 	var e error

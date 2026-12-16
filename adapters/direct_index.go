@@ -277,32 +277,7 @@ func directFilter(q core.Request, kb, origin string) (map[string]any, error) {
 	return map[string]any{"must": must}, nil
 }
 func (d *Direct) CanSelectIndex(action string, q core.Request) bool {
-	if d.Q == nil || q.Within != "" {
-		return false
-	}
-	if action != "search.keyword" && action != "search.semantic" && action != "+ask" {
-		return false
-	}
-	if action == "+ask" && (core.Bool(q.Graph) || core.Bool(q.External) || core.Bool(q.Rerank)) {
-		return false
-	}
-	for _, f := range q.Filters {
-		if f.Op != "eq" && f.Op != "in" {
-			return false
-		}
-		switch f.Value.(type) {
-		case string, bool:
-		case []any:
-			for _, value := range f.Value.([]any) {
-				if _, ok := value.(string); !ok {
-					return false
-				}
-			}
-		default:
-			return false
-		}
-	}
-	return true
+	return core.CanDirectNativeSelect(d.Q != nil, action, q)
 }
 func (d *Direct) SelectIndex(ctx context.Context, action string, q core.Request, capacity int) (core.IndexSelection, error) {
 	if action == "+ask" {
@@ -311,8 +286,39 @@ func (d *Direct) SelectIndex(ctx context.Context, action string, q core.Request,
 	return d.selectIndex(ctx, action, q, capacity, nil)
 }
 
-func (d *Direct) selectIndex(ctx context.Context, action string, q core.Request, capacity int, ids []string) (core.IndexSelection, error) {
-	out := core.IndexSelection{Items: []core.Item{}, Dependencies: []core.Ref{}, Unit: "chunks", Basis: "candidate", Execution: "backend_query_then_page_hydration", Notes: []string{"Direct reads a live backend, including retained/staging points; it does not inherit Server publication or withdrawal state."}}
+func (d *Direct) recordDirectCaps(obs *core.ExecutionObserver) {
+	if obs == nil || d.KB == "" {
+		return
+	}
+	obs.SetCapabilities(d.KB, map[string]bool{
+		"semantic": d.Q != nil && d.Q.Embed != nil,
+		"graph":    d.Neo != nil,
+		"rerank":   false,
+		"external": false,
+	})
+}
+
+func (d *Direct) selectIndex(ctx context.Context, action string, q core.Request, capacity int, ids []string) (out core.IndexSelection, retErr error) {
+	obs := core.ObserverFromContext(ctx)
+	d.recordDirectCaps(obs)
+	if obs != nil && (action == "search.keyword" || action == "search.semantic") {
+		route := "keyword"
+		if action == "search.semantic" {
+			route = "semantic"
+		}
+		defer func() {
+			if retErr != nil {
+				reason := "backend_error"
+				if core.AsError(retErr).Code == "CAPABILITY_UNAVAILABLE" {
+					reason = "not_configured"
+				}
+				obs.RecordRoute(d.KB, core.RouteExecution{Route: route, Status: core.ExecStatusFailed, Reason: reason, Code: core.AsError(retErr).Code})
+			} else {
+				obs.RecordRoute(d.KB, core.RouteExecution{Route: route, Status: core.ExecStatusExecuted, Count: core.IntPtr(len(out.Items))})
+			}
+		}()
+	}
+	out = core.IndexSelection{Items: []core.Item{}, Dependencies: []core.Ref{}, Unit: "chunks", Basis: "candidate", Execution: "backend_query_then_page_hydration", Notes: []string{"Direct reads a live backend, including retained/staging points; it does not inherit Server publication or withdrawal state."}}
 	origin, e := d.checkIdentity(ctx)
 	out.Origin = origin
 	if e != nil {
@@ -341,7 +347,7 @@ func (d *Direct) selectIndex(ctx context.Context, action string, q core.Request,
 				Points []directPoint `json:"points"`
 			} `json:"result"`
 		}
-		e = d.Q.call(ctx, "POST", "/collections/"+d.Collection+"/points/query", map[string]any{"using": core.LexicalVectorName, "query": vec, "filter": filter, "limit": min(200, capacity), "with_payload": directMetadataFields, "with_vector": false}, &res)
+		e = d.Q.call(ctx, "POST", "/collections/"+d.Collection+"/points/query", map[string]any{"using": core.LexicalVectorName, "query": vec, "filter": filter, "limit": min(core.DefaultAskCandidateWindow, capacity), "with_payload": directMetadataFields, "with_vector": false}, &res)
 		if e != nil {
 			return out, e
 		}
@@ -359,7 +365,7 @@ func (d *Direct) selectIndex(ctx context.Context, action string, q core.Request,
 				Points []directPoint `json:"points"`
 			} `json:"result"`
 		}
-		e = d.Q.call(ctx, "POST", "/collections/"+d.Collection+"/points/query", map[string]any{"query": vec[0], "filter": filter, "limit": min(200, capacity), "with_payload": directMetadataFields, "with_vector": false}, &res)
+		e = d.Q.call(ctx, "POST", "/collections/"+d.Collection+"/points/query", map[string]any{"query": vec[0], "filter": filter, "limit": min(core.DefaultAskCandidateWindow, capacity), "with_payload": directMetadataFields, "with_vector": false}, &res)
 		if e != nil {
 			return out, e
 		}
@@ -460,11 +466,20 @@ func (d *Direct) selectIndex(ctx context.Context, action string, q core.Request,
 // selectAsk uses backend candidates, never an unfiltered corpus scroll. Optional
 // graph/rerank branches deliberately retain the shared planner until selected.
 func (d *Direct) selectAsk(ctx context.Context, q core.Request, capacity int) (core.IndexSelection, error) {
+	obs := core.ObserverFromContext(ctx)
+	d.recordDirectCaps(obs)
+	plan := core.PlanDirectAsk(q, d.Q != nil && d.Q.Embed != nil, capacity)
 	part := q
 	part.PerFile = 0
-	lex, err := d.selectLexical(ctx, part, min(capacity, 200), nil)
+	lex, err := d.selectLexical(ctx, part, plan.LexicalWindow, nil)
 	if err != nil {
+		if obs != nil {
+			obs.RecordRoute(d.KB, core.RouteExecution{Route: "keyword", Status: core.ExecStatusFailed, Reason: "backend_error", Code: core.AsError(err).Code})
+		}
 		return lex, err
+	}
+	if obs != nil {
+		obs.RecordRoute(d.KB, core.RouteExecution{Route: "keyword", Status: core.ExecStatusExecuted, Count: core.IntPtr(len(lex.Items))})
 	}
 	out := lex
 	out.Execution = "direct_native_combination_then_page_hydration"
@@ -474,8 +489,8 @@ func (d *Direct) selectAsk(ctx context.Context, q core.Request, capacity int) (c
 		lex.Items[i].Routes = []string{"keyword"}
 	}
 	routes := [][]core.Item{lex.Items}
-	if d.Q.Embed != nil && !core.Off(q.Semantic) {
-		sem, e := d.SelectIndex(ctx, "search.semantic", part, min(capacity, 200))
+	if plan.Semantic.Enabled {
+		sem, e := d.SelectIndex(ctx, "search.semantic", part, plan.LexicalWindow)
 		if e != nil {
 			return out, e
 		}
@@ -484,25 +499,20 @@ func (d *Direct) selectAsk(ctx context.Context, q core.Request, capacity int) (c
 			sem.Items[i].Routes = []string{"semantic"}
 		}
 		routes = append(routes, sem.Items)
+	} else if obs != nil {
+		obs.RecordRoute(d.KB, core.RouteExecution{Route: "semantic", Status: core.ExecStatusSkipped, Reason: plan.Semantic.Reason})
+	}
+	if obs != nil {
+		obs.RecordRoute(d.KB, core.RouteExecution{Route: "graph", Status: core.ExecStatusSkipped, Reason: plan.Graph.Reason})
+		obs.RecordRoute(d.KB, core.RouteExecution{Route: "external", Status: core.ExecStatusSkipped, Reason: plan.External.Reason})
+		obs.RecordRoute(d.KB, core.RouteExecution{Route: "rerank", Status: core.ExecStatusSkipped, Reason: plan.Rerank.Reason})
 	}
 	out.Items = core.FuseRanked(routes)
-	per := q.PerFile
-	if per == 0 {
-		per = 3
-	}
-	counts := map[string]int{}
-	kept := []core.Item{}
-	for _, it := range out.Items {
-		k := it.KB + ":" + it.Path
-		if counts[k] < per {
-			kept = append(kept, it)
-			counts[k]++
-		}
-	}
+	kept, _ := core.ApplyPerFile(out.Items, plan.PerFile)
 	out.Items = kept
 	out.SelectedTotal = len(kept)
-	if len(out.Items) > capacity {
-		out.Items = out.Items[:capacity]
+	if len(out.Items) > plan.Capacity {
+		out.Items = out.Items[:plan.Capacity]
 	}
 	for _, it := range out.Items {
 		r, _ := core.DecodeRef(it.Ref)

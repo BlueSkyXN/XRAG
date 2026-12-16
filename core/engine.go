@@ -15,13 +15,14 @@ import (
 )
 
 type Engine struct {
-	Repo     Repository
-	Semantic Semantic
-	Graph    GraphReader
-	Rerank   Reranker
-	Mode     string
-	MaxItems int
-	External ExternalSearch
+	Repo           Repository
+	Semantic       Semantic
+	Graph          GraphReader
+	Rerank         Reranker
+	Mode           string
+	MaxItems       int
+	External       ExternalSearch
+	KBCapabilities map[string]map[string]bool
 }
 
 // RelaxedLexical 是 +ask 可选的词法召回接口，未实现的仓库沿用 Lexical。
@@ -49,7 +50,7 @@ func (e *Engine) capacity() int {
 	if e.MaxItems > 0 {
 		return e.MaxItems
 	}
-	return 20000
+	return DefaultCapacity
 }
 func Subset(a, b []string) bool {
 	set := map[string]bool{}
@@ -86,7 +87,7 @@ func (e *Engine) load(ctx context.Context, id, kind, owner string, kbs []string)
 	}
 	return c, nil
 }
-func (e *Engine) Run(ctx context.Context, action string, q Request, owner string) (Response, error) {
+func (e *Engine) Run(ctx context.Context, action string, q Request, owner string) (resp Response, retErr error) {
 	if l, ok := e.Repo.(OperationLeaser); ok {
 		leaseCtx, release, err := l.BeginOperation(ctx)
 		if err != nil {
@@ -96,23 +97,36 @@ func (e *Engine) Run(ctx context.Context, action string, q Request, owner string
 		ctx = leaseCtx
 	}
 	start := time.Now()
-	resp := Response{SchemaVersion: "0.7-demo", QueryID: ID("q_"), Action: action, Mode: e.Mode, Kbs: q.Kbs, Items: []Item{}, Notes: []string{}, CacheComplete: true, Strategy: map[string]any{"name": action, "graph": false, "rerank": false, "external": false}}
-	if q.Limit == 0 {
-		q.Limit = 10
+	resp = Response{SchemaVersion: "0.7-demo", QueryID: ID("q_"), Action: action, Mode: e.Mode, Kbs: q.Kbs, Items: []Item{}, Notes: []string{}, CacheComplete: true, Strategy: map[string]any{"name": action, "graph": false, "rerank": false, "external": false}}
+	obs := NewExecutionObserver(q.Kbs)
+	e.seedCapabilities(obs, q.Kbs)
+	ctx = WithExecutionObserver(ctx, obs)
+	isDirectOp := action == "results.page" || action == "handles.describe" || action == "files.read" || action == "kb.discover"
+	defer func() {
+		if retErr != nil && !isDirectOp {
+			e.recordErrorFallback(obs, action, q, retErr)
+			attachExecution(&resp, obs, action, e.Mode, q, retErr)
+		}
+	}()
+	plan, planErr := e.Plan(action, q)
+	if planErr != nil {
+		if AsError(planErr).Code == "CAPABILITY_UNAVAILABLE" && Bool(q.Graph) {
+			reason := "not_configured"
+			if e.Mode == "local" {
+				reason = "mode_unsupported"
+			}
+			for _, kb := range Unique(q.Kbs) {
+				obs.RecordRoute(kb, RouteExecution{Route: "graph", Status: ExecStatusFailed, Reason: reason, Code: "CAPABILITY_UNAVAILABLE"})
+			}
+		} else if AsError(planErr).Code == "INCOMPLETE_RESULT" {
+			route := primaryRouteForAction(action)
+			for _, kb := range Unique(q.Kbs) {
+				obs.RecordRoute(kb, RouteExecution{Route: route, Status: ExecStatusFailed, Reason: "require_complete", Code: "INCOMPLETE_RESULT"})
+			}
+		}
+		return resp, planErr
 	}
-	if q.MaxChars == 0 {
-		q.MaxChars = 8000
-	}
-	if q.Limit < 1 || q.Limit > 100 || q.MaxChars < 1 || q.MaxChars > 200000 || q.MaxHops > 5 || q.MaxExpansions > 100000 || q.Offset < 0 || q.Length < 0 {
-		return resp, Err("INVALID_ARGUMENT", "limit or range outside allowed bounds", 400)
-	}
-	if Bool(q.Graph) && (e.Mode == "local" || (e.Mode == "direct" && e.Graph == nil)) {
-		return resp, Err("CAPABILITY_UNAVAILABLE", "selected mode has no graph reader", 422)
-	}
-	// These actions never have a complete total; refuse before any model or external call.
-	if q.RequireComplete && (action == "search.semantic" || action == "+ask" || action == "search.external") {
-		return resp, Err("INCOMPLETE_RESULT", "this action cannot promise a complete corpus result", 422)
-	}
+	q = plan.Request
 	if action == "results.page" {
 		return e.Page(ctx, q, owner)
 	}
@@ -133,41 +147,39 @@ func (e *Engine) Run(ctx context.Context, action string, q Request, owner string
 	if action == "files.read" {
 		return e.read(ctx, q, owner, resp)
 	}
-	if action == "kb.discover" {
-		if m, ok := e.Repo.(MetadataReader); ok {
-			data, err := m.Discover(ctx, q.Kbs)
-			if err != nil {
-				return resp, err
-			}
-			data["version"] = Version
-			data["semantic"] = e.Semantic != nil
-			data["graph"] = e.Mode == "server" || e.Graph != nil
-			data["external"] = e.External != nil
-			data["investigation_in_core"] = false
-			resp.Data = data
-			resp.Total = Unknown("files", "registered metadata")
-			resp.Coverage = Coverage{Consistency: consistency(e.Mode), ScopeBasis: "corpus"}
-			return resp, nil
+	if action == "kb.discover" && plan.ExecutionPath == ExecutionDirectOp {
+		m := e.Repo.(MetadataReader)
+		data, err := m.Discover(ctx, q.Kbs)
+		if err != nil {
+			return resp, err
 		}
+		data["version"] = Version
+		data["semantic"] = e.Semantic != nil
+		data["graph"] = e.Mode == "server" || e.Graph != nil
+		data["external"] = e.External != nil
+		data["investigation_in_core"] = false
+		resp.Data = data
+		resp.Total = Unknown("files", "registered metadata")
+		resp.Coverage = Coverage{Consistency: consistency(e.Mode), ScopeBasis: "corpus"}
+		return resp, nil
 	}
-	nativeIndex := action == "search.keyword" || action == "files.tree"
-	if n, ok := e.Repo.(NativeIndexSelector); ok {
-		nativeIndex = n.CanSelectIndex(action, q)
-	}
-	if ir, ok := e.Repo.(IndexedReader); ok && q.Within == "" && nativeIndex {
-		return e.indexed(ctx, action, q, owner, resp, ir)
+	if plan.ExecutionPath == ExecutionIndexed {
+		return e.indexed(ctx, plan, owner, resp, e.Repo.(IndexedReader))
 	}
 	var view View
 	var err error
-	qr, canCompact := e.Repo.(CompactReader)
-	_, canHydrate := e.Repo.(IndexedReader)
-	canCompact = canCompact && canHydrate && action != "files.grep"
-	if canCompact && e.Semantic != nil && (action == "search.semantic" || action == "+ask") {
-		_, canCompact = e.Semantic.(CompactSemantic)
-	}
+	qr, _ := e.Repo.(CompactReader)
+	fqr, hasFilteredCompact := e.Repo.(FilteredCompactReader)
+	canCompact := plan.CanCompact
+	filtersPreValidated := false
 	if q.Within == "" {
 		if canCompact {
-			view, err = qr.QueryView(ctx, q.Kbs, nil, action == "+context")
+			if hasFilteredCompact && len(q.Filters) > 0 {
+				view, err = fqr.QueryViewFiltered(ctx, q.Kbs, nil, q.Filters, action == "+context")
+				filtersPreValidated = true
+			} else {
+				view, err = qr.QueryView(ctx, q.Kbs, nil, action == "+context")
+			}
 		} else {
 			view, err = e.Repo.Snapshot(ctx, q.Kbs)
 		}
@@ -178,6 +190,8 @@ func (e *Engine) Run(ctx context.Context, action string, q Request, owner string
 	resp.Coverage = Coverage{Consistency: consistency(e.Mode), ScopeBasis: "corpus"}
 	allowed := map[string]bool{}
 	basis := "corpus"
+	withinWholeFiles := false
+	var withinRefs []Ref
 	if q.Within != "" {
 		c, er := e.load(ctx, q.Within, "handle", owner, q.Kbs)
 		if er != nil {
@@ -187,20 +201,27 @@ func (e *Engine) Run(ctx context.Context, action string, q Request, owner string
 		if er = json.Unmarshal(c.Data, &h); er != nil {
 			return resp, er
 		}
+		withinWholeFiles = scopeIsWholeFiles(h)
 		if len(h.Refs) > 0 {
+			withinRefs = h.Refs
 			ir, ok := e.Repo.(IndexedReader)
 			if !ok {
 				return resp, Err("CAPABILITY_UNAVAILABLE", "saved scope requires indexed reader", 422)
 			}
 			if canCompact {
-				h.View, er = qr.QueryView(ctx, q.Kbs, h.Refs, action == "+context")
+				if hasFilteredCompact && len(q.Filters) > 0 {
+					h.View, er = fqr.QueryViewFiltered(ctx, q.Kbs, h.Refs, q.Filters, action == "+context")
+					filtersPreValidated = true
+				} else {
+					h.View, er = qr.QueryView(ctx, q.Kbs, h.Refs, action == "+context")
+				}
 			} else {
 				h.View, er = ir.ViewFromReferences(ctx, h.Refs)
 			}
 			if er != nil {
 				return resp, er
 			}
-			if h.Files {
+			if withinWholeFiles {
 				for _, d := range h.View.Documents {
 					for _, ch := range d.Chunks {
 						h.IDs = append(h.IDs, ch.ID)
@@ -221,12 +242,23 @@ func (e *Engine) Run(ctx context.Context, action string, q Request, owner string
 			allowed[id] = true
 		}
 	}
+	type fileGroup struct {
+		doc         Document
+		totalChunks int
+		chunkIDs    []string
+	}
 	chunks := map[string]Chunk{}
-	files := map[string]Document{}
+	files := map[string]*fileGroup{}
 	allKB := map[string]bool{}
 	for _, d := range view.Documents {
 		allKB[d.KB] = true
-		files[d.KB+":"+d.Path] = d
+		fkey := docIdentityKey(d)
+		fg, ok := files[fkey]
+		if !ok {
+			fg = &fileGroup{doc: d}
+			files[fkey] = fg
+		}
+		fg.totalChunks += len(d.Chunks)
 		for _, c := range d.Chunks {
 			if q.Within != "" && !allowed[c.ID] {
 				continue
@@ -244,24 +276,28 @@ func (e *Engine) Run(ctx context.Context, action string, q Request, owner string
 			}
 			if matches {
 				chunks[c.ID] = c
+				fg.chunkIDs = append(fg.chunkIDs, c.ID)
 			}
 		}
 	}
 	// Reject unknown registered fields rather than returning a misleading empty result.
-	for _, f := range q.Filters {
-		if strings.HasPrefix(f.Field, "fields.") {
-			found := false
-			for _, d := range view.Documents {
-				if _, ok := d.Fields[strings.TrimPrefix(f.Field, "fields.")]; ok {
-					found = true
+	// FilteredCompactReader already validates unknown fields against the full KB/refs scope.
+	if !filtersPreValidated {
+		for _, f := range q.Filters {
+			if strings.HasPrefix(f.Field, "fields.") {
+				found := false
+				for _, d := range view.Documents {
+					if _, ok := d.Fields[strings.TrimPrefix(f.Field, "fields.")]; ok {
+						found = true
+					}
 				}
-			}
-			if !found {
-				return resp, Err("FILTER_UNSUPPORTED", "unknown field: "+f.Field, 422)
+				if !found {
+					return resp, Err("FILTER_UNSUPPORTED", "unknown field: "+f.Field, 422)
+				}
 			}
 		}
 	}
-	if !view.Compact && len(chunks) > e.capacity() {
+	if !view.Compact && len(chunks) > plan.Capacity {
 		return resp, Err("VIEW_TOO_LARGE", "view exceeds configured item limit; narrow the knowledge bases", 422)
 	}
 	resp.Coverage.ScopeBasis = basis
@@ -270,6 +306,8 @@ func (e *Engine) Run(ctx context.Context, action string, q Request, owner string
 	items := []Item{}
 	unit := "chunks"
 	complete := true
+	treeWholeFiles := false
+	matchedFileKeys := map[string]bool{}
 	trace := []Step{{Stage: "published_view", Count: len(chunks), Note: "file editions selected before retrieval"}}
 	if view.Compact {
 		resp.Strategy["execution"] = "metadata_projection_then_page_hydration"
@@ -307,25 +345,27 @@ func (e *Engine) Run(ctx context.Context, action string, q Request, owner string
 		return resp, nil
 	case "files.tree":
 		unit = "files"
-		keys := []string{}
+		keys := make([]string, 0, len(files))
 		for k := range files {
 			keys = append(keys, k)
 		}
 		sort.Strings(keys)
+		allComplete := (q.Within == "" || withinWholeFiles) && e.Mode != "direct"
 		for _, k := range keys {
-			d := files[k]
-			ids := []string{}
-			for _, c := range d.Chunks {
-				if _, ok := chunks[c.ID]; ok {
-					ids = append(ids, c.ID)
-				}
-			}
-			if len(ids) == 0 {
+			fg := files[k]
+			if len(fg.chunkIDs) == 0 {
 				continue
 			}
-			selected = append(selected, ids...)
+			if len(fg.chunkIDs) != fg.totalChunks {
+				allComplete = false
+			}
+			matchedFileKeys[k] = true
+			d := fg.doc
+			selected = append(selected, fg.chunkIDs...)
 			items = append(items, Item{Kind: "file", KB: d.KB, Path: d.Path, Edition: d.Edition, FileHash: d.FileHash, Title: d.Title, Fields: d.Fields, Ref: EncodeRef(Ref{Origin: view.Origin, KB: d.KB, Path: d.Path, Edition: d.Edition, FileHash: d.FileHash})})
 		}
+		treeWholeFiles = len(items) > 0 && allComplete
+		recordPerKBCounts(obs, q.Kbs, "files_tree", countItemsByKB(items))
 	case "files.grep":
 		pattern := q.Pattern
 		if pattern == "" {
@@ -350,7 +390,7 @@ func (e *Engine) Run(ctx context.Context, action string, q Request, owner string
 					if hi == lo {
 						continue
 					}
-					if len(items) >= e.capacity() {
+					if len(items) >= plan.Capacity {
 						return resp, Err("RESULT_TOO_LARGE", "grep match count exceeds result capacity; narrow scope", 422)
 					}
 					ref := Ref{Origin: view.Origin, KB: d.KB, Path: d.Path, Edition: d.Edition, FileHash: d.FileHash, RangeStart: &lo, RangeEnd: &hi}
@@ -365,26 +405,42 @@ func (e *Engine) Run(ctx context.Context, action string, q Request, owner string
 			}
 		}
 		sortItems(items)
+		recordPerKBCounts(obs, q.Kbs, "files_grep", countItemsByKB(items))
 	case "search.keyword", "search.semantic", "+ask":
 		if strings.TrimSpace(q.Q) == "" {
 			return resp, Err("INVALID_ARGUMENT", "q is required", 400)
 		}
 		if action == "search.semantic" {
 			if e.Semantic == nil {
+				for _, kb := range Unique(q.Kbs) {
+					obs.RecordRoute(kb, RouteExecution{Route: "semantic", Status: ExecStatusFailed, Reason: "not_configured", Code: "CAPABILITY_UNAVAILABLE"})
+				}
 				return resp, Err("CAPABILITY_UNAVAILABLE", "configure an embedding endpoint before semantic search", 422)
 			}
 			rs, er := e.Semantic.Search(ctx, subsetView(view, chunks), q.Q)
 			if er != nil {
+				for _, kb := range Unique(q.Kbs) {
+					if !obs.HasRoute(kb, "semantic") {
+						obs.RecordRoute(kb, RouteExecution{Route: "semantic", Status: ExecStatusFailed, Reason: "backend_error", Code: AsError(er).Code})
+					}
+				}
 				return resp, er
 			}
 			items = appendRanks(rs, e.Semantic.Label())
+			recordMissingPerKBCounts(obs, q.Kbs, "semantic", countItemsByKB(items))
+			resp.Strategy["semantic"] = true
 			complete = false
 			resp.Coverage.Approximate = true
 		} else {
 			var er error
-			if reader, ok := e.Repo.(ScopedLexicalReader); action == "+ask" && ok {
-				selection, er := reader.SelectLexical(ctx, subsetView(view, chunks), q.Q)
+			if plan.Lexical == LexicalScoped {
+				selection, er := e.Repo.(ScopedLexicalReader).SelectLexical(ctx, subsetView(view, chunks), q.Q)
 				if er != nil {
+					for _, kb := range Unique(q.Kbs) {
+						if !obs.HasRoute(kb, "keyword") {
+							obs.RecordRoute(kb, RouteExecution{Route: "keyword", Status: ExecStatusFailed, Reason: "backend_error", Code: AsError(er).Code})
+						}
+					}
 					return resp, er
 				}
 				items = selection.Items
@@ -392,11 +448,20 @@ func (e *Engine) Run(ctx context.Context, action string, q Request, owner string
 				complete = false
 			} else {
 				lexical := e.Repo.Lexical
-				if relaxed, ok := e.Repo.(RelaxedLexical); action == "+ask" && ok {
-					lexical = relaxed.RelaxedLexical
+				if plan.Lexical == LexicalRelaxed {
+					lexical = e.Repo.(RelaxedLexical).RelaxedLexical
 				}
-				rs, er := lexical(ctx, view, q.Q)
+				lexicalView := view
+				if plan.ScopedLexical {
+					lexicalView = subsetView(view, chunks)
+				}
+				rs, er := lexical(ctx, lexicalView, q.Q)
 				if er != nil {
+					for _, kb := range Unique(q.Kbs) {
+						if !obs.HasRoute(kb, "keyword") {
+							obs.RecordRoute(kb, RouteExecution{Route: "keyword", Status: ExecStatusFailed, Reason: "backend_error", Code: AsError(er).Code})
+						}
+					}
 					return resp, er
 				}
 				items = appendRanks(rs, "bm25")
@@ -412,33 +477,76 @@ func (e *Engine) Run(ctx context.Context, action string, q Request, owner string
 					}
 				}
 			}
-			trace = append(trace, Step{Stage: "keyword", Count: len(items), IDs: itemIDs(items, 30)})
+			recordMissingPerKBCounts(obs, q.Kbs, "keyword", countItemsByKB(items))
+			trace = append(trace, Step{Stage: "keyword", Count: len(items), IDs: itemIDs(items, 30), Status: ExecStatusExecuted})
 			if action == "+ask" {
 				complete = false
-				if view.Compact && len(items) > 200 {
-					items = items[:200]
-					trace = append(trace, Step{Stage: "keyword_candidate_window", Count: len(items), Note: "hybrid retrieval uses at most 200 lexical candidates; not an exhaustive result"})
+				var rawLexScores map[string]float64
+				if plan.Schedule.Enabled && len(items) > 0 {
+					rawLexScores = make(map[string]float64, len(items))
+					for _, it := range items {
+						if it.ChunkID != "" {
+							rawLexScores[it.ChunkID] = it.Score
+						}
+					}
+				}
+				if view.Compact && plan.LexicalWindow > 0 && len(items) > plan.LexicalWindow {
+					items = items[:plan.LexicalWindow]
+					trace = append(trace, Step{Stage: "keyword_candidate_window", Count: len(items), Note: fmt.Sprintf("hybrid retrieval uses at most %d lexical candidates; not an exhaustive result", plan.LexicalWindow)})
 				}
 				routes := [][]Item{tagRoute(items, "keyword")}
-				if e.Semantic != nil && !Off(q.Semantic) {
+				semExecuted := false
+				if plan.Semantic.Enabled {
 					rs, er := e.Semantic.Search(ctx, subsetView(view, chunks), q.Q)
 					if er != nil {
 						resp.Coverage.ExecutionPartial = true
 						resp.Notes = append(resp.Notes, "semantic branch unavailable: "+AsError(er).Code)
+						for _, kb := range Unique(q.Kbs) {
+							if !obs.HasRoute(kb, "semantic") {
+								obs.RecordRoute(kb, RouteExecution{Route: "semantic", Status: ExecStatusFailed, Reason: "backend_error", Code: AsError(er).Code})
+							}
+						}
 					} else {
 						sem := tagRoute(appendRanks(rs, e.Semantic.Label()), "semantic")
+						recordMissingPerKBCounts(obs, q.Kbs, "semantic", countItemsByKB(sem))
+						semExecuted = true
 						routes = append(routes, sem)
-						trace = append(trace, Step{Stage: "semantic", Count: len(sem), IDs: itemIDs(sem, 30)})
+						trace = append(trace, Step{Stage: "semantic", Count: len(sem), IDs: itemIDs(sem, 30), Status: ExecStatusExecuted})
+						if len(Unique(q.Kbs)) > 1 {
+							byKB := obs.ByKB(q.Kbs)
+							skipped := []string{}
+							for _, kb := range Unique(q.Kbs) {
+								for _, rt := range byKB[kb].Routes {
+									if rt.Route == "semantic" && rt.Status == ExecStatusSkipped {
+										skipped = append(skipped, fmt.Sprintf("semantic skipped for %s: %s", kb, rt.Reason))
+									}
+								}
+							}
+							sort.Strings(skipped)
+							resp.Notes = append(resp.Notes, skipped...)
+						}
 					}
-				} else if e.Semantic == nil {
-					resp.Notes = append(resp.Notes, "Semantic is not configured; this run uses lexical retrieval.")
+				} else {
+					for _, kb := range Unique(q.Kbs) {
+						obs.RecordRoute(kb, RouteExecution{Route: "semantic", Status: ExecStatusSkipped, Reason: plan.Semantic.Reason})
+					}
+					if e.Semantic == nil {
+						resp.Notes = append(resp.Notes, "Semantic is not configured; this run uses lexical retrieval.")
+					}
 				}
-				if Bool(q.Graph) {
+				resp.Strategy["semantic"] = semExecuted
+				if plan.Graph.Enabled {
 					if e.Mode == "local" {
+						for _, kb := range Unique(q.Kbs) {
+							obs.RecordRoute(kb, RouteExecution{Route: "graph", Status: ExecStatusFailed, Reason: "mode_unsupported", Code: "MODE_UNSUPPORTED"})
+						}
 						return resp, Err("MODE_UNSUPPORTED", "local mode has no graph index", 422)
 					}
 					supports, er := e.supports(ctx, view, chunks)
 					if er != nil {
+						for _, kb := range Unique(q.Kbs) {
+							obs.RecordRoute(kb, RouteExecution{Route: "graph", Status: ExecStatusFailed, Reason: "backend_error", Code: AsError(er).Code})
+						}
 						return resp, er
 					}
 					g := []Item{}
@@ -452,90 +560,171 @@ func (e *Engine) Run(ctx context.Context, action string, q Request, owner string
 						}
 					}
 					sortItems(g)
+					recordPerKBCounts(obs, q.Kbs, "graph", countItemsByKB(g))
 					routes = append(routes, tagRoute(g, "graph"))
 					resp.Strategy["graph"] = true
-					trace = append(trace, Step{Stage: "graph_supplement", Count: len(g)})
+					trace = append(trace, Step{Stage: "graph_supplement", Count: len(g), Status: ExecStatusExecuted})
+				} else {
+					for _, kb := range Unique(q.Kbs) {
+						obs.RecordRoute(kb, RouteExecution{Route: "graph", Status: ExecStatusSkipped, Reason: plan.Graph.Reason})
+					}
 				}
-				if Bool(q.External) {
+				if plan.External.Enabled {
 					if e.External == nil {
+						for _, kb := range Unique(q.Kbs) {
+							obs.RecordRoute(kb, RouteExecution{Route: "external", Status: ExecStatusFailed, Reason: "not_configured", Code: "CAPABILITY_UNAVAILABLE"})
+						}
 						return resp, Err("CAPABILITY_UNAVAILABLE", "no external search provider configured", 422)
 					}
 					if q.Within != "" {
+						for _, kb := range Unique(q.Kbs) {
+							obs.RecordRoute(kb, RouteExecution{Route: "external", Status: ExecStatusFailed, Reason: "within_conflict", Code: "FILTER_UNSUPPORTED"})
+						}
 						return resp, Err("FILTER_UNSUPPORTED", "within is a local scope; external federation cannot widen it", 422)
 					}
 					ext, er := e.External.SearchExternal(ctx, q)
 					if er != nil {
+						for _, kb := range Unique(q.Kbs) {
+							if !obs.HasRoute(kb, "external") {
+								obs.RecordRoute(kb, RouteExecution{Route: "external", Status: ExecStatusFailed, Reason: "backend_error", Code: AsError(er).Code})
+							}
+						}
 						return resp, er
 					}
+					recordMissingPerKBCounts(obs, q.Kbs, "external", countItemsByKB(ext))
 					routes = append(routes, tagRoute(ext, "external"))
 					resp.Strategy["external"] = true
 					resp.Coverage.Consistency = "mixed_live"
-					trace = append(trace, Step{Stage: "external", Count: len(ext)})
+					trace = append(trace, Step{Stage: "external", Count: len(ext), Status: ExecStatusExecuted})
+				} else {
+					for _, kb := range Unique(q.Kbs) {
+						obs.RecordRoute(kb, RouteExecution{Route: "external", Status: ExecStatusSkipped, Reason: plan.External.Reason})
+					}
 				}
-				items = Fuse(routes)
 				resp.Strategy["ranked_routes"] = len(routes)
-				if e.Mode == "direct" {
+				if plan.FusionMode == "rrf_ranked" {
 					items = FuseRanked(routes)
+				} else {
+					items = Fuse(routes)
 				}
-				trace = append(trace, Step{Stage: "fusion", Count: len(items), IDs: itemIDs(items, 30)})
-				if Bool(q.Rerank) {
+				trace = append(trace, Step{Stage: "fusion", Count: len(items), IDs: itemIDs(items, 30), Status: ExecStatusExecuted})
+				if plan.Rerank.Enabled {
 					if e.Rerank == nil {
+						for _, kb := range Unique(q.Kbs) {
+							obs.RecordRoute(kb, RouteExecution{Route: "rerank", Status: ExecStatusFailed, Reason: "not_configured", Code: "CAPABILITY_UNAVAILABLE"})
+						}
 						return resp, Err("CAPABILITY_UNAVAILABLE", "reranker is not configured", 422)
 					}
 					if view.Compact {
-						if len(items) > 200 {
-							items = items[:200]
+						if plan.RerankWindow > 0 && len(items) > plan.RerankWindow {
+							items = items[:plan.RerankWindow]
 						}
 						items, er = e.Repo.(IndexedReader).HydrateItems(ctx, items)
 						if er != nil {
+							for _, kb := range Unique(q.Kbs) {
+								obs.RecordRoute(kb, RouteExecution{Route: "rerank", Status: ExecStatusFailed, Reason: "hydration_error", Code: AsError(er).Code})
+							}
 							return resp, er
 						}
 					}
 					items, er = e.Rerank.Rank(ctx, q.Q, items)
 					if er != nil {
+						for _, kb := range Unique(q.Kbs) {
+							if !obs.HasRoute(kb, "rerank") {
+								obs.RecordRoute(kb, RouteExecution{Route: "rerank", Status: ExecStatusFailed, Reason: "backend_error", Code: AsError(er).Code})
+							}
+						}
 						return resp, er
 					}
+					rrCounts := countItemsByKB(items)
+					for _, kb := range Unique(q.Kbs) {
+						if !obs.HasRoute(kb, "rerank") {
+							if n := rrCounts[kb]; n > 0 {
+								obs.RecordRoute(kb, RouteExecution{Route: "rerank", Status: ExecStatusExecuted, Count: IntPtr(n)})
+							} else {
+								obs.RecordRoute(kb, RouteExecution{Route: "rerank", Status: ExecStatusSkipped, Reason: "no_candidates"})
+							}
+						}
+					}
 					resp.Strategy["rerank"] = true
-					trace = append(trace, Step{Stage: "rerank", Count: len(items), IDs: itemIDs(items, 100)})
-				}
-				if q.PerFile == 0 {
-					q.PerFile = 3
-				}
-				counts := map[string]int{}
-				kept := []Item{}
-				for _, it := range items {
-					key := it.KB + ":" + it.Path
-					if counts[key] < q.PerFile {
-						kept = append(kept, it)
-						counts[key]++
+					trace = append(trace, Step{Stage: "rerank", Count: len(items), IDs: itemIDs(items, 100), Status: ExecStatusExecuted})
+				} else {
+					for _, kb := range Unique(q.Kbs) {
+						obs.RecordRoute(kb, RouteExecution{Route: "rerank", Status: ExecStatusSkipped, Reason: plan.Rerank.Reason})
 					}
 				}
-				trace = append(trace, Step{Stage: "per_file", Count: len(kept), Note: fmt.Sprintf("removed %d candidates by per-file limit", len(items)-len(kept)), IDs: itemIDs(kept, 100)})
+				q.PerFile = plan.PerFile
+				kept, removed := ApplyPerFile(items, plan.PerFile)
+				trace = append(trace, Step{Stage: "per_file", Count: len(kept), Note: fmt.Sprintf("removed %d candidates by per-file limit", removed), IDs: itemIDs(kept, 100), Status: ExecStatusExecuted})
 				items = kept
+				if plan.Schedule.Enabled {
+					schedItems, schedReport, schedSteps, schedNote := e.runBoundedSchedule(ctx, scheduleInput{
+						Plan:             plan,
+						Request:          q,
+						View:             view,
+						Chunks:           chunks,
+						WithinWholeFiles: withinWholeFiles,
+						BaselineItems:    items,
+						RawLexScores:     rawLexScores,
+						RankedRoutes:     len(routes),
+						SemExecuted:      semExecuted,
+					})
+					items = schedItems
+					resp.Strategy["schedule"] = schedReport
+					trace = append(trace, schedSteps...)
+					if schedNote != "" {
+						resp.Notes = append(resp.Notes, schedNote)
+					}
+					schedStatus := ExecStatusSkipped
+					if schedReport.StepsExecuted > 0 {
+						schedStatus = ExecStatusExecuted
+					}
+					for _, kb := range Unique(q.Kbs) {
+						obs.RecordRoute(kb, RouteExecution{
+							Route:  "schedule",
+							Status: schedStatus,
+							Reason: schedReport.StopReason,
+							Count:  IntPtr(schedReport.AddedCandidates),
+						})
+					}
+				}
 			}
 		}
 	case "graph.entity", "graph.neighbors", "graph.path", "graph.chunks", "+context":
 		if e.Mode == "local" {
+			for _, kb := range Unique(q.Kbs) {
+				obs.RecordRoute(kb, RouteExecution{Route: "graph", Status: ExecStatusFailed, Reason: "mode_unsupported", Code: "MODE_UNSUPPORTED"})
+			}
 			return resp, Err("MODE_UNSUPPORTED", "local mode scans documents; it does not construct graph indexes", 422)
 		}
 		if e.Mode == "direct" && e.Graph == nil {
+			for _, kb := range Unique(q.Kbs) {
+				obs.RecordRoute(kb, RouteExecution{Route: "graph", Status: ExecStatusFailed, Reason: "not_configured", Code: "CAPABILITY_UNAVAILABLE"})
+			}
 			return resp, Err("CAPABILITY_UNAVAILABLE", "direct graph queries require a Neo4j connection", 422)
 		}
 		var ss []Support
 		var er error
 		if fg, ok := e.Graph.(FrontierGraph); ok && (action == "graph.path" || action == "graph.neighbors") {
 			ss, er = fg.QuerySupports(ctx, action, q, subsetView(view, chunks), chunks)
-			trace = append(trace, Step{Stage: "graph_frontier", Count: len(ss), Note: "adjacency fetched per reached frontier; support filters precede traversal"})
+			trace = append(trace, Step{Stage: "graph_frontier", Count: len(ss), Note: "adjacency fetched per reached frontier; support filters precede traversal", Status: ExecStatusExecuted})
 		} else {
 			ss, er = e.supports(ctx, view, chunks)
 		}
 		if er != nil {
+			for _, kb := range Unique(q.Kbs) {
+				obs.RecordRoute(kb, RouteExecution{Route: "graph", Status: ExecStatusFailed, Reason: "backend_error", Code: AsError(er).Code})
+			}
 			return resp, er
 		}
 		items, unit, complete, er = GraphQuery(action, q, view, chunks, ss)
 		if er != nil {
+			for _, kb := range Unique(q.Kbs) {
+				obs.RecordRoute(kb, RouteExecution{Route: "graph", Status: ExecStatusFailed, Reason: "query_error", Code: AsError(er).Code})
+			}
 			return resp, er
 		}
+		recordPerKBCounts(obs, q.Kbs, "graph", countItemsByKB(items))
 		if action == "graph.path" {
 			resp.Notes = append(resp.Notes, "Paths are bounded by the requested hop/expansion limits, not an exhaustive business relation catalog.")
 		}
@@ -550,16 +739,28 @@ func (e *Engine) Run(ctx context.Context, action string, q Request, owner string
 		}
 	case "search.external":
 		if e.External == nil {
+			for _, kb := range Unique(q.Kbs) {
+				obs.RecordRoute(kb, RouteExecution{Route: "external", Status: ExecStatusFailed, Reason: "not_configured", Code: "CAPABILITY_UNAVAILABLE"})
+			}
 			return resp, Err("CAPABILITY_UNAVAILABLE", "no external search provider configured", 422)
 		}
 		if q.Within != "" {
+			for _, kb := range Unique(q.Kbs) {
+				obs.RecordRoute(kb, RouteExecution{Route: "external", Status: ExecStatusFailed, Reason: "within_conflict", Code: "FILTER_UNSUPPORTED"})
+			}
 			return resp, Err("FILTER_UNSUPPORTED", "local scope handles cannot be applied to a different retrieval service", 422)
 		}
 		var er error
 		items, er = e.External.SearchExternal(ctx, q)
 		if er != nil {
+			for _, kb := range Unique(q.Kbs) {
+				if !obs.HasRoute(kb, "external") {
+					obs.RecordRoute(kb, RouteExecution{Route: "external", Status: ExecStatusFailed, Reason: "backend_error", Code: AsError(er).Code})
+				}
+			}
 			return resp, er
 		}
+		recordMissingPerKBCounts(obs, q.Kbs, "external", countItemsByKB(items))
 		unit = "external_results"
 		complete = false
 		resp.Coverage.Consistency = "upstream_live"
@@ -606,6 +807,7 @@ func (e *Engine) Run(ctx context.Context, action string, q Request, owner string
 			items = append(items, ChunkItem(c, newView.Origin))
 		}
 		sortItems(items)
+		recordPerKBCounts(obs, q.Kbs, "scope_expand", countItemsByKB(items))
 		view = newView
 		basis = "expanded"
 		resp.Coverage.ScopeBasis = basis
@@ -613,23 +815,19 @@ func (e *Engine) Run(ctx context.Context, action string, q Request, owner string
 	default:
 		return resp, Err("MODE_UNSUPPORTED", "unknown or unimplemented action: "+action, 422)
 	}
-	if action == "search.keyword" && q.PerFile > 0 {
+	trimmed := false
+	if action == "search.keyword" && plan.PerFile > 0 {
 		uncappedTotal = len(items)
-		counts := map[string]int{}
-		kept := []Item{}
-		for _, it := range items {
-			key := it.KB + ":" + it.Path
-			if counts[key] < q.PerFile {
-				kept = append(kept, it)
-				counts[key]++
+		kept, removed := ApplyPerFile(items, plan.PerFile)
+		if removed > 0 {
+			trimmed = true
+			if complete {
+				resp.Notes = append(resp.Notes, "per_file limits selected results, not the complete keyword count")
 			}
-		}
-		if len(kept) < len(items) {
-			resp.Notes = append(resp.Notes, "per_file limits selected results, not the complete keyword count")
 		}
 		items = kept
 	}
-	if len(items) > e.capacity() {
+	if len(items) > plan.Capacity {
 		return resp, Err("RESULT_TOO_LARGE", "result cache capacity exceeded; narrow the scope", 422)
 	}
 	for _, it := range items {
@@ -647,16 +845,16 @@ func (e *Engine) Run(ctx context.Context, action string, q Request, owner string
 		}
 	}
 	selected = Unique(selected)
+	cls := classifyScope(action, basis, complete, resp.Coverage.Approximate, trimmed)
+	resp.Coverage.ScopeBasis = cls.MetricBasis
 	if complete {
-		resp.Total = Count(len(items), unit, basis)
+		rawTotal := len(items)
 		if uncappedTotal >= 0 {
-			resp.Total = Count(uncappedTotal, unit, basis)
+			rawTotal = uncappedTotal
 		}
+		resp.Total = Count(rawTotal, unit, cls.MetricBasis)
 	} else {
-		resp.Total = Unknown(unit, basis)
-	}
-	if (action == "+ask" || action == "search.semantic") && basis == "corpus" {
-		basis = "candidate"
+		resp.Total = Unknown(unit, cls.MetricBasis)
 	}
 	if q.RequireComplete && !complete {
 		return resp, Err("INCOMPLETE_RESULT", "this action cannot promise a complete corpus result", 422)
@@ -667,18 +865,39 @@ func (e *Engine) Run(ctx context.Context, action string, q Request, owner string
 			items[i].Ref = EncodeRef(Ref{Origin: view.Origin, ResultID: resultID, Index: i})
 		}
 	}
-	if q.SaveScope != "none" && len(selected) > 0 {
-		if len(selected) > e.capacity() {
+	handleCount := len(selected)
+	if treeWholeFiles {
+		handleCount = len(items)
+	}
+	if q.SaveScope != "none" && handleCount > 0 {
+		if handleCount > plan.Capacity {
 			if q.SaveScope == "required" {
 				return resp, Err("HANDLE_TOO_LARGE", "scope exceeds saved member limit", 422)
 			}
 		} else {
-			h := scopeData{View: view, IDs: selected, Basis: basis}
-			if view.Compact {
-				h.View = View{}
-				for _, id := range selected {
-					if c, ok := chunks[id]; ok {
-						h.Refs = append(h.Refs, Ref{Origin: view.Origin, KB: c.KB, Path: c.Path, Edition: c.Edition, FileHash: c.FileHash, ChunkID: c.ID})
+			var h scopeData
+			if treeWholeFiles {
+				if view.Compact {
+					refs := make([]Ref, 0, len(items))
+					for _, it := range items {
+						r, er := DecodeRef(it.Ref)
+						if er != nil {
+							return resp, er
+						}
+						refs = append(refs, r)
+					}
+					h = scopeData{Refs: refs, Basis: cls.HandleBasis, Files: true}
+				} else {
+					h = scopeData{View: filterViewDocs(view, matchedFileKeys), IDs: selected, Basis: cls.HandleBasis, Files: true}
+				}
+			} else {
+				h = scopeData{View: view, IDs: selected, Basis: cls.HandleBasis}
+				if view.Compact {
+					h.View = View{}
+					for _, id := range selected {
+						if c, ok := chunks[id]; ok {
+							h.Refs = append(h.Refs, Ref{Origin: view.Origin, KB: c.KB, Path: c.Path, Edition: c.Edition, FileHash: c.FileHash, ChunkID: c.ID})
+						}
 					}
 				}
 			}
@@ -698,6 +917,7 @@ func (e *Engine) Run(ctx context.Context, action string, q Request, owner string
 	}
 	resp.ResultID = resultID
 	resp.SummaryRef = EncodeRef(Ref{Origin: view.Origin, ResultID: resultID, Index: -1})
+	attachExecution(&resp, obs, action, e.Mode, q, nil)
 	if q.Trace {
 		trace = append(trace, Step{Stage: "result", Count: len(items), DurationMS: time.Since(start).Milliseconds()})
 		resp.Trace = trace
@@ -705,6 +925,18 @@ func (e *Engine) Run(ctx context.Context, action string, q Request, owner string
 	deps := []Ref{}
 	for _, d := range view.Documents {
 		deps = append(deps, Ref{Origin: view.Origin, KB: d.KB, Path: d.Path, Edition: d.Edition, FileHash: d.FileHash})
+	}
+	// When a filtered query on a pinned scope yields an exact zero-document view,
+	// retain the pinned file editions so archived zero-match claims remain tied to
+	// withdrawal invalidation of their upstream scope (A2c/T04).
+	if len(deps) == 0 && len(withinRefs) > 0 && complete {
+		seenDep := map[string]bool{}
+		for _, r := range withinRefs {
+			if !seenDep[r.Edition] {
+				seenDep[r.Edition] = true
+				deps = append(deps, Ref{Origin: r.Origin, KB: r.KB, Path: r.Path, Edition: r.Edition, FileHash: r.FileHash})
+			}
+		}
 	}
 	if view.Compact {
 		for i := range items {
@@ -918,10 +1150,10 @@ func (e *Engine) Page(ctx context.Context, q Request, owner string) (Response, e
 		return zero, Err("INVALID_ARGUMENT", "invalid cursor offset", 400)
 	}
 	if q.Limit == 0 {
-		q.Limit = 10
+		q.Limit = DefaultLimit
 	}
 	if q.MaxChars == 0 {
-		q.MaxChars = 8000
+		q.MaxChars = DefaultMaxChars
 	}
 	if d.Lazy {
 		d.ViewEpoch = c.Epoch
@@ -949,6 +1181,7 @@ func (e *Engine) read(ctx context.Context, q Request, owner string, resp Respons
 				if found {
 					resp.Data = data
 					resp.Total = Count(1, "evidence", "archived result")
+					resp.Coverage = Coverage{Consistency: consistency(e.Mode), ScopeBasis: "enumerated"}
 					return resp, nil
 				}
 			}
@@ -976,6 +1209,7 @@ func (e *Engine) read(ctx context.Context, q Request, owner string, resp Respons
 			if ref.Index == -1 {
 				resp.Data = map[string]any{"kind": "aggregate", "metric": d.Response.Total, "coverage": d.Response.Coverage, "result_id": ref.ResultID, "query_id": d.Response.QueryID}
 				resp.Total = Count(1, "metrics", "saved result")
+				resp.Coverage = Coverage{Consistency: consistency(e.Mode), ScopeBasis: "enumerated"}
 				return resp, nil
 			}
 			if ref.Index < 0 || ref.Index >= len(d.Items) {
@@ -995,6 +1229,7 @@ func (e *Engine) read(ctx context.Context, q Request, owner string, resp Respons
 				resp.Data = it
 			}
 			resp.Total = Count(1, "results", "saved result")
+			resp.Coverage = Coverage{Consistency: consistency(e.Mode), ScopeBasis: "enumerated"}
 			return resp, nil
 		}
 	} else {
@@ -1204,4 +1439,123 @@ func allowedSpans(d Document, selected map[string]Chunk) [][2]int {
 		}
 	}
 	return out
+}
+
+func (e *Engine) seedCapabilities(obs *ExecutionObserver, kbs []string) {
+	if obs == nil {
+		return
+	}
+	defaultCaps := map[string]bool{
+		"semantic": e.Semantic != nil,
+		"graph":    e.Mode == "server" || e.Graph != nil,
+		"rerank":   e.Rerank != nil,
+		"external": e.External != nil,
+	}
+	for _, kb := range Unique(kbs) {
+		if e.KBCapabilities != nil {
+			if specific, ok := e.KBCapabilities[kb]; ok {
+				obs.SetCapabilities(kb, specific)
+				continue
+			}
+		}
+		obs.SetCapabilities(kb, defaultCaps)
+	}
+}
+
+func (e *Engine) recordErrorFallback(obs *ExecutionObserver, action string, q Request, err error) {
+	if obs == nil || err == nil {
+		return
+	}
+	route := primaryRouteForAction(action)
+	if route == "" {
+		return
+	}
+	code := AsError(err).Code
+	for _, kb := range Unique(q.Kbs) {
+		if !obs.HasRoute(kb, route) {
+			obs.RecordRoute(kb, RouteExecution{Route: route, Status: ExecStatusFailed, Code: code})
+		}
+	}
+}
+
+func primaryRouteForAction(action string) string {
+	switch action {
+	case "search.keyword", "+ask":
+		return "keyword"
+	case "search.semantic":
+		return "semantic"
+	case "search.external":
+		return "external"
+	case "files.tree":
+		return "files_tree"
+	case "files.grep":
+		return "files_grep"
+	case "scope.expand":
+		return "scope_expand"
+	case "graph.entity", "graph.neighbors", "graph.path", "graph.chunks", "+context":
+		return "graph"
+	default:
+		return ""
+	}
+}
+
+func countItemsByKB(items []Item) map[string]int {
+	counts := map[string]int{}
+	for _, it := range items {
+		kb := it.KB
+		if it.External != nil && it.External.BindingKB != "" {
+			kb = it.External.BindingKB
+		}
+		if kb != "" {
+			counts[kb]++
+		}
+	}
+	return counts
+}
+
+func recordPerKBCounts(obs *ExecutionObserver, kbs []string, route string, counts map[string]int) {
+	if obs == nil {
+		return
+	}
+	for _, kb := range Unique(kbs) {
+		n := counts[kb]
+		obs.RecordRoute(kb, RouteExecution{Route: route, Status: ExecStatusExecuted, Count: IntPtr(n)})
+	}
+}
+
+func recordMissingPerKBCounts(obs *ExecutionObserver, kbs []string, route string, counts map[string]int) {
+	if obs == nil {
+		return
+	}
+	for _, kb := range Unique(kbs) {
+		if obs.HasRoute(kb, route) {
+			continue
+		}
+		n := counts[kb]
+		obs.RecordRoute(kb, RouteExecution{Route: route, Status: ExecStatusExecuted, Count: IntPtr(n)})
+	}
+}
+
+func shouldAttachExecution(action, mode string, q Request, resp Response, runErr error) bool {
+	if q.Trace || runErr != nil || resp.Coverage.ExecutionPartial || len(Unique(q.Kbs)) > 1 {
+		return true
+	}
+	switch action {
+	case "+ask", "search.semantic", "search.external":
+		return true
+	}
+	return mode != "local"
+}
+
+func attachExecution(resp *Response, obs *ExecutionObserver, action, mode string, q Request, runErr error) {
+	if resp == nil || obs == nil {
+		return
+	}
+	if !shouldAttachExecution(action, mode, q, *resp, runErr) {
+		return
+	}
+	byKB := obs.ByKB(q.Kbs)
+	if len(byKB) > 0 {
+		resp.Strategy["by_kb"] = byKB
+	}
 }

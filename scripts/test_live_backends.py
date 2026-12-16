@@ -8,6 +8,7 @@ import threading
 import unittest
 from unittest.mock import patch
 
+import direct_recall_eval
 import live_backends
 
 
@@ -109,6 +110,39 @@ class LiveBindingTests(unittest.TestCase):
                 self.assertEqual(live_backends.run(Path(tmp) / 'absent.json', report, False), 2)
                 network.assert_not_called()
             self.assertEqual(json.loads(report.read_text())['status'], 'not_run')
+
+
+class DirectRecallBaselineComparisonTests(unittest.TestCase):
+    def _sample(self):
+        return {
+            'hit_at_5': True,
+            'paths': ['02-errors.md'],
+            'returned': 1,
+            'total': {'value': 1, 'accuracy': 'exact'},
+            'strategy': {'name': '+ask', 'execution': 'metadata_projection_then_page_hydration', 'ranked_routes': 1},
+            'items': [{'path': 'manual/02-errors.md', 'chunk_id': 'c1', 'score': 1.0, 'routes': ['keyword']}],
+        }
+
+    def test_allows_additive_by_kb_and_semantic_strategy_fields(self):
+        base = self._sample()
+        cur = json.loads(json.dumps(base))
+        cur['strategy']['by_kb'] = {'demo': {'kb': 'demo', 'status': 'executed'}}
+        cur['strategy']['semantic'] = False
+        self.assertTrue(direct_recall_eval.comparable_to_baseline(cur, base))
+
+    def test_rejects_unexpected_strategy_field_or_retrieval_drift(self):
+        base = self._sample()
+        unexpected = json.loads(json.dumps(base))
+        unexpected['strategy']['schedule'] = {'executed': True}
+        self.assertFalse(direct_recall_eval.comparable_to_baseline(unexpected, base))
+
+        changed_base_field = json.loads(json.dumps(base))
+        changed_base_field['strategy']['ranked_routes'] = 2
+        self.assertFalse(direct_recall_eval.comparable_to_baseline(changed_base_field, base))
+
+        changed_items = json.loads(json.dumps(base))
+        changed_items['paths'] = ['01-overview.md']
+        self.assertFalse(direct_recall_eval.comparable_to_baseline(changed_items, base))
 
 
 if __name__ == '__main__':

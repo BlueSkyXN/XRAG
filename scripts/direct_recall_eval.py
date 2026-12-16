@@ -21,6 +21,30 @@ from live_backends import resolve_collection
 
 ROOT = Path(__file__).resolve().parents[1]
 DIMENSION = 32
+# Additive per-KB / explicit semantic diagnostic fields introduced after the pinned 0.10.2 baseline.
+ADDITIVE_STRATEGY_FIELDS = frozenset({'by_kb', 'semantic'})
+
+
+def comparable_to_baseline(current, baseline):
+    """Compare a current retrieval record against the pinned 0.10.2 baseline.
+
+    Every retrieval field (hit_at_5, paths, returned, total, items) and every
+    baseline strategy key must match identically; only explicitly documented
+    additive diagnostic keys absent from 0.10.2 are ignored.
+    """
+    if current.keys() != baseline.keys():
+        return False
+    for key in baseline:
+        if key == 'strategy':
+            cur_strategy = {
+                k: v for k, v in current['strategy'].items()
+                if k not in ADDITIVE_STRATEGY_FIELDS or k in baseline['strategy']
+            }
+            if cur_strategy != baseline['strategy']:
+                return False
+        elif current[key] != baseline[key]:
+            return False
+    return True
 
 
 def http_json(url, body=None, token=None):
@@ -235,10 +259,10 @@ def evaluate(qdrant, report_path, baseline_server=None, baseline_client=None, ve
                 for mode in ('server_lexical', 'server_fusion', 'direct_lexical', 'direct_fusion'):
                     actions = ('ask', 'keyword') if mode.startswith('server_') else ('keyword',)
                     for action in actions:
-                        if row['results'][mode][action] != row['baseline_results'][mode][action]:
+                        if not comparable_to_baseline(row['results'][mode][action], row['baseline_results'][mode][action]):
                             failures.append(f'{row["id"]}: {mode} {action} changed')
             report['validation'] = {'failures': failures, 'paired_same_points': True,
-                'compared': 'Server ask+keyword and direct keyword: paths, order, IDs, scores, routes, totals, strategy'}
+                'compared': 'Server ask+keyword and direct keyword: paths, order, IDs, scores, routes, totals, baseline strategy fields (allowing additive by_kb, semantic)'}
         report['status'] = 'validation_failed' if failures else 'completed'
     except Exception as exc:
         report['status'] = 'infrastructure_failed'

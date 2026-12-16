@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 )
@@ -47,7 +48,7 @@ type Config struct {
 
 func reorder(args []string) ([]string, []string) {
 	flags, rest := []string{}, []string{}
-	bools := map[string]bool{"--wait": true, "--trace": true, "--graph": true, "--rerank": true, "--dry-run": true, "--confirm": true}
+	bools := map[string]bool{"--wait": true, "--trace": true, "--graph": true, "--rerank": true, "--schedule": true, "--dry-run": true, "--confirm": true}
 	for i := 0; i < len(args); i++ {
 		a := args[i]
 		if strings.HasPrefix(a, "--") {
@@ -152,7 +153,13 @@ func LocalEngine(p Profile, cacheDir string) (*core.Engine, error) {
 			return nil, core.Err("INVALID_ARGUMENT", "local profile needs fixed origin_id and one default_kbs entry", 400)
 		}
 		r := &adapters.Local{Root: root, Origin: p.Origin, KB: p.KBs[0], CacheDir: cacheDir}
-		return &core.Engine{Repo: r, Mode: "local"}, nil
+		return &core.Engine{
+			Repo: r,
+			Mode: "local",
+			KBCapabilities: map[string]map[string]bool{
+				p.KBs[0]: {"semantic": false, "graph": false, "rerank": false, "external": false},
+			},
+		}, nil
 	}
 	if p.Type == "direct" {
 		bindings := p.Bindings
@@ -163,6 +170,7 @@ func LocalEngine(p Profile, cacheDir string) (*core.Engine, error) {
 			bindings = []DirectBinding{{KB: p.KBs[0], Collection: p.Collection, Qdrant: p.Qdrant, Neo4j: p.Neo4j, Embedding: p.Embedding, Origin: p.Origin}}
 		}
 		group := &adapters.DirectGroup{Readers: map[string]*adapters.Direct{}, CacheDir: cacheDir}
+		kbCaps := map[string]map[string]bool{}
 		hasSemantic, hasGraph := false, false
 		for _, bind := range bindings {
 			if !core.ValidKB(bind.KB) || group.Readers[bind.KB] != nil {
@@ -193,8 +201,14 @@ func LocalEngine(p Profile, cacheDir string) (*core.Engine, error) {
 				hasGraph = true
 			}
 			group.Readers[bind.KB] = d
+			kbCaps[bind.KB] = map[string]bool{
+				"semantic": d.Q != nil && d.Q.Embed != nil,
+				"graph":    d.Neo != nil,
+				"rerank":   false,
+				"external": false,
+			}
 		}
-		engine := &core.Engine{Repo: group, Mode: "direct"}
+		engine := &core.Engine{Repo: group, Mode: "direct", KBCapabilities: kbCaps}
 		if hasSemantic {
 			engine.Semantic = group
 		}
@@ -243,6 +257,7 @@ func Main(args []string, out, errout io.Writer) error {
 	trace := f.Bool("trace", false, "actual trace")
 	graph := f.Bool("graph", false, "include graph in ask")
 	rerank := f.Bool("rerank", false, "enable reranker")
+	schedule := f.Bool("schedule", false, "enable bounded follow-up scheduling in ask (opt-in, default false)")
 	dry := f.Bool("dry-run", false, "explain without execution")
 	format := f.String("format", "json", "json|table")
 	output := f.String("out", "", "write JSON or downloaded file to a NEW path")
@@ -504,6 +519,7 @@ func Main(args []string, out, errout io.Writer) error {
 		set("trace", *trace, "trace")
 		set("graph", *graph, "graph")
 		set("rerank", *rerank, "rerank")
+		set("schedule", *schedule, "schedule")
 		set("save_scope", *saveScope, "save-scope")
 		set("within", *within, "within")
 		set("path", *path, "path")
@@ -1028,7 +1044,87 @@ func table(out io.Writer, v any) error {
 	if r.Total.Value != nil {
 		total = fmt.Sprint(*r.Total.Value)
 	}
-	fmt.Fprintf(out, "%s / %s | returned %d | total %s %s (%s)\n", r.Action, r.Mode, r.Returned, total, r.Total.Unit, r.Total.Accuracy)
+	scope := r.Total.Scope
+	if scope == "" {
+		scope = r.Coverage.ScopeBasis
+	}
+	status := []string{}
+	if r.Coverage.ExecutionPartial {
+		status = append(status, "partial")
+	}
+	if r.Coverage.Approximate {
+		status = append(status, "approximate")
+	}
+	if r.Coverage.DisplayTruncated || !r.CacheComplete {
+		status = append(status, "truncated")
+	}
+	header := fmt.Sprintf("%s / %s | returned %d | total %s %s (%s, scope=%s)", r.Action, r.Mode, r.Returned, total, r.Total.Unit, r.Total.Accuracy, scope)
+	if len(status) > 0 {
+		header += " | " + strings.Join(status, ",")
+	}
+	fmt.Fprintln(out, header)
+	if r.Handle != "" {
+		fmt.Fprintf(out, "handle: %s\n", r.Handle)
+	}
+	if r.NextCursor != "" {
+		fmt.Fprintf(out, "next_cursor: %s\n", r.NextCursor)
+	}
+	for _, note := range r.Notes {
+		fmt.Fprintf(out, "note: %s\n", note)
+	}
+	if byKB, ok := core.ExtractKBExecutions(r.Strategy); ok {
+		showByKB := len(byKB) > 1
+		if !showByKB {
+			for _, ex := range byKB {
+				if ex.Status == core.ExecStatusFailed || ex.Status == core.ExecStatusInsufficientRecord {
+					showByKB = true
+					break
+				}
+				for _, rt := range ex.Routes {
+					if rt.Status == core.ExecStatusFailed || (rt.Status == core.ExecStatusSkipped && rt.Reason != "not_requested" && rt.Reason != "not_applicable") {
+						showByKB = true
+						break
+					}
+				}
+			}
+		}
+		if showByKB {
+			kbs := make([]string, 0, len(byKB))
+			for kb := range byKB {
+				kbs = append(kbs, kb)
+			}
+			sort.Strings(kbs)
+			for _, kb := range kbs {
+				ex := byKB[kb]
+				parts := []string{}
+				for _, rt := range ex.Routes {
+					if rt.Status == core.ExecStatusSkipped && (rt.Reason == "not_requested" || rt.Reason == "not_applicable") {
+						continue
+					}
+					label := rt.Route + "=" + rt.Status
+					if rt.Code != "" {
+						label += ":" + rt.Code
+					} else if rt.Reason != "" {
+						label += ":" + rt.Reason
+					}
+					parts = append(parts, label)
+				}
+				if len(parts) > 0 {
+					fmt.Fprintf(out, "kb %s: %s (%s)\n", kb, ex.Status, strings.Join(parts, ", "))
+				} else {
+					fmt.Fprintf(out, "kb %s: %s\n", kb, ex.Status)
+				}
+			}
+		}
+	}
+	if r.Action == "files.read" {
+		if data, ok := r.Data.(map[string]any); ok {
+			if text, ok := data["text"].(string); ok {
+				fmt.Fprintf(out, "%s (%s, %s)\n%s\n", data["path"], data["edition_id"], data["freshness"], text)
+				return nil
+			}
+		}
+	}
 	for i, it := range r.Items {
 		fmt.Fprintf(out, "%d. %s %s\n   %s\n", i+1, it.Path, it.Name, it.Ref)
 	}

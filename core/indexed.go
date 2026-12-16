@@ -39,18 +39,59 @@ type ScopedLexicalReader interface {
 	SelectLexical(context.Context, View, string) (IndexSelection, error)
 }
 
-func (e *Engine) indexed(ctx context.Context, action string, q Request, owner string, resp Response, ir IndexedReader) (Response, error) {
+func (e *Engine) indexed(ctx context.Context, plan QueryPlan, owner string, resp Response, ir IndexedReader) (Response, error) {
 	start := time.Now()
-	sel, err := ir.SelectIndex(ctx, action, q, e.capacity())
+	action := plan.Action
+	q := plan.Request
+	obs := ObserverFromContext(ctx)
+	sel, err := ir.SelectIndex(ctx, action, q, plan.Capacity)
 	if err != nil {
 		return resp, err
 	}
-	basis := sel.Basis
-	if basis == "" {
-		basis = "corpus"
+	counts := countItemsByKB(sel.Items)
+	switch action {
+	case "files.tree":
+		recordMissingPerKBCounts(obs, q.Kbs, "files_tree", counts)
+	case "search.keyword":
+		recordMissingPerKBCounts(obs, q.Kbs, "keyword", counts)
+	case "search.semantic":
+		recordMissingPerKBCounts(obs, q.Kbs, "semantic", counts)
+		resp.Strategy["semantic"] = true
+	case "+ask":
+		recordMissingPerKBCounts(obs, q.Kbs, "keyword", counts)
+		semAny := false
+		if obs != nil {
+			byKB := obs.ByKB(q.Kbs)
+			for _, kb := range Unique(q.Kbs) {
+				for _, rt := range byKB[kb].Routes {
+					if rt.Route == "semantic" && rt.Status == ExecStatusExecuted {
+						semAny = true
+					}
+				}
+				if !obs.HasRoute(kb, "semantic") {
+					obs.RecordRoute(kb, RouteExecution{Route: "semantic", Status: ExecStatusSkipped, Reason: plan.Semantic.Reason})
+				}
+				if !obs.HasRoute(kb, "graph") {
+					obs.RecordRoute(kb, RouteExecution{Route: "graph", Status: ExecStatusSkipped, Reason: plan.Graph.Reason})
+				}
+				if !obs.HasRoute(kb, "external") {
+					obs.RecordRoute(kb, RouteExecution{Route: "external", Status: ExecStatusSkipped, Reason: plan.External.Reason})
+				}
+				if !obs.HasRoute(kb, "rerank") {
+					obs.RecordRoute(kb, RouteExecution{Route: "rerank", Status: ExecStatusSkipped, Reason: plan.Rerank.Reason})
+				}
+			}
+		}
+		resp.Strategy["semantic"] = semAny
 	}
-	resp.Coverage = Coverage{Consistency: consistency(e.Mode), ScopeBasis: basis, Approximate: sel.Approximate}
-	resp.Total = Count(sel.Total, sel.Unit, basis)
+	complete := true
+	if sel.Metric != nil {
+		complete = sel.Metric.CalculationComplete && sel.Metric.Value != nil && sel.Metric.Accuracy == "exact"
+	}
+	trimmed := complete && sel.SelectedTotal < sel.Total
+	cls := classifyScope(action, sel.Basis, complete, sel.Approximate, trimmed)
+	resp.Coverage = Coverage{Consistency: consistency(e.Mode), ScopeBasis: cls.MetricBasis, Approximate: sel.Approximate}
+	resp.Total = Count(sel.Total, sel.Unit, cls.MetricBasis)
 	if sel.Metric != nil {
 		resp.Total = *sel.Metric
 	}
@@ -68,7 +109,7 @@ func (e *Engine) indexed(ctx context.Context, action string, q Request, owner st
 	if !resp.CacheComplete {
 		resp.Notes = append(resp.Notes, "The saved result window is bounded; total accuracy and scope are stated separately. Narrow the query for additional members.")
 	}
-	if q.PerFile > 0 && sel.SelectedTotal < sel.Total {
+	if q.PerFile > 0 && cls.Trimmed {
 		resp.Notes = append(resp.Notes, "per_file limits selected results, not the complete keyword count")
 	}
 	// Handles contain only immutable refs. The selected documents are loaded only
@@ -91,11 +132,7 @@ func (e *Engine) indexed(ctx context.Context, action string, q Request, owner st
 					ids = append(ids, it.ChunkID)
 				}
 			}
-			basis := resp.Coverage.ScopeBasis
-			if sel.SelectedTotal < sel.Total {
-				basis = "candidate"
-			}
-			h := scopeData{Refs: refs, IDs: Unique(ids), Basis: basis, Files: action == "files.tree"}
+			h := scopeData{Refs: refs, IDs: Unique(ids), Basis: cls.HandleBasis, Files: action == "files.tree"}
 			resp.Handle = ID("h_")
 			if err = e.Repo.PutCache(ctx, resp.Handle, Cache{Kind: "handle", Owner: owner, Expires: time.Now().Add(24 * time.Hour).Unix(), Epoch: sel.Epoch, Kbs: q.Kbs, Data: json.RawMessage(JSON(h))}); err != nil {
 				return resp, err
@@ -111,8 +148,9 @@ func (e *Engine) indexed(ctx context.Context, action string, q Request, owner st
 	}
 	resp.ResultID = ID("rs_")
 	resp.SummaryRef = EncodeRef(Ref{Origin: sel.Origin, ResultID: resp.ResultID, Index: -1})
+	attachExecution(&resp, obs, action, e.Mode, q, nil)
 	if q.Trace {
-		resp.Trace = []Step{{Stage: "indexed_scope", Count: len(sel.Dependencies), Note: "metadata-only file scope; no corpus body or vectors loaded"}, {Stage: "index_match", Count: sel.Total, Note: "total fields determine exactness; a missing numeric total is not zero"}, {Stage: "result_window", Count: len(sel.Items), DurationMS: time.Since(start).Milliseconds()}}
+		resp.Trace = []Step{{Stage: "indexed_scope", Count: len(sel.Dependencies), Note: "metadata-only file scope; no corpus body or vectors loaded"}, {Stage: "index_match", Count: sel.Total, Note: "total fields determine exactness; a missing numeric total is not zero", Status: ExecStatusExecuted}, {Stage: "result_window", Count: len(sel.Items), DurationMS: time.Since(start).Milliseconds()}}
 	}
 	d := resultData{Response: resp, Items: sel.Items, Dependencies: sel.Dependencies, Request: q, Lazy: true, ViewEpoch: sel.Epoch}
 	if err = e.Repo.PutCache(ctx, resp.ResultID, Cache{Kind: "result", Owner: owner, Expires: time.Now().Add(10 * time.Minute).Unix(), Epoch: sel.Epoch, Kbs: q.Kbs, Data: json.RawMessage(JSON(d))}); err != nil {
@@ -150,19 +188,6 @@ func (e *Engine) lazyPage(ctx context.Context, d resultData, offset, limit, maxC
 		return r, Err("VIEW_INVALIDATED", "source withdrawn while reading saved page", 409)
 	}
 	return r, nil
-}
-
-func scopeMembers(h scopeData) int {
-	if h.Files {
-		return len(h.Refs)
-	}
-	return len(h.IDs)
-}
-func scopeUnit(h scopeData) string {
-	if h.Files {
-		return "files"
-	}
-	return "chunks"
 }
 
 // NativeIndexSelector lets a repository select operations with faithful backend

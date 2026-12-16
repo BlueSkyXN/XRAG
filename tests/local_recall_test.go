@@ -148,3 +148,174 @@ func TestLocalRelaxedLimitsAndBM25(t *testing.T) {
 	_, err = repo.RelaxedLexical(ctx, view, "?!")
 	code(t, err, "INVALID_ARGUMENT")
 }
+
+func TestLocalScopedRecallBeforeTruncation(t *testing.T) {
+	setupLocal := func(t *testing.T, kb string, files map[string]string) (*adapters.Local, *core.Engine, map[string]core.Document) {
+		t.Helper()
+		root := t.TempDir()
+		for rel, content := range files {
+			full := filepath.Join(root, filepath.FromSlash(rel))
+			must(t, os.MkdirAll(filepath.Dir(full), 0700))
+			must(t, os.WriteFile(full, []byte(content), 0600))
+		}
+		repo := &adapters.Local{Root: root, Origin: "local-scoped-" + kb, KB: kb, CacheDir: t.TempDir()}
+		view, err := repo.Snapshot(ctx, []string{kb})
+		must(t, err)
+		docs := map[string]core.Document{}
+		for _, d := range view.Documents {
+			docs[d.Path] = d
+		}
+		return repo, &core.Engine{Repo: repo, Mode: "local"}, docs
+	}
+
+	for _, distractors := range []int{499, 500, 501} {
+		t.Run(fmt.Sprintf("distractors_%d", distractors), func(t *testing.T) {
+			_, engine, docs := setupLocal(t, "demo", map[string]string{
+				"noise.md": scopedNoiseBody(distractors, "pump42"),
+				"goal.md":  scopedGoalBody("pump42"),
+			})
+			noise := docs["noise.md"]
+			goal := docs["goal.md"]
+			if len(noise.Chunks) != distractors || len(goal.Chunks) != 1 {
+				t.Fatalf("unexpected local chunk counts: noise=%d goal=%d", len(noise.Chunks), len(goal.Chunks))
+			}
+			goalFilter := []core.Filter{{Field: "path", Op: "eq", Value: "goal.md"}}
+
+			kw := run(t, engine, "search.keyword", core.Request{
+				Q:               "pump42",
+				Filters:         goalFilter,
+				Limit:           5,
+				RequireComplete: true,
+				SaveScope:       "required",
+			})
+			t.Run("strict_keyword", func(t *testing.T) {
+				assertExactChunkHit(t, "local_strict_keyword", kw, goal, goal.Chunks[0], true)
+			})
+			t.Run("direct_filters", func(t *testing.T) {
+				askDirect := run(t, engine, "+ask", core.Request{
+					Q:       "pump42",
+					Filters: goalFilter,
+					Limit:   5,
+					Trace:   true,
+				})
+				assertExactChunkHit(t, "local_ask_direct_filters", askDirect, goal, goal.Chunks[0], false)
+			})
+			t.Run("within_tree", func(t *testing.T) {
+				tree := run(t, engine, "files.tree", core.Request{
+					Filters:         goalFilter,
+					SaveScope:       "required",
+					RequireComplete: true,
+				})
+				if tree.Handle == "" || tree.Returned != 1 {
+					t.Fatalf("local files.tree failed: %+v", tree)
+				}
+				askWithinTree := run(t, engine, "+ask", core.Request{
+					Q:      "pump42",
+					Within: tree.Handle,
+					Limit:  5,
+					Trace:  true,
+				})
+				assertExactChunkHit(t, "local_ask_within_tree", askWithinTree, goal, goal.Chunks[0], false)
+			})
+			t.Run("within_keyword_handle", func(t *testing.T) {
+				askWithinKW := run(t, engine, "+ask", core.Request{
+					Q:      "pump42",
+					Within: kw.Handle,
+					Limit:  5,
+					Trace:  true,
+				})
+				assertExactChunkHit(t, "local_ask_within_keyword_handle", askWithinKW, goal, goal.Chunks[0], false)
+			})
+		})
+	}
+
+	t.Run("same_file_chunk_handle", func(t *testing.T) {
+		_, engine, docs := setupLocal(t, "demo", map[string]string{
+			"single.md": scopedSingleFileBody(501, "uniquexx", "pump42"),
+		})
+		doc := docs["single.md"]
+		if len(doc.Chunks) != 502 {
+			t.Fatalf("expected 502 chunks in local single.md, got %d", len(doc.Chunks))
+		}
+		targetChunk := doc.Chunks[len(doc.Chunks)-1]
+		if !strings.Contains(targetChunk.Text, "uniquexx") {
+			t.Fatalf("last chunk missing uniquexx: %q", targetChunk.Text)
+		}
+
+		seed := run(t, engine, "search.keyword", core.Request{
+			Q:               "uniquexx",
+			SaveScope:       "required",
+			RequireComplete: true,
+		})
+		assertExactChunkHit(t, "local_seed_keyword", seed, doc, targetChunk, true)
+
+		strictFollow := run(t, engine, "search.keyword", core.Request{
+			Q:               "pump42",
+			Within:          seed.Handle,
+			RequireComplete: true,
+		})
+		assertExactChunkHit(t, "local_same_file_strict_followup", strictFollow, doc, targetChunk, true)
+
+		askFollow := run(t, engine, "+ask", core.Request{
+			Q:      "pump42",
+			Within: seed.Handle,
+			Limit:  5,
+			Trace:  true,
+		})
+		assertExactChunkHit(t, "local_same_file_ask_followup", askFollow, doc, targetChunk, false)
+	})
+
+	t.Run("empty_filtered_set_and_kb_mismatch", func(t *testing.T) {
+		_, engine, docs := setupLocal(t, "demo", map[string]string{
+			"noise.md": scopedNoiseBody(501, "pump42"),
+			"goal.md":  scopedGoalBody("pump42"),
+		})
+		goal := docs["goal.md"]
+
+		missingFilter := []core.Filter{{Field: "path", Op: "eq", Value: "missing.md"}}
+		assertEmptyScopeResult(t, "local_strict_empty_filter", run(t, engine, "search.keyword", core.Request{
+			Q:               "pump42",
+			Filters:         missingFilter,
+			RequireComplete: true,
+		}), true)
+		assertEmptyScopeResult(t, "local_ask_empty_filter", run(t, engine, "+ask", core.Request{
+			Q:       "pump42",
+			Filters: missingFilter,
+			Trace:   true,
+		}), false)
+
+		wrongKB := []core.Filter{
+			{Field: "kb", Op: "eq", Value: "other"},
+			{Field: "path", Op: "eq", Value: "goal.md"},
+		}
+		assertEmptyScopeResult(t, "local_ask_wrong_kb_same_filename", run(t, engine, "+ask", core.Request{
+			Q:       "pump42",
+			Filters: wrongKB,
+			Trace:   true,
+		}), false)
+
+		matchingKB := []core.Filter{
+			{Field: "kb", Op: "eq", Value: "demo"},
+			{Field: "path", Op: "eq", Value: "goal.md"},
+		}
+		assertExactChunkHit(t, "local_ask_matching_kb", run(t, engine, "+ask", core.Request{
+			Q:       "pump42",
+			Filters: matchingKB,
+			Trace:   true,
+		}), goal, goal.Chunks[0], false)
+
+		tree := run(t, engine, "files.tree", core.Request{
+			Filters:   []core.Filter{{Field: "path", Op: "eq", Value: "goal.md"}},
+			SaveScope: "required",
+		})
+		assertEmptyScopeResult(t, "local_ask_within_contradicting_filter", run(t, engine, "+ask", core.Request{
+			Q:       "pump42",
+			Within:  tree.Handle,
+			Filters: []core.Filter{{Field: "path", Op: "eq", Value: "noise.md"}},
+			Trace:   true,
+		}), false)
+
+		_, err := engine.Run(ctx, "+ask", core.Request{Kbs: []string{"demo"}, Q: "?!", Filters: missingFilter}, "tester")
+		code(t, err, "INVALID_ARGUMENT")
+	})
+}
