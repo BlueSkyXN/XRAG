@@ -7,6 +7,7 @@
   "additionalProperties": false,
   "properties": {
     "id": {
+      "description": "research_submit 或 recipe_run 返回的任务 ID。",
       "type": "string",
       "minLength": 1
     }

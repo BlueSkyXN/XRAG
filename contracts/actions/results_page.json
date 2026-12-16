@@ -4,6 +4,7 @@
   "type": "object",
   "properties": {
     "kbs": {
+      "description": "须包含原检索用到的知识库；原检索没有指定 kbs 时可省略。",
       "type": "array",
       "items": {
         "type": "string",
@@ -13,19 +14,23 @@
       "maxItems": 50
     },
     "result_id": {
+      "description": "上一次检索响应里的 result_id，10 分钟内有效；过期后重新检索。",
       "type": "string",
       "minLength": 1
     },
     "cursor": {
+      "description": "上一页响应里的 next_cursor；省略时读取第一页。",
       "type": "string",
       "minLength": 1
     },
     "limit": {
+      "description": "本页条数，默认 10。",
       "type": "integer",
       "minimum": 1,
       "maximum": 100
     },
     "max_chars": {
+      "description": "本页正文总字符上限，默认 8000；被截断的条目标有 content_truncated，用它的 ref 调 files_read 读全文。",
       "type": "integer",
       "minimum": 1,
       "maximum": 200000

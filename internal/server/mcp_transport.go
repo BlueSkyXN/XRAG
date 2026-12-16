@@ -84,10 +84,12 @@ func (a *App) serveMCP(w http.ResponseWriter, r *http.Request, p store.Principal
 		a.fail(w, e)
 		return
 	}
+	// Tools follow query capability, as kb.discover does. Capabilities also requires
+	// build plugins and remains the system-page diagnosis.
 	semantic := false
 	for _, kb := range visible {
-		c, er := a.Builder.Capabilities(r.Context(), kb)
-		semantic = semantic || (er == nil && c["embedding"] == true)
+		bb, er := a.Builder.ForQuery(r.Context(), kb)
+		semantic = semantic || (er == nil && bb.Config.Embedding != nil)
 	}
 	groups := r.URL.Query().Get("toolsets")
 	if groups == "" {

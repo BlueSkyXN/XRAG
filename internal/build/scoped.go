@@ -10,6 +10,18 @@ import (
 )
 
 func (b *Builder) ForKB(ctx context.Context, kb string) (*Builder, error) {
+	return b.resolveKB(ctx, kb, true)
+}
+
+// ForQuery resolves the settings used by read-only work: retrieval, investigations and
+// image description. Parser and extractor plugins are bound exactly as in ForKB when
+// registered; a missing plugin only blocks builds, which resolve through ForKB and
+// still report it.
+func (b *Builder) ForQuery(ctx context.Context, kb string) (*Builder, error) {
+	return b.resolveKB(ctx, kb, false)
+}
+
+func (b *Builder) resolveKB(ctx context.Context, kb string, requirePlugins bool) (*Builder, error) {
 	k, e := b.Store.KBSettings(ctx, kb)
 	if e != nil {
 		return nil, e
@@ -31,21 +43,23 @@ func (b *Builder) ForKB(ctx context.Context, kb string) (*Builder, error) {
 	}
 	if k.ParserPlugin != "" {
 		p, ok := b.Config.Plugins[k.ParserPlugin]
-		if !ok || p.Kind != "parser" {
+		if ok && p.Kind == "parser" {
+			c.Options.Parser = "commonmark"
+			c.Config.ParserCommand = p.Command
+			c.Config.ParserRevision = p.Version
+		} else if requirePlugins {
 			return nil, core.Err("CAPABILITY_UNAVAILABLE", "registered parser plugin not found", 422)
 		}
-		c.Options.Parser = "commonmark"
-		c.Config.ParserCommand = p.Command
-		c.Config.ParserRevision = p.Version
 	}
 	if c.Config.Graph.Plugin != "" {
 		p, ok := b.Config.Plugins[c.Config.Graph.Plugin]
-		if !ok || p.Kind != "extractor" {
+		if ok && p.Kind == "extractor" {
+			c.Config.Extractor = p.Command
+			c.Config.ExtractorRevision = p.Version
+			c.Config.Graph.Mode = "plugin"
+		} else if requirePlugins {
 			return nil, core.Err("CAPABILITY_UNAVAILABLE", "registered extractor plugin not found", 422)
 		}
-		c.Config.Extractor = p.Command
-		c.Config.ExtractorRevision = p.Version
-		c.Config.Graph.Mode = "plugin"
 	}
 	return &c, nil
 }
@@ -74,7 +88,7 @@ func (s scopedSemantic) Search(ctx context.Context, v core.View, q string) ([]co
 			key := d.KB + ":" + g
 			cfg, e := s.Builder.Store.Generation(ctx, d.KB, g)
 			if e != nil {
-				b, er := s.Builder.ForKB(ctx, d.KB)
+				b, er := s.Builder.ForQuery(ctx, d.KB)
 				if er != nil {
 					return nil, er
 				}
@@ -118,7 +132,7 @@ func (s scopedSemantic) Search(ctx context.Context, v core.View, q string) ([]co
 	for _, key := range keys {
 		vv := groups[key]
 		cfg := cfgs[key]
-		b, e := s.Builder.ForKB(ctx, vv.Documents[0].KB)
+		b, e := s.Builder.ForQuery(ctx, vv.Documents[0].KB)
 		if e != nil {
 			return nil, e
 		}
@@ -203,7 +217,7 @@ func (r scopedRerank) Rank(ctx context.Context, q string, items []core.Item) ([]
 	}
 	out := []core.Item{}
 	for kb, ii := range groups {
-		b, e := r.Builder.ForKB(ctx, kb)
+		b, e := r.Builder.ForQuery(ctx, kb)
 		if e != nil {
 			return nil, e
 		}
@@ -240,7 +254,7 @@ func (s scopedExternal) configs(ctx context.Context, kbs []string) ([]adapters.E
 	out := []adapters.ExternalConfig{}
 	seen := map[string]string{}
 	for _, kb := range kbs {
-		b, e := s.Builder.ForKB(ctx, kb)
+		b, e := s.Builder.ForQuery(ctx, kb)
 		if e != nil {
 			return nil, e
 		}
@@ -271,7 +285,7 @@ func (s scopedExternal) SearchExternal(ctx context.Context, q core.Request) ([]c
 	}
 	for i := range items {
 		for _, kb := range q.Kbs {
-			b, err := s.Builder.ForKB(ctx, kb)
+			b, err := s.Builder.ForQuery(ctx, kb)
 			if err != nil {
 				return nil, err
 			}

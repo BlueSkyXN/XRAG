@@ -9,28 +9,34 @@
   ],
   "properties": {
     "kb": {
+      "description": "调查所在的知识库，只能一个。",
       "type": "string",
       "minLength": 1
     },
     "goal": {
+      "description": "调查目标，最多 2000 字符。",
       "type": "string",
       "minLength": 1,
       "maxLength": 2000
     },
     "path": {
+      "description": "只调查这个目录（或文件）下的内容。",
       "type": "string"
     },
     "max_steps": {
+      "description": "可省略；配方按自身步骤数执行。",
       "type": "integer",
       "minimum": 1,
       "maximum": 16
     },
     "max_seconds": {
+      "description": "执行时限（秒），1–600，默认 120。",
       "type": "integer",
       "minimum": 1,
       "maximum": 600
     },
     "recipe": {
+      "description": "固定的只读检索配方，按顺序执行 1–15 步，不需要模型规划；search.semantic、已配置语义的 +ask 和开启重排的步骤仍会调用模型。",
       "type": "object",
       "additionalProperties": false,
       "required": [
@@ -46,6 +52,7 @@
           ]
         },
         "name": {
+          "description": "配方名称。",
           "type": "string",
           "minLength": 1
         },
@@ -78,6 +85,7 @@
                 ]
               },
               "arguments": {
+                "description": "该动作的参数，字段名与对应工具相同，但实体 ID 写 id、邻居层数写 depth。顶层字符串参数中的 $input 替换为 goal，filters 里的值不替换；值为 $last.ref 时取上一步第一条结果的 ref，上一步没有结果则任务失败。",
                 "type": "object"
               }
             }

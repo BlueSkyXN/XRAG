@@ -151,7 +151,11 @@ func TestImageDescribeMCPRejectsUnauthorizedAndOverBudgetCalls(t *testing.T) {
 		t.Helper()
 		n, _, body := postMCP9(t, h.url+"/mcp", reader, rpc9("tools/call", map[string]any{"name": "image_describe", "arguments": args}), "application/json")
 		result := object(t, body)["result"].(map[string]any)
-		if n != 200 || result["isError"] != true || result["structuredContent"].(map[string]any)["error"].(map[string]any)["code"] != want || len(*calls) != 0 {
+		var failure struct {
+			Error struct{ Code string } `json:"error"`
+		}
+		must(t, json.Unmarshal([]byte(result["content"].([]any)[0].(map[string]any)["text"].(string)), &failure))
+		if n != 200 || result["isError"] != true || result["structuredContent"] != nil || failure.Error.Code != want || len(*calls) != 0 {
 			t.Fatal(n, string(body), len(*calls))
 		}
 	}

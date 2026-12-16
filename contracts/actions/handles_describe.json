@@ -4,6 +4,7 @@
   "type": "object",
   "properties": {
     "kbs": {
+      "description": "须包含创建该 handle 时用到的知识库；当时没有指定 kbs 时可省略。",
       "type": "array",
       "items": {
         "type": "string",
@@ -13,6 +14,7 @@
       "maxItems": 50
     },
     "id": {
+      "description": "要查看的 handle。",
       "type": "string",
       "minLength": 1
     }

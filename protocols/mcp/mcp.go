@@ -18,6 +18,8 @@ type Server struct {
 	AllowImage bool
 	Semantic   bool
 	Graph      bool
+	// ChunksOnly hides files.tree and files.grep, which need whole files (direct mode).
+	ChunksOnly bool
 	Toolsets   string
 	// Assets enables static usage resources, reference reads and retrieval prompts.
 	Assets bool
@@ -43,6 +45,9 @@ func (s Server) Tools() []map[string]any {
 			continue
 		}
 		if (strings.HasPrefix(a.Action, "graph.") || a.Action == "+context") && !s.Graph {
+			continue
+		}
+		if s.ChunksOnly && (a.Action == "files.tree" || a.Action == "files.grep") {
 			continue
 		}
 		output := contracts.Output()
@@ -93,7 +98,7 @@ func (s Server) Handle(ctx context.Context, b []byte) any {
 			caps["resources"] = map[string]any{}
 			caps["prompts"] = map[string]any{}
 		}
-		out["result"] = map[string]any{"protocolVersion": version, "serverInfo": map[string]any{"name": "xrag", "version": core.Version}, "capabilities": caps, "instructions": "Use tools for actions. Research returns a durable XRAG job; disconnecting does not cancel it. Resources and prompts contain usage guidance, not extra privileges."}
+		out["result"] = map[string]any{"protocolVersion": version, "serverInfo": map[string]any{"name": "xrag", "version": core.Version}, "capabilities": caps, "instructions": "Use tools for actions. Start with kb_discover; pass a result's handle as within to narrow later queries, read a result's ref with files_read, and continue with results_page. Research returns a durable XRAG job; disconnecting does not cancel it. Resources and prompts contain usage guidance, not extra privileges."}
 
 	case "ping":
 		out["result"] = map[string]any{}
@@ -137,8 +142,10 @@ func (s Server) Handle(ctx context.Context, b []byte) any {
 		}
 		v, e := s.Execute(ctx, a.Action, p.Arguments)
 		if e != nil {
+			// outputSchema describes successful results and clients validate any structuredContent
+			// against it, so an error travels only as JSON text.
 			v = map[string]any{"error": core.AsError(e)}
-			out["result"] = map[string]any{"content": []any{map[string]any{"type": "text", "text": core.JSON(v)}}, "isError": true, "structuredContent": v}
+			out["result"] = map[string]any{"content": []any{map[string]any{"type": "text", "text": core.JSON(v)}}, "isError": true}
 			return out
 		}
 		out["result"] = map[string]any{"content": []any{map[string]any{"type": "text", "text": core.JSON(v)}}, "structuredContent": v, "isError": false}

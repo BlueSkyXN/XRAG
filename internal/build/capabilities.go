@@ -8,7 +8,7 @@ import (
 func (b *Builder) EngineFor(ctx context.Context, kbs []string) (*core.Engine, error) {
 	e := &core.Engine{Repo: b.Store, Mode: "server", Graph: scopedGraph{b}}
 	for _, kb := range kbs {
-		bb, err := b.ForKB(ctx, kb)
+		bb, err := b.ForQuery(ctx, kb)
 		if err != nil {
 			return nil, err
 		}

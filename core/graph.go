@@ -192,6 +192,13 @@ func GraphQuery(action string, q Request, v View, chunks map[string]Chunk, ss []
 		nodes []string
 		edges []Support
 	}
+	refsOf := func(ss []Support) []string {
+		refs := []string{}
+		for _, s := range ss {
+			refs = append(refs, ChunkItem(chunks[s.ChunkID], v.Origin).Ref)
+		}
+		return Unique(refs)
+	}
 	front := []walk{{from, []string{from}, nil}}
 	out := []Item{}
 	seenEdges := map[string]bool{}
@@ -228,17 +235,14 @@ func GraphQuery(action string, q Request, v View, chunks map[string]Chunk, ss []
 				}
 				edges := append(append([]Support{}, w.edges...), ed.s...)
 				nodes := append(append([]string{}, w.nodes...), dest)
-				refs := []string{}
-				for _, s := range edges {
-					refs = append(refs, ChunkItem(chunks[s.ChunkID], v.Origin).Ref)
-				}
 				if action == "graph.path" && dest == target {
-					out = append(out, Item{Kind: "path", Nodes: nodes, Edges: edges, Refs: Unique(refs), Supports: len(edges)})
+					out = append(out, Item{Kind: "path", Nodes: nodes, Edges: edges, Refs: refsOf(edges), Supports: len(edges)})
 				}
+				// A relation cites its own supports; the hops that reached it are listed as their own relations.
 				if action == "graph.neighbors" && !seenEdges[key] {
 					seenEdges[key] = true
 					names := ed.s[0]
-					out = append(out, Item{Kind: "relation", KB: names.KB, From: names.From, To: names.To, Relation: names.Relation, Supports: len(ed.s), Edges: ed.s, Refs: Unique(refs)})
+					out = append(out, Item{Kind: "relation", KB: names.KB, From: names.From, To: names.To, Relation: names.Relation, Supports: len(ed.s), Edges: ed.s, Refs: refsOf(ed.s)})
 				}
 				next = append(next, walk{dest, nodes, edges})
 			}

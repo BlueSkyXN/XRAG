@@ -4,6 +4,7 @@
   "type": "object",
   "properties": {
     "kbs": {
+      "description": "用 path 读取时必须传，且只含一个知识库 ID；用 ref 读取时须包含 ref 所属的知识库，可省略（默认知识库）。",
       "type": "array",
       "items": {
         "type": "string",
@@ -13,23 +14,28 @@
       "maxItems": 50
     },
     "path": {
+      "description": "文件路径，读取当前发布版本；与 ref 二选一。",
       "type": "string",
       "minLength": 1
     },
     "ref": {
+      "description": "结果条目的 ref，与 path 二选一。文本块、文件和匹配的 ref 指向签发时的版本；关系、路径等条目的 ref 读回该条结果，原文出处用它的 support_refs 读取。",
       "type": "string",
       "minLength": 1
     },
     "offset": {
+      "description": "起始位置，按 Unicode 字符计，默认 0；续读时填上次返回的 next_offset。",
       "type": "integer",
       "minimum": 0
     },
     "length": {
+      "description": "读取的字符数，1–100000，默认 8000。",
       "type": "integer",
       "minimum": 1,
       "maximum": 100000
     },
     "context_lines": {
+      "description": "ref 指向片段时，在 window 中额外返回片段前后各多少行原文，0–500。",
       "type": "integer",
       "minimum": 0,
       "maximum": 500

@@ -57,7 +57,7 @@ func (a *App) executeImageDescribe(ctx context.Context, p store.Principal, raw [
 	if _, e := a.Store.Scope(ctx, p, []string{q.KB}); e != nil {
 		return nil, e
 	}
-	scoped, e := a.Builder.ForKB(ctx, q.KB)
+	scoped, e := a.Builder.ForQuery(ctx, q.KB)
 	if e != nil {
 		return nil, e
 	}
