@@ -1,0 +1,50 @@
+{
+  "name": "XRAG 查询路线对照题集",
+  "revision": "2026-12-16.2",
+  "kb": "demo",
+  "notes": "合成资料，路径相对 examples/route-eval/docs。plan 是理想 Agent 会给出的查询参数，用来比较路线本身的能力，不评价规划。",
+  "cases": [
+    {"id": "code-01", "type": "code", "question": "E203 是什么错误", "expected": [{"path": "codes/errors.md", "anchor": "E203 表示日志写入队列已满"}], "plan": {"keyword": "E203", "pattern": "\\bE203\\b"}},
+    {"id": "code-02", "type": "code", "question": "E2030 是什么意思", "expected": [{"path": "codes/errors.md", "anchor": "E2030 表示远程采集服务握手失败"}], "plan": {"keyword": "E2030", "pattern": "\\bE2030\\b"}},
+    {"id": "code-03", "type": "code", "question": "E2031 怎么处理", "expected": [{"path": "codes/errors.md", "anchor": "E2031 表示采集证书已过期"}], "plan": {"keyword": "E2031", "pattern": "\\bE2031\\b"}},
+    {"id": "code-04", "type": "code", "question": "E-417 代表什么", "expected": [{"path": "codes/errors.md", "anchor": "E-417 是旧版固件的编号写法"}], "plan": {"keyword": "E-417", "pattern": "E-417"}},
+    {"id": "code-05", "type": "code", "question": "E417 是什么错误", "expected": [{"path": "codes/errors.md", "anchor": "E-417 是旧版固件的编号写法"}], "plan": {"keyword": "E417", "pattern": "E-?417"}},
+    {"id": "code-06", "type": "code", "question": "E203 出现时要做什么", "expected": [{"path": "codes/errors.md", "anchor": "E203 表示日志写入队列已满"}, {"path": "codes/legacy-scan.md", "anchor": "Ｅ２０３ 出现时表示缓冲区已满"}], "plan": {"keyword": "E203", "pattern": "[EＥ][2２][0０][3３]"}},
+
+    {"id": "fuzzy-01", "type": "fuzzy", "question": "设备跑了一阵子后日志不再更新是什么原因", "expected": [{"path": "cases/log-gap.md", "anchor": "写入队列被长期占满"}], "plan": {"keyword": "日志 不再更新"}},
+    {"id": "fuzzy-02", "type": "fuzzy", "question": "为什么后台看不到新的运行记录", "expected": [{"path": "cases/log-gap.md", "anchor": "写入队列被长期占满"}], "plan": {"keyword": "运行记录"}},
+    {"id": "fuzzy-03", "type": "fuzzy", "question": "采集数据突然断档怎么处理", "expected": [{"path": "cases/log-gap.md", "anchor": "清理存储空间并调低采样频率"}], "plan": {"keyword": "断档"}},
+    {"id": "fuzzy-04", "type": "fuzzy", "question": "报表时间对不上，差了 8 小时", "expected": [{"path": "cases/clock.md", "anchor": "网关时区被重置为 UTC"}], "plan": {"keyword": "报表 时间"}},
+    {"id": "fuzzy-05", "type": "fuzzy", "question": "时区问题导致时间显示错误", "expected": [{"path": "cases/clock.md", "anchor": "网关时区被重置为 UTC"}], "plan": {"keyword": "时区"}},
+    {"id": "fuzzy-06", "type": "fuzzy", "question": "证书失效了怎么办", "expected": [{"path": "codes/errors.md", "anchor": "E2031 表示采集证书已过期"}], "plan": {"keyword": "证书 失效"}},
+
+    {"id": "relation-01", "type": "relation", "question": "哪些网关使用了组件B", "answer_entities": ["网关G1", "网关G2", "网关G3"], "answer_files": ["graph/topology.md", "graph/field-notes.md"], "plan": {"keyword": "组件B 网关", "graph": {"tool": "graph_neighbors", "name": "组件B", "direction": "in", "hops": 1}}},
+    {"id": "relation-02", "type": "relation", "question": "组件B 依赖什么", "answer_entities": ["固件F3"], "answer_files": ["graph/topology.md"], "plan": {"keyword": "组件B 依赖", "graph": {"tool": "graph_neighbors", "name": "组件B", "direction": "out", "hops": 1, "relation": "依赖"}}},
+    {"id": "relation-03", "type": "relation", "question": "网关G1 部署在哪个站点", "answer_entities": ["站点S1"], "answer_files": ["graph/sites.md"], "plan": {"keyword": "网关G1 部署", "graph": {"tool": "graph_neighbors", "name": "网关G1", "direction": "out", "hops": 1, "relation": "部署于"}}},
+    {"id": "relation-04", "type": "relation", "question": "网关G1 和 固件F3 有什么关联", "answer_entities": ["组件B"], "answer_files": ["graph/topology.md"], "plan": {"keyword": "网关G1 固件F3", "graph": {"tool": "graph_path", "from_id": "网关G1", "to_id": "固件F3", "direction": "out", "max_hops": 3}}},
+    {"id": "relation-05", "type": "relation", "question": "站点S2 上的网关用了哪些组件", "answer_entities": ["组件B"], "answer_files": ["graph/topology.md"], "plan": {"keyword": "站点S2 组件", "graph": {"tool": "graph_neighbors", "name": "站点S2", "direction": "both", "hops": 2, "relation": "使用"}}},
+
+    {"id": "condition-01", "type": "condition", "question": "2025 年 VSU 已完成整改的案例", "answer_files": ["cases/c1.md"], "plan": {"keyword": "整改", "filters": [{"field": "fields.products", "op": "eq", "value": "VSU"}, {"field": "fields.year", "op": "eq", "value": 2025}, {"field": "fields.status", "op": "eq", "value": "done"}]}},
+    {"id": "condition-02", "type": "condition", "question": "VSU 有哪些整改案例", "answer_files": ["cases/c1.md", "cases/c2.md", "cases/c4.md"], "plan": {"keyword": "整改", "filters": [{"field": "fields.products", "op": "eq", "value": "VSU"}]}},
+    {"id": "condition-03", "type": "condition", "question": "2025 年还没整改完的案例", "answer_files": ["cases/c3.md", "cases/c4.md"], "plan": {"keyword": "整改", "filters": [{"field": "fields.year", "op": "eq", "value": 2025}, {"field": "fields.status", "op": "eq", "value": "open"}]}},
+    {"id": "condition-04", "type": "condition", "question": "整改完成后又复发的案例", "answer_files": ["cases/c1.md"], "plan": {"keyword": "复发", "filters": [{"field": "fields.status", "op": "eq", "value": "done"}]}},
+    {"id": "condition-05", "type": "condition", "question": "涉及 ABC 的案例", "answer_files": ["cases/c1.md", "cases/c3.md"], "plan": {"keyword": "ABC", "filters": [{"field": "fields.products", "op": "eq", "value": "ABC"}]}},
+
+    {"id": "count-01", "type": "count", "question": "有多少份巡检报告提到 CTR-77", "expected_count": {"unit": "files", "value": 3}, "plan": {"keyword": "CTR-77"}},
+    {"id": "count-02", "type": "count", "question": "CTR-77 一共出现在几个段落", "expected_count": {"unit": "chunks", "value": 5}, "plan": {"keyword": "CTR-77"}},
+    {"id": "count-03", "type": "count", "question": "有几个案例的产品包含 VSU", "expected_count": {"unit": "files", "value": 3}, "plan": {"keyword": "VSU", "filters": [{"field": "fields.products", "op": "eq", "value": "VSU"}]}},
+    {"id": "count-04", "type": "count", "question": "提到 QX-0000 的文件有几份", "expected_count": {"unit": "files", "value": 0}, "plan": {"keyword": "QX-0000"}},
+
+    {"id": "absent-01", "type": "absent", "question": "E9999 是什么错误", "expected_empty": true, "plan": {"keyword": "E9999"}},
+    {"id": "absent-02", "type": "absent", "question": "组件B 的保修期是多久", "expected_empty": true, "plan": {"keyword": "组件B 保修期"}},
+    {"id": "absent-03", "type": "absent", "question": "网关G1 的出厂日期是哪天", "expected_empty": true, "plan": {"keyword": "网关G1 出厂日期"}},
+    {"id": "absent-04", "type": "absent", "question": "VSU 在 2023 年的整改案例", "expected_empty": true, "plan": {"keyword": "整改", "filters": [{"field": "fields.products", "op": "eq", "value": "VSU"}, {"field": "fields.year", "op": "eq", "value": 2023}]}},
+    {"id": "absent-05", "type": "absent", "question": "QX-0000 是什么", "expected_empty": true, "plan": {"keyword": "QX-0000"}},
+
+    {"id": "version-01", "type": "version", "question": "现在默认超时是多少", "expect_text": "60 秒", "plan": {"step": "read_path"}},
+    {"id": "version-02", "type": "version", "question": "改版前默认超时是多少", "expect_text": "30 秒", "plan": {"step": "read_old_ref"}},
+    {"id": "version-03", "type": "version", "question": "在改版前保存的范围里查超时", "expect_text": "30 秒", "plan": {"step": "search_old_handle"}}
+  ],
+  "version_change": {"path": "manual/config.md", "keyword": "默认超时", "from": "默认超时为 30 秒", "to": "默认超时为 60 秒"},
+  "forbidden_in_distractors": ["E203", "E2030", "E2031", "E-417", "E417", "CTR-77", "VSU", "ABC", "组件B", "网关G", "固件F3", "站点S", "QX-0000", "E9999", "保修期", "出厂日期", "复发", "整改", "默认超时", "断档", "UTC"]
+}
