@@ -4,7 +4,7 @@
   "type": "object",
   "properties": {
     "kbs": {
-      "description": "知识库 ID 列表，省略时为全部可见知识库。",
+      "description": "须包含原检索用到的知识库；原检索没有指定 kbs 时可省略。",
       "type": "array",
       "items": {
         "type": "string",

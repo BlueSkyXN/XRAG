@@ -118,6 +118,29 @@ func TestKnowledgeResultRefsExpireWithResult(t *testing.T) {
 	must(t, draft(r.Items[0].Refs[0]))
 }
 
+// results_page and within: kbs must include every knowledge base the saved result or handle used.
+func TestContinuationKeepsSavedKnowledgeBases(t *testing.T) {
+	s, e := setup(t)
+	must(t, s.CreateKB(ctx, "other", "Other"))
+	pub(t, s, "a.md", "# a\nE203")
+	d, err := core.Parse("other", "b.md", "# b\nE203", core.ID("ed_"), "manual")
+	must(t, err)
+	must(t, s.Stage(ctx, d))
+	must(t, s.Publish(ctx, d, store.Job{}, "", ""))
+	both := []string{"demo", "other"}
+	r := run(t, e, "search.keyword", core.Request{Kbs: both, Q: "E203"})
+	_, err = e.Run(ctx, "results.page", core.Request{Kbs: []string{"demo"}, ResultID: r.ResultID}, "tester")
+	code(t, err, "PERMISSION_DENIED")
+	_, err = e.Run(ctx, "search.keyword", core.Request{Kbs: []string{"demo"}, Q: "E203", Within: r.Handle}, "tester")
+	code(t, err, "PERMISSION_DENIED")
+	if p := run(t, e, "results.page", core.Request{Kbs: both, ResultID: r.ResultID}); p.Returned != 2 {
+		t.Fatalf("the same kbs pages the saved result: %+v", p)
+	}
+	if w := run(t, e, "search.keyword", core.Request{Kbs: both, Q: "E203", Within: r.Handle}); w.Total.Value == nil || *w.Total.Value != 2 {
+		t.Fatalf("the same kbs searches within the handle: %+v", w.Total)
+	}
+}
+
 // recipe arguments: $input fills top-level strings only; $last.ref needs a previous first item.
 func TestRecipeSubstitutionScope(t *testing.T) {
 	rec := research.Recipe{Version: "xrag.recipe/v1", Name: "n", Steps: []research.RecipeStep{

@@ -4,7 +4,7 @@
   "type": "object",
   "properties": {
     "kbs": {
-      "description": "知识库 ID 列表，省略时为全部可见知识库。",
+      "description": "知识库 ID 列表，省略时为默认知识库（kb_discover 返回的 kbs）。",
       "type": "array",
       "items": {
         "type": "string",
@@ -14,7 +14,7 @@
       "maxItems": 50
     },
     "within": {
-      "description": "上一次结果返回的 handle；本次只在该范围内查询，filters 继续缩小。24 小时内有效。",
+      "description": "上一次结果返回的 handle；本次只在该范围内查询，filters 继续缩小。24 小时内有效；kbs 须包含创建它时用到的知识库。",
       "type": "string",
       "minLength": 1
     },
