@@ -4,7 +4,7 @@
   "type": "object",
   "properties": {
     "kbs": {
-      "description": "用 path 读取时须只含一个知识库 ID；用 ref 读取时须包含 ref 所属的知识库，省略时为默认知识库。",
+      "description": "用 path 读取时必须传，且只含一个知识库 ID；用 ref 读取时须包含 ref 所属的知识库，可省略（默认知识库）。",
       "type": "array",
       "items": {
         "type": "string",

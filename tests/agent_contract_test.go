@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"github.com/BlueSkyXN/XRAG/contracts"
 	"github.com/BlueSkyXN/XRAG/core"
 	"github.com/BlueSkyXN/XRAG/internal/build"
 	"github.com/BlueSkyXN/XRAG/internal/cli"
@@ -174,6 +175,17 @@ func TestLocalRefFailsAfterFileChange(t *testing.T) {
 	must(t, os.WriteFile(file, []byte("# a\nE203 changed"), 0600))
 	_, err = e.Run(ctx, "files.read", core.Request{Kbs: []string{"demo"}, Ref: r.Items[0].Ref}, "tester")
 	code(t, err, "SCOPE_CHANGED")
+}
+
+// files_read: a path read must name exactly one knowledge base; a ref read may omit kbs.
+func TestFilesReadPathNeedsKBs(t *testing.T) {
+	a, _ := contracts.Find("files.read")
+	_, err := contracts.Decode(a, []byte(`{"path":"a.md"}`))
+	code(t, err, "INVALID_ARGUMENT")
+	_, err = contracts.Decode(a, []byte(`{"path":"a.md","kbs":["demo"]}`))
+	must(t, err)
+	_, err = contracts.Decode(a, []byte(`{"ref":"xr1:x"}`))
+	must(t, err)
 }
 
 // recipe arguments: $input fills top-level strings only; $last.ref needs a previous first item.
