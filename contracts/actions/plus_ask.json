@@ -85,6 +85,10 @@
       "minLength": 1,
       "maxLength": 1000
     },
+    "semantic": {
+      "description": "为 false 时不做语义检索、不调用 embedding 模型，只用关键词召回；默认开启，知识库未配置语义模型时自动只用关键词。",
+      "type": "boolean"
+    },
     "graph": {
       "description": "为 true 时加入图关系候选，默认关闭；需要图后端。",
       "type": "boolean"

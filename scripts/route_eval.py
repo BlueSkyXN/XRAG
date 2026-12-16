@@ -273,6 +273,9 @@ class Runner:
         if self.semantic:
             routes['semantic'] = self.search('search_semantic', {'q': q})
         routes['ask'] = self.search('ask', {'q': q})
+        if self.semantic:
+            # 同一个库关掉语义再跑一次，对照语义对 ask 的贡献。
+            routes['ask_lexical'] = self.search('ask', {'q': q, 'semantic': False})
         if self.graph:
             routes['ask_graph'] = self.search('ask', {'q': q, 'graph': True})
         if self.rerank:
@@ -415,6 +418,8 @@ def server_checks(runner: Runner, kb: str) -> dict:
         if tool in runner.tools:
             r = runner.call(tool, {'q': '日志不再更新', 'require_complete': True})
             pre[tool] = {'error': r.get('error'), 'model_calls_before_error': r['model_calls']}
+    r = runner.call('ask', {'q': '日志不再更新', 'require_complete': True, 'semantic': False})
+    pre['ask_semantic_off'] = {'error': r.get('error'), 'model_calls_before_error': r['model_calls']}
     checks['require_complete_precall'] = pre
     k = runner.call('search_keyword', {'q': '组件B', 'kbs': [kb]})
     handle = (k.get('body') or {}).get('handle')

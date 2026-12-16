@@ -1,6 +1,7 @@
 package tests
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"strings"
@@ -219,4 +220,61 @@ func TestRecipeArgumentsReportUnknownToolNames(t *testing.T) {
 	}
 	_, err = build.DecodeInvestigation(steps(`{"id":"en_x","depth":2}`))
 	must(t, err)
+}
+
+// +ask semantic=false skips the semantic branch and its model call.
+type countingSemantic struct{ calls int }
+
+func (c *countingSemantic) Label() string { return "counting" }
+func (c *countingSemantic) Search(context.Context, core.View, string) ([]core.Ranked, error) {
+	c.calls++
+	return nil, nil
+}
+
+func TestAskSemanticOffSkipsModel(t *testing.T) {
+	s, e := setup(t)
+	pub(t, s, "a.md", "# A\n\nE203 日志写入失败")
+	sem := &countingSemantic{}
+	e.Semantic = sem
+	off := false
+	r := run(t, e, "+ask", core.Request{Q: "E203", Semantic: &off, Trace: true})
+	if sem.calls != 0 || r.Returned != 1 {
+		t.Fatalf("semantic=false must not call the model: calls=%d returned=%d", sem.calls, r.Returned)
+	}
+	for _, st := range r.Trace {
+		if st.Stage == "semantic" {
+			t.Fatal("semantic stage ran with semantic=false")
+		}
+	}
+	for _, n := range r.Notes {
+		if strings.Contains(n, "not configured") {
+			t.Fatalf("semantic is configured; note is wrong: %q", n)
+		}
+	}
+	run(t, e, "+ask", core.Request{Q: "E203"})
+	if sem.calls != 1 {
+		t.Fatalf("+ask without semantic uses the configured model: calls=%d", sem.calls)
+	}
+}
+
+func TestDirectAskSemanticOffSkipsEmbedding(t *testing.T) {
+	e, _, f := direct8(t, 6)
+	embeddings := func() int {
+		n := 0
+		for _, q := range f.requests {
+			if strings.HasSuffix(q["path"].(string), "/embeddings") {
+				n++
+			}
+		}
+		return n
+	}
+	off := false
+	r := run(t, e, "+ask", core.Request{Q: "needle", Limit: 5, Semantic: &off})
+	if r.Returned == 0 || embeddings() != 0 {
+		t.Fatalf("semantic=false must not embed the query: returned=%d embeddings=%d", r.Returned, embeddings())
+	}
+	run(t, e, "+ask", core.Request{Q: "needle", Limit: 5})
+	if embeddings() == 0 {
+		t.Fatal("+ask without semantic embeds the query in direct mode")
+	}
 }

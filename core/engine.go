@@ -416,7 +416,7 @@ func (e *Engine) Run(ctx context.Context, action string, q Request, owner string
 					trace = append(trace, Step{Stage: "keyword_candidate_window", Count: len(items), Note: "hybrid retrieval uses at most 200 lexical candidates; not an exhaustive result"})
 				}
 				routes := [][]Item{tagRoute(items, "keyword")}
-				if e.Semantic != nil {
+				if e.Semantic != nil && !Off(q.Semantic) {
 					rs, er := e.Semantic.Search(ctx, subsetView(view, chunks), q.Q)
 					if er != nil {
 						resp.Coverage.ExecutionPartial = true
@@ -426,7 +426,7 @@ func (e *Engine) Run(ctx context.Context, action string, q Request, owner string
 						routes = append(routes, sem)
 						trace = append(trace, Step{Stage: "semantic", Count: len(sem), IDs: itemIDs(sem, 30)})
 					}
-				} else {
+				} else if e.Semantic == nil {
 					resp.Notes = append(resp.Notes, "Semantic is not configured; this run uses lexical retrieval.")
 				}
 				if Bool(q.Graph) {
