@@ -45,12 +45,14 @@ func (e *Engine) indexed(ctx context.Context, action string, q Request, owner st
 	if err != nil {
 		return resp, err
 	}
-	basis := sel.Basis
-	if basis == "" {
-		basis = "corpus"
+	complete := true
+	if sel.Metric != nil {
+		complete = sel.Metric.CalculationComplete && sel.Metric.Value != nil && sel.Metric.Accuracy == "exact"
 	}
-	resp.Coverage = Coverage{Consistency: consistency(e.Mode), ScopeBasis: basis, Approximate: sel.Approximate}
-	resp.Total = Count(sel.Total, sel.Unit, basis)
+	trimmed := complete && sel.SelectedTotal < sel.Total
+	cls := classifyScope(action, sel.Basis, complete, sel.Approximate, trimmed)
+	resp.Coverage = Coverage{Consistency: consistency(e.Mode), ScopeBasis: cls.MetricBasis, Approximate: sel.Approximate}
+	resp.Total = Count(sel.Total, sel.Unit, cls.MetricBasis)
 	if sel.Metric != nil {
 		resp.Total = *sel.Metric
 	}
@@ -68,7 +70,7 @@ func (e *Engine) indexed(ctx context.Context, action string, q Request, owner st
 	if !resp.CacheComplete {
 		resp.Notes = append(resp.Notes, "The saved result window is bounded; total accuracy and scope are stated separately. Narrow the query for additional members.")
 	}
-	if q.PerFile > 0 && sel.SelectedTotal < sel.Total {
+	if q.PerFile > 0 && cls.Trimmed {
 		resp.Notes = append(resp.Notes, "per_file limits selected results, not the complete keyword count")
 	}
 	// Handles contain only immutable refs. The selected documents are loaded only
@@ -91,11 +93,7 @@ func (e *Engine) indexed(ctx context.Context, action string, q Request, owner st
 					ids = append(ids, it.ChunkID)
 				}
 			}
-			basis := resp.Coverage.ScopeBasis
-			if sel.SelectedTotal < sel.Total {
-				basis = "candidate"
-			}
-			h := scopeData{Refs: refs, IDs: Unique(ids), Basis: basis, Files: action == "files.tree"}
+			h := scopeData{Refs: refs, IDs: Unique(ids), Basis: cls.HandleBasis, Files: action == "files.tree"}
 			resp.Handle = ID("h_")
 			if err = e.Repo.PutCache(ctx, resp.Handle, Cache{Kind: "handle", Owner: owner, Expires: time.Now().Add(24 * time.Hour).Unix(), Epoch: sel.Epoch, Kbs: q.Kbs, Data: json.RawMessage(JSON(h))}); err != nil {
 				return resp, err

@@ -103,7 +103,7 @@ func (e *Engine) Run(ctx context.Context, action string, q Request, owner string
 	if q.MaxChars == 0 {
 		q.MaxChars = 8000
 	}
-	if q.Limit < 1 || q.Limit > 100 || q.MaxChars < 1 || q.MaxChars > 200000 || q.MaxHops > 5 || q.MaxExpansions > 100000 || q.Offset < 0 || q.Length < 0 {
+	if q.Limit < 1 || q.Limit > 100 || q.MaxChars < 1 || q.MaxChars > 200000 || q.MaxHops > 5 || q.MaxExpansions > 100000 || q.Offset < 0 || q.Length < 0 || q.PerFile < 0 {
 		return resp, Err("INVALID_ARGUMENT", "limit or range outside allowed bounds", 400)
 	}
 	if Bool(q.Graph) && (e.Mode == "local" || (e.Mode == "direct" && e.Graph == nil)) {
@@ -617,6 +617,7 @@ func (e *Engine) Run(ctx context.Context, action string, q Request, owner string
 	default:
 		return resp, Err("MODE_UNSUPPORTED", "unknown or unimplemented action: "+action, 422)
 	}
+	trimmed := false
 	if action == "search.keyword" && q.PerFile > 0 {
 		uncappedTotal = len(items)
 		counts := map[string]int{}
@@ -629,7 +630,10 @@ func (e *Engine) Run(ctx context.Context, action string, q Request, owner string
 			}
 		}
 		if len(kept) < len(items) {
-			resp.Notes = append(resp.Notes, "per_file limits selected results, not the complete keyword count")
+			trimmed = true
+			if complete {
+				resp.Notes = append(resp.Notes, "per_file limits selected results, not the complete keyword count")
+			}
 		}
 		items = kept
 	}
@@ -651,16 +655,16 @@ func (e *Engine) Run(ctx context.Context, action string, q Request, owner string
 		}
 	}
 	selected = Unique(selected)
+	cls := classifyScope(action, basis, complete, resp.Coverage.Approximate, trimmed)
+	resp.Coverage.ScopeBasis = cls.MetricBasis
 	if complete {
-		resp.Total = Count(len(items), unit, basis)
+		rawTotal := len(items)
 		if uncappedTotal >= 0 {
-			resp.Total = Count(uncappedTotal, unit, basis)
+			rawTotal = uncappedTotal
 		}
+		resp.Total = Count(rawTotal, unit, cls.MetricBasis)
 	} else {
-		resp.Total = Unknown(unit, basis)
-	}
-	if (action == "+ask" || action == "search.semantic") && basis == "corpus" {
-		basis = "candidate"
+		resp.Total = Unknown(unit, cls.MetricBasis)
 	}
 	if q.RequireComplete && !complete {
 		return resp, Err("INCOMPLETE_RESULT", "this action cannot promise a complete corpus result", 422)
@@ -677,7 +681,7 @@ func (e *Engine) Run(ctx context.Context, action string, q Request, owner string
 				return resp, Err("HANDLE_TOO_LARGE", "scope exceeds saved member limit", 422)
 			}
 		} else {
-			h := scopeData{View: view, IDs: selected, Basis: basis}
+			h := scopeData{View: view, IDs: selected, Basis: cls.HandleBasis}
 			if view.Compact {
 				h.View = View{}
 				for _, id := range selected {
