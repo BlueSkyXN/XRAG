@@ -35,18 +35,30 @@ func TestKeywordHandleCountsFilesThroughTree(t *testing.T) {
 
 // require_complete: an unknown total fails instead of returning a partial page.
 func TestRequireCompleteRejectsUnknownTotals(t *testing.T) {
-	e, _, _ := direct8(t, 3)
+	e, _, f := direct8(t, 3)
 	for _, action := range []string{"search.keyword", "search.semantic", "+ask"} {
 		_, err := e.Run(ctx, action, core.Request{Kbs: []string{"demo"}, Q: "needle", RequireComplete: true}, "tester")
 		code(t, err, "INCOMPLETE_RESULT")
+	}
+	for _, r := range f.requests {
+		if strings.HasSuffix(r["path"].(string), "/embeddings") {
+			t.Fatal("always-incomplete actions must fail before embedding the query")
+		}
 	}
 	s, server := setup(t)
 	pub(t, s, "a.md", "# log\nE203 queue full")
 	if r := run(t, server, "search.keyword", core.Request{Q: "E203", RequireComplete: true}); r.Total.Value == nil || *r.Total.Value != 1 {
 		t.Fatal(r)
 	}
-	_, err := server.Run(ctx, "+ask", core.Request{Kbs: []string{"demo"}, Q: "E203", RequireComplete: true}, "tester")
-	code(t, err, "INCOMPLETE_RESULT")
+	sem := &countingSemantic{}
+	server.Semantic = sem
+	for _, action := range []string{"search.semantic", "+ask"} {
+		_, err := server.Run(ctx, action, core.Request{Kbs: []string{"demo"}, Q: "E203", RequireComplete: true}, "tester")
+		code(t, err, "INCOMPLETE_RESULT")
+	}
+	if sem.calls != 0 {
+		t.Fatalf("always-incomplete actions must fail before the semantic model: calls=%d", sem.calls)
+	}
 }
 
 // files_read: a relation's ref reads the saved relation; its support_refs read the source text.

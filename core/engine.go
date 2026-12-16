@@ -109,6 +109,10 @@ func (e *Engine) Run(ctx context.Context, action string, q Request, owner string
 	if Bool(q.Graph) && (e.Mode == "local" || (e.Mode == "direct" && e.Graph == nil)) {
 		return resp, Err("CAPABILITY_UNAVAILABLE", "selected mode has no graph reader", 422)
 	}
+	// These actions never have a complete total; refuse before any model or external call.
+	if q.RequireComplete && (action == "search.semantic" || action == "+ask" || action == "search.external") {
+		return resp, Err("INCOMPLETE_RESULT", "this action cannot promise a complete corpus result", 422)
+	}
 	if action == "results.page" {
 		return e.Page(ctx, q, owner)
 	}

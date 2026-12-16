@@ -418,8 +418,6 @@ def server_checks(runner: Runner, kb: str) -> dict:
         if tool in runner.tools:
             r = runner.call(tool, {'q': '日志不再更新', 'require_complete': True})
             pre[tool] = {'error': r.get('error'), 'model_calls_before_error': r['model_calls']}
-    r = runner.call('ask', {'q': '日志不再更新', 'require_complete': True, 'semantic': False})
-    pre['ask_semantic_off'] = {'error': r.get('error'), 'model_calls_before_error': r['model_calls']}
     checks['require_complete_precall'] = pre
     k = runner.call('search_keyword', {'q': '组件B', 'kbs': [kb]})
     handle = (k.get('body') or {}).get('handle')
