@@ -63,7 +63,7 @@
       "maximum": 200000
     },
     "save_scope": {
-      "description": "auto（默认）：能保存时返回 handle；required：必须保存完整范围，否则报 HANDLE_TOO_LARGE；none：不保存。",
+      "description": "auto（默认）：结果能完整保存时返回 handle；required：保存不下时报 HANDLE_TOO_LARGE；none：不保存。零命中时不返回 handle。",
       "type": "string",
       "enum": [
         "auto",
@@ -76,7 +76,7 @@
       "type": "boolean"
     },
     "require_complete": {
-      "description": "结果不完整时报 INCOMPLETE_RESULT，不返回部分结果；统计或判断“没有”时使用。",
+      "description": "要求总数精确，算不出精确总数时报 INCOMPLETE_RESULT；统计或判断“没有”时使用。结果能否全部翻页看 cache_complete，能否复用范围看是否返回 handle。",
       "type": "boolean"
     },
     "entity_id": {

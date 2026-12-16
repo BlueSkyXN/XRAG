@@ -19,7 +19,7 @@
       "minLength": 1
     },
     "ref": {
-      "description": "结果条目的 ref，与 path 二选一。文本块、文件和匹配的 ref 指向签发时的固定版本，文件更新后仍可回读；关系、路径等条目的 ref 读回该条结果，原文出处用它的 support_refs 读取。",
+      "description": "结果条目的 ref，与 path 二选一。文本块、文件和匹配的 ref 指向签发时的版本；关系、路径等条目的 ref 读回该条结果，原文出处用它的 support_refs 读取。",
       "type": "string",
       "minLength": 1
     },

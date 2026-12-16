@@ -14,7 +14,7 @@
     "cli": "search keyword",
     "tool": "search_keyword",
     "group": "core",
-    "description": "严格关键词检索，所有词都须出现，适合编号、型号、专有名词和精确计数。total 是匹配的文本块数，不是业务实体数；要数文件，把返回的 handle 作为 files_tree 的 within。",
+    "description": "严格关键词检索，所有词都须出现，适合编号、型号、专有名词和计数。total 是匹配的文本块数，不是业务实体数；server、local 模式总数精确，direct 模式总数未知。要数文件，用 save_scope=required 检索，再把返回的 handle 作为 files_tree 的 within。",
     "input": "search_keyword.json"
   },
   {
@@ -50,7 +50,7 @@
     "cli": "files read",
     "tool": "files_read",
     "group": "core",
-    "description": "阅读原文。ref 读取检索结果签发时的固定版本，文件更新后仍可回读；path 读取当前发布版本。长文用 offset 和返回的 next_offset 分段续读。",
+    "description": "阅读原文。ref 读取检索结果签发时的版本：server 模式文件更新后仍可回读，local 模式文件改动后报 SCOPE_CHANGED，direct 模式数据重建后报 REF_GONE；path 读取当前版本。长文用 offset 和返回的 next_offset 分段续读。",
     "input": "files_read.json"
   },
   {
@@ -131,7 +131,7 @@
     "cli": "scope expand",
     "tool": "scope_expand",
     "group": "utility",
-    "description": "返回所选知识库中与 within 范围标注了同一实体（正文中的 [[名称]]）的文本块，作为新范围，仍遵守 filters。原范围里没有实体标注的块不在新范围内；within 本身不会自动扩大。",
+    "description": "在 kbs 的全部知识库中，按当前发布版本找出与 within 范围标注了同一实体（正文中的 [[名称]]）的文本块，作为新范围，仍遵守 filters。原范围里没有实体标注的块和原范围固定的旧版本都不会带入；省略 kbs 时会用默认知识库，可能多于原范围，要留在原知识库就传原检索的 kbs。within 本身不会自动扩大。",
     "input": "scope_expand.json"
   },
   {

@@ -63,7 +63,7 @@
       "maximum": 200000
     },
     "save_scope": {
-      "description": "auto（默认）：能保存时返回 handle；required：必须保存完整范围，否则报 HANDLE_TOO_LARGE；none：不保存。",
+      "description": "auto（默认）：结果能完整保存时返回 handle；required：保存不下时报 HANDLE_TOO_LARGE；none：不保存。零命中时不返回 handle。",
       "type": "string",
       "enum": [
         "auto",
@@ -76,7 +76,7 @@
       "type": "boolean"
     },
     "require_complete": {
-      "description": "此工具的结果总是不完整，设为 true 会直接报 INCOMPLETE_RESULT。",
+      "description": "此工具的结果总是不完整，设为 true 只会得到 INCOMPLETE_RESULT，报错前可能已调用模型或外部服务。",
       "type": "boolean"
     },
     "q": {

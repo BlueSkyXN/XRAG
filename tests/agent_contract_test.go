@@ -1,10 +1,13 @@
 package tests
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"github.com/BlueSkyXN/XRAG/core"
 	"github.com/BlueSkyXN/XRAG/internal/build"
+	"github.com/BlueSkyXN/XRAG/internal/cli"
 	db "github.com/BlueSkyXN/XRAG/internal/sqlite"
 	"github.com/BlueSkyXN/XRAG/internal/store"
 	"github.com/BlueSkyXN/XRAG/research"
@@ -139,6 +142,38 @@ func TestContinuationKeepsSavedKnowledgeBases(t *testing.T) {
 	if w := run(t, e, "search.keyword", core.Request{Kbs: both, Q: "E203", Within: r.Handle}); w.Total.Value == nil || *w.Total.Value != 2 {
 		t.Fatalf("the same kbs searches within the handle: %+v", w.Total)
 	}
+}
+
+// require_complete covers the total only; a bounded saved window has no handle,
+// save_scope=required reports it, and zero hits never return a handle.
+func TestExactTotalIsSeparateFromSavedScope(t *testing.T) {
+	s, _ := setup(t)
+	e := &core.Engine{Repo: s, Mode: "server", MaxItems: 2}
+	for _, p := range []string{"a.md", "b.md", "c.md"} {
+		pub(t, s, p, "# "+p+"\nE203")
+	}
+	r := run(t, e, "search.keyword", core.Request{Q: "E203", RequireComplete: true})
+	if r.Total.Value == nil || *r.Total.Value != 3 || !r.Total.CalculationComplete || r.CacheComplete || r.Handle != "" {
+		t.Fatalf("exact total with a bounded window and no handle: %+v cache_complete=%v handle=%q", r.Total, r.CacheComplete, r.Handle)
+	}
+	_, err := e.Run(ctx, "search.keyword", core.Request{Kbs: []string{"demo"}, Q: "E203", SaveScope: "required"}, "tester")
+	code(t, err, "HANDLE_TOO_LARGE")
+	if z := run(t, e, "search.keyword", core.Request{Q: "absent-term", SaveScope: "required"}); z.Handle != "" {
+		t.Fatalf("zero hits return no handle: %q", z.Handle)
+	}
+}
+
+// local mode: a ref fails with SCOPE_CHANGED once its file changes.
+func TestLocalRefFailsAfterFileChange(t *testing.T) {
+	root := t.TempDir()
+	file := filepath.Join(root, "a.md")
+	must(t, os.WriteFile(file, []byte("# a\nE203"), 0600))
+	e, err := cli.LocalEngine(cli.Profile{Type: "local", Root: root, Origin: "local-fixture", KBs: []string{"demo"}}, t.TempDir())
+	must(t, err)
+	r := run(t, e, "search.keyword", core.Request{Q: "E203"})
+	must(t, os.WriteFile(file, []byte("# a\nE203 changed"), 0600))
+	_, err = e.Run(ctx, "files.read", core.Request{Kbs: []string{"demo"}, Ref: r.Items[0].Ref}, "tester")
+	code(t, err, "SCOPE_CHANGED")
 }
 
 // recipe arguments: $input fills top-level strings only; $last.ref needs a previous first item.

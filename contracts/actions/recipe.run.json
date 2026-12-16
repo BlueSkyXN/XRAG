@@ -36,7 +36,7 @@
       "maximum": 600
     },
     "recipe": {
-      "description": "固定的只读检索配方，按顺序执行 1–15 步，不调用模型。",
+      "description": "固定的只读检索配方，按顺序执行 1–15 步，不需要模型规划；search.semantic、已配置语义的 +ask 和开启重排的步骤仍会调用模型。",
       "type": "object",
       "additionalProperties": false,
       "required": [
