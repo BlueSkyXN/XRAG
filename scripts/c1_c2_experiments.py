@@ -25,8 +25,9 @@ if str(SCRIPT_DIR) not in sys.path:
 
 import route_eval as reval
 
+ROOT = SCRIPT_DIR.parent
 BASELINE_COMMIT_REF = 'c4f5726'
-DEFAULT_OUT_DIR = Path('/Volumes/TP4000PRO/Program/XRAG/local/c1-c2-experiments-2026-12-16')
+DEFAULT_OUT_DIR = ROOT / 'local/c1-c2-experiments-2026-12-16'
 
 
 def _strip_experimental_routes(report: dict) -> dict:
@@ -719,7 +720,7 @@ def render_markdown(summary: dict) -> str:
         '- **组合成本提示**：若对全部 `code` 题无条件叠加 C2 补读，会在密集错误码表（`codes/errors.md`）中把相邻的 `E2030`/`E2031` 拉进窗口，产生 6/6 无收益字符消耗。后续 C3 有界调度应将 C1 与 C2 设为按可观测缺口分别触发的独立追加动作，而非无条件串行。',
         '',
         '```bash',
-        'python3 -B scripts/c1_c2_experiments.py --out-dir /Volumes/TP4000PRO/Program/XRAG/local/c1-c2-experiments-2026-12-16',
+        'python3 -B scripts/c1_c2_experiments.py --out-dir local/c1-c2-experiments-2026-12-16',
         'python3 -B -m unittest discover -s scripts -p "test_route_eval.py" -v',
         'go test -count=1 -v ./tests -run "^TestC[12]"',
         '```',

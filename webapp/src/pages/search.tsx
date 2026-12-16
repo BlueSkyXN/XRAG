@@ -481,7 +481,7 @@ export default function SearchPage() {
                   {response.handle && (
                     <span
                       className="inline-flex h-7 items-center gap-2 rounded-md border border-line-strong pl-2.5 pr-1 text-xs"
-                      title={candidateHandle ? '仅保存候选集合（有效期 24 小时），不代表完整全集。' : '保存本次检索范围（有效期 24 小时），可在其中继续筛选。'}
+                      title={candidateHandle ? '仅保存本次候选集合（有效期 24 小时），后续筛选将限定在这些候选中。' : '保存本次检索范围（有效期 24 小时），可在其中继续筛选。'}
                     >
                       {candidateHandle ? '候选范围' : '范围'} <code className="text-fg">{tail(response.handle, 10)}</code>
                       <Button

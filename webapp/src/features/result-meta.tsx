@@ -113,7 +113,7 @@ export const scopeLabels: Record<string, string> = {
 export const scopeHints: Record<string, string> = {
   corpus: '受当前所选知识库、已发布版本与筛选条件约束的资料域，不等同于全部授权资料',
   enumerated: '显式列举的固定对象范围',
-  candidate: '召回或每文件裁剪后的候选集合，不代表完整全集',
+  candidate: '召回或每文件裁剪后的候选集合，仅含本次保留的候选成员',
   expanded: '经显式实体提及扩展得到的范围'
 }
 
@@ -198,8 +198,8 @@ export function emptyResultCopy(response: QueryResponse, hasScope: boolean, hasF
   return {
     title: '本次未找到候选结果',
     detail: hasScope
-      ? '候选为空仅说明本次检索未命中，不代表资料中不存在；可更换表述或清除范围后再查。'
-      : '候选为空仅说明本次检索未命中，不代表知识库中没有相关资料；可更换表述或改用关键词/正则核对。'
+      ? '候选为空仅说明本次召回未命中，并非所选范围内确定不存在；可更换表述或清除范围后再查。'
+      : '候选为空仅说明本次召回未命中，并非知识库中确定不存在相关资料；可更换表述或改用关键词/正则核对。'
   }
 }
 

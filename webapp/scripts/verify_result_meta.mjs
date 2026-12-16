@@ -134,7 +134,7 @@ const candZero = makeResponse({
 })
 assert.equal(meta.resultHeading(candZero), '本次未找到候选（总数不提供）')
 assert.equal(meta.canCiteSummary(candZero), false)
-assert.ok(meta.emptyResultCopy(candZero, false, false).detail.includes('不代表知识库中没有'))
+assert.ok(meta.emptyResultCopy(candZero, false, false).detail.includes('并非知识库中确定不存在'))
 
 // 7. Bounded window (cache_complete=false) renders truncated.
 const bounded = makeResponse({

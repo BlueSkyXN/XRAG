@@ -26,8 +26,9 @@ if str(SCRIPT_DIR) not in sys.path:
 
 import route_eval as reval
 
-DEFAULT_OUT_DIR = Path('/Volumes/TP4000PRO/Program/XRAG/local/c3-scheduler-2026-12-16')
-SOLIDIFIED_BASELINE = Path('/Volumes/TP4000PRO/Program/XRAG/local/c1-c2-experiments-2026-12-16/baseline.json')
+ROOT = SCRIPT_DIR.parent
+DEFAULT_OUT_DIR = ROOT / 'local/c3-scheduler-2026-12-16'
+SOLIDIFIED_BASELINE = ROOT / 'local/c1-c2-experiments-2026-12-16/baseline.json'
 
 
 def _strip_experimental_routes(report: dict) -> dict:
@@ -548,7 +549,7 @@ def format_report_md(comp: dict) -> str:
         '',
         '### 复现命令',
         '```bash',
-        'python3 -B scripts/c3_scheduler_eval.py --out-dir /Volumes/TP4000PRO/Program/XRAG/local/c3-scheduler-2026-12-16',
+        'python3 -B scripts/c3_scheduler_eval.py --out-dir local/c3-scheduler-2026-12-16',
         'python3 -B -m unittest discover -s scripts -p "test_*.py" -v',
         'go test -race -count=1 -v ./core/...',
         'go test -race -count=1 -v ./tests -run "^TestC3"',
