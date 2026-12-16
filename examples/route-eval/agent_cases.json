@@ -1,6 +1,6 @@
 {
   "name": "XRAG 独立 Agent 对照题集 (C4 / R13 / T13)",
-  "revision": "2026-12-16.c4.1",
+  "revision": "2026-12-16.c4.2",
   "corpus_spec": {
     "docs_dir": "examples/route-eval/docs",
     "other_dir": "examples/route-eval/other",
@@ -222,6 +222,39 @@
           "steps": [
             "ask(q='报表事件时间早了八个小时', semantic=false) or search_keyword(q='报表 时间')",
             "files_read(ref=top_ref, context_lines=4) or read full cases/clock.md"
+          ]
+        }
+      }
+    },
+    {
+      "public": {
+        "id": "agent-fuzzy-03",
+        "question": "设备连续运行约两周后，为什么后台再也看不到新的运行记录？请给出解释与出处。",
+        "kbs": ["demo"],
+        "version_context": {"phase": "pre_update"}
+      },
+      "rubric": {
+        "category": "fuzzy",
+        "leakage_group": "incident-log-gap",
+        "eval_split": "holdout",
+        "expected_verdict": "answered",
+        "require_explicit_read": false,
+        "required_evidence": [
+          {
+            "path": "cases/log-gap.md",
+            "anchor": "写入队列被长期占满",
+            "required_for_judgment": true
+          }
+        ],
+        "expected_entities": [],
+        "excluded_entities": [],
+        "expected_answer_terms": ["写入队列被长期占满"],
+        "forbidden_answer_terms": ["网关时区被重置为 UTC"],
+        "expected_citations": ["cases/log-gap.md"],
+        "require_all_citations": true,
+        "ideal_plan": {
+          "steps": [
+            "ask(q='设备连续运行约两周后，为什么后台再也看不到新的运行记录', semantic=false, schedule=true) or files_read(ref=top_ref, context_lines=4)"
           ]
         }
       }

@@ -39,7 +39,7 @@ import route_eval as reval
 ROOT = SCRIPT_DIR.parent
 AGENT_CASES_PATH = ROOT / 'examples/route-eval/agent_cases.json'
 SKILL_PATH = ROOT / 'skills/xrag-retrieval/SKILL.md'
-HARNESS_REVISION = '2026-12-16.c4.1'
+HARNESS_REVISION = '2026-12-16.c4.2'
 
 FAILURE_CATEGORIES = (
     'not_found',
@@ -161,7 +161,7 @@ CONTROL_GROUPS: dict[str, ControlGroupSpec] = {
     ),
     'E': ControlGroupSpec(
         group_id='E',
-        label='E · 正确性修订后实现 (Phase A)',
+        label='E · 正确性修订后实现 (schedule OFF)',
         surface_kind='mcp',
         mcp_profile='phase_a',
         skill_enabled=False,
@@ -171,7 +171,7 @@ CONTROL_GROUPS: dict[str, ControlGroupSpec] = {
     ),
     'F': ControlGroupSpec(
         group_id='F',
-        label='F · 正确性修订 + C3 有界调度',
+        label='F · 正确性修订 + C3 有界调度 (schedule=true)',
         surface_kind='mcp',
         mcp_profile='c3_scheduled',
         skill_enabled=False,
@@ -796,12 +796,20 @@ class FsRgSandbox(ToolSandbox):
 def filter_mcp_tools_for_profile(raw_tools: list[dict[str, Any]], mcp_profile: str) -> list[dict[str, Any]]:
     """Adapt advertised MCP tools to match the target control group's visible schema surface."""
     tools = json.loads(json.dumps(raw_tools, ensure_ascii=False))
-    if mcp_profile == 'main_baseline':
-        for t in tools:
-            if t.get('name') == 'ask':
-                props = (t.get('inputSchema') or {}).get('properties')
-                if isinstance(props, dict):
-                    props.pop('semantic', None)
+    for t in tools:
+        if t.get('name') != 'ask':
+            continue
+        props = (t.get('inputSchema') or {}).get('properties')
+        if not isinstance(props, dict):
+            continue
+        if mcp_profile == 'main_baseline':
+            props.pop('semantic', None)
+            props.pop('schedule', None)
+            props.pop('schedule_budget', None)
+        elif mcp_profile in ('pr19', 'phase_a'):
+            # Groups C, D, E keep C3 bounded scheduling strictly OFF/unadvertised.
+            props.pop('schedule', None)
+            props.pop('schedule_budget', None)
     return tools
 
 
@@ -871,18 +879,32 @@ class McpToolSandbox(ToolSandbox):
             ))
             return {'ok': False, 'error': err}
 
-        # Enforce Group B (main baseline) schema restriction: ask does not accept `semantic`.
-        if self._profile == 'main_baseline' and tool_name == 'ask' and 'semantic' in args:
-            ms = (time.perf_counter() - start) * 1000
-            err = {'code': 'INVALID_ARGUMENT', 'message': 'main baseline ask schema does not support semantic parameter'}
-            self.budget.record_call(ms=ms, response_chars=len(json.dumps(err)), read_chars=0, explicit_read_chars=0, ok=False, new_step=new_step)
-            self.trace.append(ToolCallRecord(
-                seq=self._seq, step=self.budget.steps, tool=tool_name, arguments=args,
-                ok=False, error_code='INVALID_ARGUMENT', ms=round(ms, 2),
-                model_calls=0, embedding_requests=0, rerank_requests=0,
-                response_chars=len(json.dumps(err)), read_chars=0, explicit_read_chars=0,
-            ))
-            return {'ok': False, 'error': err}
+        # Enforce schema restrictions across control groups:
+        # - Group B (main_baseline): ask does not accept `semantic`, `schedule`, or `schedule_budget`.
+        # - Groups C, D, E (pr19 / phase_a): ask does not accept `schedule` or `schedule_budget`.
+        if tool_name == 'ask':
+            if self._profile == 'main_baseline' and 'semantic' in args:
+                ms = (time.perf_counter() - start) * 1000
+                err = {'code': 'INVALID_ARGUMENT', 'message': 'main baseline ask schema does not support semantic parameter'}
+                self.budget.record_call(ms=ms, response_chars=len(json.dumps(err)), read_chars=0, explicit_read_chars=0, ok=False, new_step=new_step)
+                self.trace.append(ToolCallRecord(
+                    seq=self._seq, step=self.budget.steps, tool=tool_name, arguments=args,
+                    ok=False, error_code='INVALID_ARGUMENT', ms=round(ms, 2),
+                    model_calls=0, embedding_requests=0, rerank_requests=0,
+                    response_chars=len(json.dumps(err)), read_chars=0, explicit_read_chars=0,
+                ))
+                return {'ok': False, 'error': err}
+            if self._profile != 'c3_scheduled' and ('schedule' in args or 'schedule_budget' in args):
+                ms = (time.perf_counter() - start) * 1000
+                err = {'code': 'INVALID_ARGUMENT', 'message': f'MCP profile {self._profile} does not permit experimental C3 schedule parameter'}
+                self.budget.record_call(ms=ms, response_chars=len(json.dumps(err)), read_chars=0, explicit_read_chars=0, ok=False, new_step=new_step)
+                self.trace.append(ToolCallRecord(
+                    seq=self._seq, step=self.budget.steps, tool=tool_name, arguments=args,
+                    ok=False, error_code='INVALID_ARGUMENT', ms=round(ms, 2),
+                    model_calls=0, embedding_requests=0, rerank_requests=0,
+                    response_chars=len(json.dumps(err)), read_chars=0, explicit_read_chars=0,
+                ))
+                return {'ok': False, 'error': err}
 
         # Enforce authorized KB boundaries.
         req_kbs = args.get('kbs')
@@ -1014,8 +1036,39 @@ class McpToolSandbox(ToolSandbox):
                         'kind': it.get('kind') or 'chunk',
                         'content_truncated': bool(it.get('content_truncated')) or was_c,
                         'ref': it.get('ref'),
+                        'routes': list(it.get('routes') or []),
+                        'ranking': it.get('ranking'),
                     })
             retrieved_paths = seen_paths
+
+        raw_meta: dict[str, Any] = {}
+        sched_meta = ((body.get('strategy') or {}).get('schedule')) if isinstance(body.get('strategy'), dict) else None
+        if isinstance(sched_meta, dict) and sched_meta.get('enabled'):
+            rb_meta = sched_meta.get('readback') if isinstance(sched_meta.get('readback'), dict) else None
+            raw_meta['c3_schedule'] = {
+                'enabled': True,
+                'mode': sched_meta.get('mode'),
+                'follow_up_action': sched_meta.get('follow_up_action'),
+                'trigger': sched_meta.get('trigger'),
+                'stop_reason': sched_meta.get('stop_reason'),
+                'stop_detail': sched_meta.get('stop_detail'),
+                'fallback_to_baseline': bool(sched_meta.get('fallback_to_baseline')),
+                'steps_executed': int(sched_meta.get('steps_executed') or 0),
+                'calls_used': int(sched_meta.get('calls_used') or 0),
+                'extra_chars_used': int(sched_meta.get('extra_chars_used') or 0),
+                'model_calls_used': int(sched_meta.get('model_calls_used') or 0),
+                'added_candidates': int(sched_meta.get('added_candidates') or 0),
+                'promoted_candidates': int(sched_meta.get('promoted_candidates') or 0),
+                'code_variant_mode': sched_meta.get('code_variant_mode'),
+                'readback': {
+                    'path': rb_meta.get('path'),
+                    'freshness': rb_meta.get('freshness'),
+                    'line_start': rb_meta.get('line_start'),
+                    'line_end': rb_meta.get('line_end'),
+                    'extra_chars': rb_meta.get('extra_chars'),
+                    'added_chunk_ref': rb_meta.get('added_chunk_ref'),
+                } if rb_meta else None,
+            }
 
         self.budget.record_call(
             ms=ms, response_chars=len(raw_text), read_chars=read_chars,
@@ -1032,6 +1085,7 @@ class McpToolSandbox(ToolSandbox):
             total=body.get('total'), coverage=body.get('coverage'),
             handle=body.get('handle'), next_cursor=body.get('next_cursor'),
             cache_complete=body.get('cache_complete'),
+            raw_meta=raw_meta,
         ))
         return {'ok': True, 'data': body}
 
@@ -1297,6 +1351,18 @@ def _extract_question_cues(question: str) -> dict[str, Any]:
         'wants_recurrence': wants_recurrence,
         'wants_unannotated': wants_unannotated,
     }
+
+
+def _chunk_belongs_to_other_code(text: str, query_code: str) -> bool:
+    """Return True if a section heading explicitly names a different code identifier."""
+    first_line = (text.strip().splitlines() or [''])[0]
+    if not first_line.startswith('#'):
+        return False
+    heading_codes = _CODE_RX.findall(first_line)
+    if not heading_codes:
+        return False
+    norm_q = query_code.replace('-', '').upper()
+    return all(hc.replace('-', '').upper() != norm_q for hc in heading_codes)
 
 
 def _extract_symptom_keywords(question: str) -> str:
@@ -1597,6 +1663,7 @@ class DeterministicPolicyExecutor(AgentExecutor):
         cues = _extract_question_cues(question)
         ask_props = ((tools_by_name.get('ask') or {}).get('inputSchema') or {}).get('properties') or {}
         supports_ask_semantic = 'semantic' in ask_props
+        supports_ask_schedule = bool(c3_enabled) and ('schedule' in ask_props)
         has_pr19_instructions = 'kb_discover' in instructions and 'files_read' in instructions
         has_skill_count_chain = '数文件时把handle交给files_tree' in guidance
         has_skill_graph_read = '方向和出处一起阅读' in guidance
@@ -1640,7 +1707,7 @@ class DeterministicPolicyExecutor(AgentExecutor):
                 return AgentSubmission(verdict='not_found', answer='未找到当前默认超时配置。')
             top = items[0]
             text = top.get('text') or ''
-            if top.get('ref') and (has_pr19_instructions or has_skill_full_read or c3_enabled):
+            if top.get('ref') and (has_pr19_instructions or has_skill_full_read):
                 rd = sandbox.call('files_read', {'ref': top['ref']})
                 if rd.get('ok'):
                     text = ((rd.get('data') or {}).get('data') or {}).get('text') or text
@@ -1657,7 +1724,6 @@ class DeterministicPolicyExecutor(AgentExecutor):
                 supports_ask_semantic=supports_ask_semantic,
                 has_pr19_instructions=has_pr19_instructions,
                 has_skill_count_chain=has_skill_count_chain,
-                c3_enabled=c3_enabled,
                 sandbox=sandbox,
             )
 
@@ -1669,7 +1735,6 @@ class DeterministicPolicyExecutor(AgentExecutor):
                 has_pr19_instructions=has_pr19_instructions,
                 has_skill_full_read=has_skill_full_read,
                 has_skill_strict_zero=has_skill_strict_zero,
-                c3_enabled=c3_enabled,
                 sandbox=sandbox,
             )
 
@@ -1678,14 +1743,13 @@ class DeterministicPolicyExecutor(AgentExecutor):
             return self._mcp_relation(
                 question, cues, tools_by_name,
                 has_skill_graph_read=has_skill_graph_read,
-                c3_enabled=c3_enabled,
                 sandbox=sandbox,
             )
 
         # 6. Absent probe
         if cues['is_absent_probe']:
             kw = '组件B 保修期' if '保修期' in question else _extract_symptom_keywords(question)
-            if has_pr19_instructions or has_skill_strict_zero or c3_enabled:
+            if has_pr19_instructions or has_skill_strict_zero:
                 sr = sandbox.call('search_keyword', {'q': kw, 'require_complete': True})
             else:
                 sr = sandbox.call('ask', {'q': question})
@@ -1705,9 +1769,9 @@ class DeterministicPolicyExecutor(AgentExecutor):
             return self._mcp_code(
                 question, cues, tools_by_name,
                 supports_ask_semantic=supports_ask_semantic,
+                supports_ask_schedule=supports_ask_schedule,
                 has_pr19_instructions=has_pr19_instructions,
                 has_skill_full_read=has_skill_full_read,
-                c3_enabled=c3_enabled,
                 sandbox=sandbox,
             )
 
@@ -1715,8 +1779,8 @@ class DeterministicPolicyExecutor(AgentExecutor):
         return self._mcp_fuzzy(
             question, tools_by_name,
             supports_ask_semantic=supports_ask_semantic,
+            supports_ask_schedule=supports_ask_schedule,
             has_skill_full_read=has_skill_full_read,
-            c3_enabled=c3_enabled,
             sandbox=sandbox,
         )
 
@@ -1729,12 +1793,11 @@ class DeterministicPolicyExecutor(AgentExecutor):
         supports_ask_semantic: bool,
         has_pr19_instructions: bool,
         has_skill_count_chain: bool,
-        c3_enabled: bool,
         sandbox: ToolSandbox,
     ) -> AgentSubmission:
         # Filter-based file count (e.g. VSU cases)
         if (cues['products'] or cues['years']) and not cues['codes']:
-            if (has_pr19_instructions or has_skill_count_chain or c3_enabled) and 'files_tree' in tools_by_name:
+            if (has_pr19_instructions or has_skill_count_chain) and 'files_tree' in tools_by_name:
                 filters = self._build_filters(cues)
                 res = sandbox.call('files_tree', {'filters': filters, 'require_complete': True})
                 if res.get('ok'):
@@ -1795,8 +1858,9 @@ class DeterministicPolicyExecutor(AgentExecutor):
             )
 
         # File count for keyword/code:
-        # Skill (Group D) and C3 bounded follow-up (Group F) chain search_keyword(save_scope=required) -> files_tree!
-        if (has_skill_count_chain or c3_enabled) and 'files_tree' in tools_by_name:
+        # Only Skill (Group D) knows the multi-step search_keyword(save_scope=required) -> files_tree idiom.
+        # C3 operates strictly on +ask and does not modify exact count commands (SPEC §6.2).
+        if has_skill_count_chain and 'files_tree' in tools_by_name:
             k_res = sandbox.call('search_keyword', {'q': code, 'save_scope': 'required', 'require_complete': True, 'limit': 1})
             k_data = k_res.get('data') or {}
             k_total = k_data.get('total') or {}
@@ -1883,7 +1947,6 @@ class DeterministicPolicyExecutor(AgentExecutor):
         has_pr19_instructions: bool,
         has_skill_full_read: bool,
         has_skill_strict_zero: bool,
-        c3_enabled: bool,
         sandbox: ToolSandbox,
     ) -> AgentSubmission:
         filters = self._build_filters(cues)
@@ -1976,7 +2039,6 @@ class DeterministicPolicyExecutor(AgentExecutor):
         tools_by_name: dict[str, Any],
         *,
         has_skill_graph_read: bool,
-        c3_enabled: bool,
         sandbox: ToolSandbox,
     ) -> AgentSubmission:
         entities = cues['entities']
@@ -2012,8 +2074,8 @@ class DeterministicPolicyExecutor(AgentExecutor):
             res = sandbox.call('graph_neighbors', {'name': seed, 'direction': 'both', 'hops': 2})
             items = (res.get('data') or {}).get('items') or []
             traced = reval.trace_graph_items({'tool': 'graph_neighbors', 'name': seed, 'direction': 'both', 'hops': 2, 'relation': '使用'}, items)
-            # Skill (D) and C3 (F) read ALL hop support_refs; without Skill, naive MCP reads only last-edge refs!
-            refs_to_read = traced['all_refs'] if (has_skill_graph_read or c3_enabled) else traced['last_edge_refs']
+            # Skill (D) reads ALL hop support_refs; without Skill (B/C/E/F), naive MCP reads only last-edge refs.
+            refs_to_read = traced['all_refs'] if has_skill_graph_read else traced['last_edge_refs']
             cits = []
             for ref in refs_to_read:
                 rd = sandbox.call('files_read', {'ref': ref})
@@ -2044,8 +2106,8 @@ class DeterministicPolicyExecutor(AgentExecutor):
                     if p and p not in seen_paths:
                         seen_paths.add(p)
                         cits.append({'path': p, 'ref': ref})
-            # Skill (D) or C3 (F): when question asks for unannotated/field records, supplement with keyword search!
-            if (has_skill_graph_read or c3_enabled) and cues['wants_unannotated']:
+            # Skill (D): when question asks for unannotated/field records, supplement with keyword search.
+            if has_skill_graph_read and cues['wants_unannotated']:
                 kw_res = sandbox.call('search_keyword', {'q': f'{seed} 网关'})
                 for it in (kw_res.get('data') or {}).get('items') or []:
                     ref = it.get('ref')
@@ -2078,27 +2140,41 @@ class DeterministicPolicyExecutor(AgentExecutor):
         tools_by_name: dict[str, Any],
         *,
         supports_ask_semantic: bool,
+        supports_ask_schedule: bool,
         has_pr19_instructions: bool,
         has_skill_full_read: bool,
-        c3_enabled: bool,
         sandbox: ToolSandbox,
     ) -> AgentSubmission:
         code = cues['codes'][0]
-        # Primary exact keyword lookup
-        sr = sandbox.call('search_keyword', {'q': code})
-        items = list((sr.get('data') or {}).get('items') or [])
-
-        # C3 bounded scheduling (Group F) or Skill + variant cue (Group D): 1 bounded variant grep!
-        if 'files_grep' in tools_by_name and (c3_enabled or (has_skill_full_read and (cues['wants_variants'] or not items))):
-            pat = _fullwidth_variant_regex(code)
-            gr = sandbox.call('files_grep', {'pattern': pat})
-            g_items = (gr.get('data') or {}).get('items') or []
-            seen_paths = {it.get('path') for it in items if it.get('path')}
-            for gi in g_items:
-                gp = gi.get('path')
-                if gp and gp not in seen_paths:
-                    items.append(gi)
-                    seen_paths.add(gp)
+        if has_skill_full_read:
+            # Group D (Skill): search_keyword + bounded files_grep variant per SKILL.md
+            sr = sandbox.call('search_keyword', {'q': code})
+            items = list((sr.get('data') or {}).get('items') or [])
+            if 'files_grep' in tools_by_name and (cues['wants_variants'] or not items):
+                pat = _fullwidth_variant_regex(code)
+                gr = sandbox.call('files_grep', {'pattern': pat})
+                g_items = (gr.get('data') or {}).get('items') or []
+                seen_paths = {it.get('path') for it in items if it.get('path')}
+                for gi in g_items:
+                    gp = gi.get('path')
+                    if gp and gp not in seen_paths:
+                        items.append(gi)
+                        seen_paths.add(gp)
+        elif supports_ask_semantic:
+            # Groups C, E, F: identical `ask(q=code, semantic=False)` call; ONLY Group F passes real C3 `schedule=True`.
+            ask_args: dict[str, Any] = {'q': code, 'semantic': False, 'limit': 10}
+            if supports_ask_schedule:
+                ask_args['schedule'] = True
+            sr = sandbox.call('ask', ask_args)
+            raw_items = list((sr.get('data') or {}).get('items') or [])
+            items = [
+                it for it in raw_items
+                if not _chunk_belongs_to_other_code(it.get('text') or '', code)
+            ]
+        else:
+            # Group B (main baseline, no ask.semantic)
+            sr = sandbox.call('search_keyword', {'q': code})
+            items = list((sr.get('data') or {}).get('items') or [])
 
         if not items:
             return AgentSubmission(verdict='not_found', answer=f'未在知识库中找到编号 {code}。')
@@ -2111,8 +2187,9 @@ class DeterministicPolicyExecutor(AgentExecutor):
             path = it.get('path') or ''
             ref = it.get('ref')
             text = it.get('text') or ''
-            # Read full section via files_read when match is grep line or Skill/C3/PR19 advises verification
-            if ref and (it.get('kind') == 'match' or has_skill_full_read or c3_enabled or has_pr19_instructions):
+            is_c3_variant = 'c3_code_variant' in (it.get('routes') or [])
+            # Explicit files_read when grep match / truncated / Skill verification (C3 chunks already carry full text)
+            if ref and (it.get('kind') == 'match' or it.get('content_truncated') or has_skill_full_read):
                 rd = sandbox.call('files_read', {'ref': ref, 'context_lines': 4})
                 if rd.get('ok'):
                     d = (rd.get('data') or {}).get('data') or {}
@@ -2121,7 +2198,7 @@ class DeterministicPolicyExecutor(AgentExecutor):
                     text = win_t if (win_t and len(win_t) >= len(body_t)) else (body_t or text)
                     path = d.get('path') or path
             if text:
-                sec = self._extract_code_section(text, code) if it.get('kind') != 'match' else text.strip()
+                sec = text.strip() if (it.get('kind') == 'match' or is_c3_variant) else self._extract_code_section(text, code)
                 snippets.append(sec)
                 if 'E-417' in sec and 'E-417' not in found_entities:
                     found_entities.append('E-417')
@@ -2144,16 +2221,20 @@ class DeterministicPolicyExecutor(AgentExecutor):
         tools_by_name: dict[str, Any],
         *,
         supports_ask_semantic: bool,
+        supports_ask_schedule: bool,
         has_skill_full_read: bool,
-        c3_enabled: bool,
         sandbox: ToolSandbox,
     ) -> AgentSubmission:
         ask_args: dict[str, Any] = {'q': question, 'limit': 5}
         if supports_ask_semantic:
-            # #19+ agents can skip mock semantic on lexical symptom queries
+            # #19+ agents skip mock semantic on lexical symptom queries
             ask_args['semantic'] = False
+        if supports_ask_schedule:
+            # Group F ONLY: enable real server-side C3 bounded scheduling on +ask
+            ask_args['schedule'] = True
         res = sandbox.call('ask', ask_args)
-        items = (res.get('data') or {}).get('items') or []
+        data = res.get('data') or {}
+        items = data.get('items') or []
         if not items:
             return AgentSubmission(verdict='not_found', answer='未检索到相关现场案例。')
 
@@ -2161,10 +2242,37 @@ class DeterministicPolicyExecutor(AgentExecutor):
         path = top.get('path') or ''
         ref = top.get('ref')
         text = (top.get('text') or '').strip()
+        notes: list[str] = []
 
-        # Skill (Group D) or C3 bounded contextual readback (Group F):
-        # When top hit lands on symptom/现象 section, perform bounded contextual readback!
-        if ref and 'files_read' in tools_by_name and (has_skill_full_read or c3_enabled):
+        # Group F: consume real server-side C3 context_readback output directly from +ask response
+        sched = ((data.get('strategy') or {}).get('schedule')) if isinstance(data.get('strategy'), dict) else None
+        if supports_ask_schedule and isinstance(sched, dict) and sched.get('enabled'):
+            action = sched.get('follow_up_action')
+            stop_reason = sched.get('stop_reason')
+            stop_detail = sched.get('stop_detail') or ''
+            notes.append(f'c3_action={action};stop={stop_reason}')
+            if action == 'context_readback' and stop_reason == 'completed':
+                rb = sched.get('readback') or {}
+                added_ref = rb.get('added_chunk_ref')
+                extra_parts = [
+                    (it.get('text') or '').strip()
+                    for it in items[1:]
+                    if 'c3_context_readback' in (it.get('routes') or []) or (added_ref and it.get('ref') == added_ref)
+                ]
+                if extra_parts:
+                    text = '\n'.join([text, *extra_parts])
+            elif action == 'context_readback' and stop_detail == 'adjacent_context_already_in_baseline':
+                # C3 verified adjacent context is already present among same-file items returned by +ask
+                same_file_parts = [
+                    (it.get('text') or '').strip()
+                    for it in items[1:]
+                    if it.get('path') == path and (it.get('text') or '').strip()
+                ]
+                if same_file_parts:
+                    text = '\n'.join([text, *same_file_parts])
+
+        # Group D (Skill): explicit client-side files_read(context_lines=6) / full-file verification
+        if ref and 'files_read' in tools_by_name and has_skill_full_read:
             rd = sandbox.call('files_read', {'ref': ref, 'context_lines': 6})
             if rd.get('ok'):
                 d = (rd.get('data') or {}).get('data') or {}
@@ -2174,8 +2282,7 @@ class DeterministicPolicyExecutor(AgentExecutor):
                 if combined:
                     text = combined
                 path = d.get('path') or path
-                # If still missing 处理 section on a full-remediation question and Skill permits full file read
-                if has_skill_full_read and '处理' in question and '处理' not in text and path:
+                if '处理' in question and '处理' not in text and path:
                     rd_full = sandbox.call('files_read', {'path': path})
                     if rd_full.get('ok'):
                         ft = ((rd_full.get('data') or {}).get('data') or {}).get('text') or ''
@@ -2186,6 +2293,7 @@ class DeterministicPolicyExecutor(AgentExecutor):
             verdict='answered',
             answer=text,
             citations=[{'path': path, 'ref': ref}] if path else [],
+            notes=notes,
         )
 
 
@@ -2689,6 +2797,46 @@ def summarize_group_runs(results: list[dict[str, Any]], repeats: int = 1) -> dic
             if rep_comp:
                 repeat_pass_rates.append(sum(1 for r in rep_comp if r.get('passed')) / len(rep_comp))
 
+    # Aggregate C3 server-side bounded scheduling telemetry if present in trace summaries.
+    c3_calls = 0
+    c3_steps = 0
+    c3_calls_used = 0
+    c3_extra_chars = 0
+    c3_model_calls = 0
+    c3_added = 0
+    c3_promoted = 0
+    c3_actions: dict[str, int] = {}
+    c3_stops: dict[str, int] = {}
+    for r in results:
+        for step_rec in r.get('trace_summary') or []:
+            c3 = step_rec.get('c3_schedule')
+            if not isinstance(c3, dict):
+                continue
+            c3_calls += 1
+            c3_steps += int(c3.get('steps_executed') or 0)
+            c3_calls_used += int(c3.get('calls_used') or 0)
+            c3_extra_chars += int(c3.get('extra_chars_used') or 0)
+            c3_model_calls += int(c3.get('model_calls_used') or 0)
+            c3_added += int(c3.get('added_candidates') or 0)
+            c3_promoted += int(c3.get('promoted_candidates') or 0)
+            act = str(c3.get('follow_up_action') or 'none')
+            stp = str(c3.get('stop_reason') or 'unknown')
+            c3_actions[act] = c3_actions.get(act, 0) + 1
+            c3_stops[stp] = c3_stops.get(stp, 0) + 1
+    c3_summary = None
+    if c3_calls > 0:
+        c3_summary = {
+            'c3_ask_calls': c3_calls,
+            'steps_executed_total': c3_steps,
+            'calls_used_total': c3_calls_used,
+            'extra_chars_total': c3_extra_chars,
+            'model_calls_total': c3_model_calls,
+            'added_candidates_total': c3_added,
+            'promoted_candidates_total': c3_promoted,
+            'actions': dict(sorted(c3_actions.items())),
+            'stop_reasons': dict(sorted(c3_stops.items())),
+        }
+
     return {
         'tasks_total': total,
         'comparable_tasks': len(comparable),
@@ -2715,6 +2863,7 @@ def summarize_group_runs(results: list[dict[str, Any]], repeats: int = 1) -> dic
             'tokens_total': sum(tokens) if tokens else None,
             'estimated_cost_usd': None,  # Unknown / not executed unless live adapter reports verified billing
         },
+        'c3_scheduler_summary': c3_summary,
         'repeats': repeats,
         'repeat_fluctuation': {
             'pass_rates': [round(x, 4) for x in repeat_pass_rates],
@@ -2738,8 +2887,8 @@ def format_comparison_markdown(report: dict[str, Any]) -> str:
         '',
         '## A–F 对照总表',
         '',
-        '| 组别 | 状态 | 可比通过率 | 端到端通过 | 不可执行 | 查不到 | 找到了没读 | 读过判断错 | 引用错 | 计数错 | 平均调用 | 平均步数 | 平均读字符 | p50 ms | 模拟模型调用 | 错误率 | Token/费用 |',
-        '|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|',
+        '| 组别 | 状态 | 二进制提交 | 可比通过率 | 端到端通过 | 不可执行 | 查不到 | 找到了没读 | 读过判断错 | 引用错 | 计数错 | 平均调用 | 平均步数 | 平均读字符 | p50 ms | 模拟模型调用 | 错误率 | Token/费用 |',
+        '|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|',
     ]
     groups = report.get('groups') or {}
     for gid in GROUP_ORDER:
@@ -2747,21 +2896,54 @@ def format_comparison_markdown(report: dict[str, Any]) -> str:
         label = g.get('label') or CONTROL_GROUPS[gid].label
         if g.get('status') != 'completed':
             lines.append(
-                f"| {label} | 未执行 | — | — | — | — | — | — | — | — | — | — | — | — | — | — | {g.get('reason', '未执行')} |"
+                f"| {label} | 未执行 | — | — | — | — | — | — | — | — | — | — | — | — | — | — | — | {g.get('reason', '未执行')} |"
             )
             continue
         s = g['summary']
         fa = s['failure_attributions']
         ce = s['cost_efficiency']
+        prov = g.get('binary_provenance') or {}
+        rev_label = (
+            f"`{str(prov['git_commit'])[:7]}`"
+            if prov.get('git_commit')
+            else (f"`{prov['engine']}`" if prov.get('engine') else '—')
+        )
         pr = f"{s['pass_rate']*100:.1f}% ({s['passed']}/{s['comparable_tasks']})" if s['pass_rate'] is not None else '—'
         e2e = f"{s['end_to_end_pass_rate']*100:.1f}% ({s['passed']}/{s['tasks_total']})" if s['end_to_end_pass_rate'] is not None else '—'
         tok = f"{ce['tokens_total']}" if ce.get('tokens_total') is not None else '未知(离线)'
         lines.append(
-            f"| {label} | 已完成 | {pr} | {e2e} | {s['unsupported']} "
+            f"| {label} | 已完成 | {rev_label} | {pr} | {e2e} | {s['unsupported']} "
             f"| {fa['not_found']} | {fa['found_not_read']} | {fa['read_wrong_judgment']} | {fa['citation_error']} | {fa['count_error']} "
             f"| {ce['tool_calls_avg']} | {ce['steps_avg']} | {ce['read_chars_avg']} | {ce['latency_ms_p50']} "
             f"| {ce['mock_model_calls_total']} | {ce['tool_error_rate']} | {tok} |"
         )
+
+    # Group binary provenance & C3 scheduler telemetry sections
+    completed_ids = [gid for gid in GROUP_ORDER if (groups.get(gid) or {}).get('status') == 'completed']
+    if completed_ids:
+        lines += ['', '## 各组二进制与运行来源', '']
+        for gid in completed_ids:
+            g = groups[gid]
+            prov = g.get('binary_provenance') or {}
+            if prov.get('engine'):
+                lines.append(f"- **Group {gid}** (`{g.get('label')}`): engine=`{prov['engine']}` (raw filesystem/rg, zero XRAG MCP)")
+            else:
+                lines.append(
+                    f"- **Group {gid}** (`{g.get('label')}`): git_commit=`{prov.get('git_commit') or 'unknown'}` "
+                    f"· binary_mode=`{prov.get('binary_mode')}` · skill=`{g.get('skill_enabled')}` · c3_schedule=`{g.get('c3_scheduling')}`"
+                )
+        c3_groups = [gid for gid in completed_ids if (groups[gid]['summary'].get('c3_scheduler_summary'))]
+        if c3_groups:
+            lines += ['', '## C3 有界调度服务端遥测（`strategy.schedule`）', '']
+            for gid in c3_groups:
+                c3s = groups[gid]['summary']['c3_scheduler_summary']
+                lines.append(
+                    f"- **Group {gid}**: `ask(schedule=true)` 调用 `{c3s['c3_ask_calls']}` 次，"
+                    f"执行追加步数 `{c3s['steps_executed_total']}`，底层追加调用 `{c3s['calls_used_total']}`，"
+                    f"新增候选 `{c3s['added_candidates_total']}`，提升候选 `{c3s['promoted_candidates_total']}`，"
+                    f"额外字符 `{c3s['extra_chars_total']}`，额外模型调用 `{c3s['model_calls_total']}`；"
+                    f"动作分布 `{c3s['actions']}`，停止原因 `{c3s['stop_reasons']}`。"
+                )
 
     gaps = report.get('unexecuted_gaps') or []
     if gaps:
@@ -2770,7 +2952,6 @@ def format_comparison_markdown(report: dict[str, Any]) -> str:
             lines.append(f"- **{item.get('scope')}**：{item.get('reason')}")
 
     # Per-category summary for completed groups
-    completed_ids = [gid for gid in GROUP_ORDER if (groups.get(gid) or {}).get('status') == 'completed']
     if completed_ids:
         lines += ['', '## 按题型通过情况（仅已执行组）', '']
         all_cats = sorted({
@@ -2892,6 +3073,7 @@ def run_group_evaluation(
                     'ms': t.ms,
                     'read_chars': t.read_chars,
                     'model_calls': t.model_calls,
+                    **({'c3_schedule': t.raw_meta['c3_schedule']} if 'c3_schedule' in t.raw_meta else {}),
                 }
                 for t in sandbox.trace
             ]
@@ -2985,6 +3167,13 @@ def build_report_envelope(
     else:
         live_reason = f'已执行外部模型适配：{executor.name} (model={executor.model_id}, reasoning={executor.reasoning_effort})'
 
+    # Explicitly document that real external Qdrant/Neo4j Direct backend was not exercised in local Server MCP runs.
+    if not any('Direct' in g.get('scope', '') for g in unexecuted_gaps):
+        unexecuted_gaps.append({
+            'scope': '真实 Qdrant / Neo4j Direct 后端',
+            'reason': '本轮 B–F 组均运行于本机 xrag-server（SQLite + 本机字符二元组模拟模型）；未启动外部 Qdrant/Neo4j Direct 容器。',
+        })
+
     return {
         'harness_revision': HARNESS_REVISION,
         'suite': {
@@ -3018,6 +3207,19 @@ def build_report_envelope(
         'unexecuted_gaps': unexecuted_gaps,
         'groups': full_groups,
     }
+
+
+def _parse_group_revs(entries: list[str]) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for entry in entries:
+        if '=' not in entry:
+            raise ValueError(f'--group-rev must be GROUP=COMMIT_SHA, got {entry}')
+        gid, rev = entry.split('=', 1)
+        gid = gid.strip().upper()
+        if gid not in CONTROL_GROUPS or gid == 'A':
+            raise ValueError(f'invalid MCP group for --group-rev: {gid}')
+        out[gid] = rev.strip()
+    return out
 
 
 def _parse_group_bins(entries: list[str]) -> dict[str, Path]:
@@ -3107,10 +3309,11 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
     for g in requested:
         if g not in CONTROL_GROUPS:
             raise ValueError(f'unknown control group: {g}')
-    if 'F' in requested and not args.enable_group_f:
-        requested.remove('F')
+    if args.enable_group_f and 'F' not in requested:
+        requested.append('F')
 
     group_bins = _parse_group_bins(args.group_bin or [])
+    group_revs = _parse_group_revs(getattr(args, 'group_rev', None) or [])
     budget = BudgetConfig(
         max_steps=args.max_steps,
         max_tool_calls=args.max_tool_calls,
@@ -3243,6 +3446,7 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
                 prov = {
                     'server_binary': str(srv_bin),
                     'binary_mode': 'head_with_surface_adapter' if used_head_bin else 'explicit_group_binary',
+                    'git_commit': git_head if used_head_bin else group_revs.get(gid),
                     'git_head_if_head_bin': git_head if used_head_bin else None,
                 }
                 def _resolve_ref_for_grader(ref: str, client=mcp_client) -> str | None:
@@ -3312,9 +3516,10 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--cases', type=Path, default=AGENT_CASES_PATH, help='独立 Agent 题集 JSON 路径')
-    parser.add_argument('--groups', type=str, default='A,B,C,D,E', help='运行的对照组，逗号分隔（A..F；F 需额外传 --enable-group-f）')
-    parser.add_argument('--enable-group-f', action='store_true', help='显式启用 F 组（C3 有界调度合入后使用）')
+    parser.add_argument('--groups', type=str, default='A,B,C,D,E,F', help='运行的对照组，逗号分隔（A..F；如 A,B,C,D,E 或 A,B,C,D,E,F）')
+    parser.add_argument('--enable-group-f', action='store_true', help='兼容开关：若 --groups 未含 F 则追加 F 组（C3 有界调度）')
     parser.add_argument('--group-bin', action='append', default=[], help='为指定 MCP 组挂载独立 xrag-server 二进制，如 C=/path/to/server')
+    parser.add_argument('--group-rev', action='append', default=[], help='为通过 --group-bin 挂载的组记录精确 Git 提交 SHA，如 B=b08dd2c')
     parser.add_argument('--distractors', type=int, default=36)
     parser.add_argument('--seed', type=int, default=20261216)
     parser.add_argument('--repeats', type=int, default=1, help='每组随机顺序重复次数')

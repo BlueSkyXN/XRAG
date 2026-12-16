@@ -34,7 +34,12 @@ class FakeMCPClient:
         self.tools = tools or [
             {'name': 'kb_discover', 'inputSchema': {'type': 'object', 'properties': {}}},
             {'name': 'search_keyword', 'inputSchema': {'type': 'object', 'properties': {'q': {'type': 'string'}}}},
-            {'name': 'ask', 'inputSchema': {'type': 'object', 'properties': {'q': {'type': 'string'}, 'semantic': {'type': 'boolean'}}}},
+            {'name': 'ask', 'inputSchema': {'type': 'object', 'properties': {
+                'q': {'type': 'string'},
+                'semantic': {'type': 'boolean'},
+                'schedule': {'type': 'boolean'},
+                'schedule_budget': {'type': 'object'},
+            }}},
             {'name': 'files_tree', 'inputSchema': {'type': 'object', 'properties': {'filters': {'type': 'array'}}}},
             {'name': 'files_grep', 'inputSchema': {'type': 'object', 'properties': {'pattern': {'type': 'string'}}}},
             {'name': 'files_read', 'inputSchema': {'type': 'object', 'properties': {'ref': {'type': 'string'}, 'path': {'type': 'string'}}}},
@@ -189,8 +194,15 @@ class IsolationEnforcementTest(unittest.TestCase):
                     ask_props = ask_tool['inputSchema']['properties']
                     if gid == 'B':
                         self.assertNotIn('semantic', ask_props)
+                        self.assertNotIn('schedule', ask_props)
+                    elif gid in ('C', 'D', 'E'):
+                        self.assertIn('semantic', ask_props)
+                        self.assertNotIn('schedule', ask_props)
+                        self.assertNotIn('schedule_budget', ask_props)
                     else:
                         self.assertIn('semantic', ask_props)
+                        self.assertIn('schedule', ask_props)
+                        self.assertIn('schedule_budget', ask_props)
 
     def test_isolation_guard_rejects_rubric_plan_anchor_or_eval_file_leakage(self):
         case = CASES_BY_ID['agent-neg-01']
@@ -260,10 +272,23 @@ class IsolationEnforcementTest(unittest.TestCase):
         self.assertFalse(r_sem['ok'])
         self.assertEqual('INVALID_ARGUMENT', r_sem['error']['code'])
 
-        # Group C MCP sandbox allows ask.semantic
+        # Group C & E MCP sandboxes allow ask.semantic, but reject C3 ask.schedule
         mcp_c = ae.McpToolSandbox(fake, FakeModels(), ae.BudgetTracker(ae.BudgetConfig()), mcp_profile='pr19', authorized_kbs=['demo'])
         r_sem_ok = mcp_c.call('ask', {'q': '日志', 'semantic': False})
         self.assertTrue(r_sem_ok['ok'])
+        r_sched_c = mcp_c.call('ask', {'q': '日志', 'semantic': False, 'schedule': True})
+        self.assertFalse(r_sched_c['ok'])
+        self.assertEqual('INVALID_ARGUMENT', r_sched_c['error']['code'])
+
+        mcp_e = ae.McpToolSandbox(fake, FakeModels(), ae.BudgetTracker(ae.BudgetConfig()), mcp_profile='phase_a', authorized_kbs=['demo'])
+        r_sched_e = mcp_e.call('ask', {'q': '日志', 'semantic': False, 'schedule': True})
+        self.assertFalse(r_sched_e['ok'])
+        self.assertEqual('INVALID_ARGUMENT', r_sched_e['error']['code'])
+
+        # Group F MCP sandbox advertises and accepts C3 ask.schedule=True
+        mcp_f = ae.McpToolSandbox(fake, FakeModels(), ae.BudgetTracker(ae.BudgetConfig()), mcp_profile='c3_scheduled', authorized_kbs=['demo'])
+        r_sched_f = mcp_f.call('ask', {'q': '日志', 'semantic': False, 'schedule': True})
+        self.assertTrue(r_sched_f['ok'])
 
 
 class FailureAttributionTest(unittest.TestCase):
@@ -693,6 +718,7 @@ class PluggableAdapterAndReportTest(unittest.TestCase):
             self.assertFalse(report['live_model_gap']['live_model_executed'])
             self.assertTrue(any('Group F' in g['scope'] for g in report['unexecuted_gaps']))
             self.assertTrue(any('真实模型' in g['scope'] for g in report['unexecuted_gaps']))
+            self.assertTrue(any('Direct' in g['scope'] for g in report['unexecuted_gaps']))
 
             md = ae.format_comparison_markdown(report)
             self.assertIn('## A–F 对照总表', md)
@@ -703,43 +729,124 @@ class PluggableAdapterAndReportTest(unittest.TestCase):
             self.assertIn('计数错', md)
             self.assertIn('未执行（单列缺口）', md)
             self.assertIn('Group F', md)
+            self.assertIn('Direct', md)
 
-    def test_group_e_vs_group_f_c3_bounded_scheduling_and_callable_adapter(self):
-        # Mock MCP server where search_keyword("E417") misses E-417, while files_grep finds it
-        fake = FakeMCPClient(responses={
+    def test_group_e_vs_group_f_real_c3_schedule_wiring_and_callable_adapter(self):
+        # Mock real C3 server behavior: ask(schedule=True) runs bounded code_variant_supplement & context_readback,
+        # while ask without schedule (Group E) returns baseline hits only.
+        def _ask_handler(args):
+            q = args.get('q', '')
+            sched_on = bool(args.get('schedule'))
+            if q == 'E417':
+                if sched_on:
+                    return {
+                        'items': [{
+                            'path': 'manual/codes/errors.md',
+                            'kind': 'chunk',
+                            'text': '## E-417\nE-417 是旧版固件的编号写法，表示时钟同步失败。',
+                            'ref': 'ref_e417',
+                            'routes': ['c3_code_variant'],
+                            'ranking': 'c3_code_variant',
+                        }],
+                        'returned': 1,
+                        'strategy': {'schedule': {
+                            'enabled': True, 'mode': 'bounded_v1', 'follow_up_action': 'code_variant_supplement',
+                            'stop_reason': 'completed', 'steps_executed': 1, 'calls_used': 1,
+                            'extra_chars_used': 36, 'model_calls_used': 0, 'added_candidates': 1,
+                            'code_variant_mode': 'fullwidth_and_hyphen',
+                        }},
+                    }
+                return {'items': [], 'returned': 0}
+            if '运行记录' in q:
+                base_item = {
+                    'path': 'manual/cases/log-gap.md', 'kind': 'chunk',
+                    'text': '## 现象\n设备连续运行约两周后，后台再也看不到新的运行记录，但设备本身工作正常。',
+                    'ref': 'ref_phen', 'routes': ['keyword'],
+                }
+                if sched_on:
+                    cause_item = {
+                        'path': 'manual/cases/log-gap.md', 'kind': 'chunk',
+                        'text': '## 原因\n写入队列被长期占满，后续条目全部被丢弃。',
+                        'ref': 'ref_cause', 'routes': ['c3_context_readback'], 'ranking': 'c3_context_readback',
+                    }
+                    return {
+                        'items': [base_item, cause_item],
+                        'returned': 2,
+                        'strategy': {'schedule': {
+                            'enabled': True, 'mode': 'bounded_v1', 'follow_up_action': 'context_readback',
+                            'stop_reason': 'completed', 'steps_executed': 1, 'calls_used': 1,
+                            'extra_chars_used': 87, 'model_calls_used': 0, 'added_candidates': 1,
+                            'readback': {
+                                'path': 'manual/cases/log-gap.md', 'freshness': 'current',
+                                'line_start': 2, 'line_end': 12, 'extra_chars': 87, 'added_chunk_ref': 'ref_cause',
+                            },
+                        }},
+                    }
+                return {'items': [base_item], 'returned': 1}
+            return {'items': [], 'returned': 0}
+
+        fake_e = FakeMCPClient(responses={
             'kb_discover': {'data': {'fields': ['products', 'year', 'status']}},
-            'search_keyword': {'items': [], 'returned': 0, 'total': _exact_total(0, 'chunks'), 'coverage': {'execution_partial': False}},
-            'files_grep': {
-                'items': [{'path': 'manual/codes/errors.md', 'kind': 'match', 'text': 'E-417', 'ref': 'ref_e417'}],
-                'returned': 1, 'total': _exact_total(1, 'matches'), 'coverage': {'execution_partial': False},
-            },
-            'files_read': lambda args: {
-                'data': {
-                    'path': 'manual/codes/errors.md',
-                    'text': 'E-417',
-                    'window': {'text': '## E-417\nE-417 是旧版固件的编号写法，表示时钟同步失败。'},
-                },
-            },
+            'ask': _ask_handler,
+            'search_keyword': {'items': [{'path': 'manual/stats/inspection-01.md', 'text': 'CTR-77', 'ref': 'r1'}], 'returned': 1, 'total': _exact_total(5, 'chunks'), 'coverage': {'execution_partial': False}},
         })
-        mini = {**SUITE, 'cases': [CASES_BY_ID['agent-code-02']]}
+        fake_f = FakeMCPClient(responses=dict(fake_e.responses))
+        mini = {**SUITE, 'cases': [CASES_BY_ID['agent-code-02'], CASES_BY_ID['agent-fuzzy-03'], CASES_BY_ID['agent-count-01']]}
         policy = ae.DeterministicPolicyExecutor()
         res_e = ae.run_group_evaluation(
             ae.CONTROL_GROUPS['E'], mini, policy, ae.BudgetConfig(),
-            sandbox_factory=lambda c, trk, _ph: ae.McpToolSandbox(fake, FakeModels(), trk, mcp_profile='phase_a', authorized_kbs=c['public']['kbs']),
+            sandbox_factory=lambda c, trk, _ph: ae.McpToolSandbox(fake_e, FakeModels(), trk, mcp_profile='phase_a', authorized_kbs=c['public']['kbs']),
             apply_version_change=lambda: None, capture_pre_update_refs=lambda: {}, path_prefix='manual/',
+            binary_provenance={'binary_mode': 'explicit_group_binary', 'git_commit': '95956c9'},
         )
         res_f = ae.run_group_evaluation(
             ae.CONTROL_GROUPS['F'], mini, policy, ae.BudgetConfig(),
-            sandbox_factory=lambda c, trk, _ph: ae.McpToolSandbox(fake, FakeModels(), trk, mcp_profile='c3_scheduled', authorized_kbs=c['public']['kbs']),
+            sandbox_factory=lambda c, trk, _ph: ae.McpToolSandbox(fake_f, FakeModels(), trk, mcp_profile='c3_scheduled', authorized_kbs=c['public']['kbs']),
             apply_version_change=lambda: None, capture_pre_update_refs=lambda: {}, path_prefix='manual/',
+            binary_provenance={'binary_mode': 'explicit_group_binary', 'git_commit': '95956c9'},
         )
+
+        # Verify Group E NEVER sent schedule=True, while Group F sent schedule=True on ask calls
+        e_ask_calls = [args for name, args in fake_e.calls if name == 'ask']
+        f_ask_calls = [args for name, args in fake_f.calls if name == 'ask']
+        self.assertEqual(2, len(e_ask_calls))
+        self.assertTrue(all('schedule' not in a for a in e_ask_calls))
+        self.assertEqual(2, len(f_ask_calls))
+        self.assertTrue(all(a.get('schedule') is True for a in f_ask_calls))
+        # Group F must NOT use client-side files_grep / files_read / files_tree shortcuts
+        self.assertFalse(any(name in ('files_grep', 'files_read', 'files_tree') for name, _ in fake_f.calls))
+
+        # E fails code-02 (not_found), fuzzy-03 (found_not_read), count-01 (count_error) -> 0/3
         self.assertEqual(0, res_e['summary']['passed'])
-        self.assertEqual(1, res_e['summary']['failure_attributions']['not_found'])
-        self.assertEqual(1, res_f['summary']['passed'])
-        self.assertEqual(0, res_f['summary']['failure_attributions']['not_found'])
+        self.assertIsNone(res_e['summary']['c3_scheduler_summary'])
+        # F passes code-02 & fuzzy-03 via real server C3, while matching E on non-C3 count-01 -> 2/3
+        self.assertEqual(2, res_f['summary']['passed'])
+        self.assertEqual(1, res_f['summary']['failure_attributions']['count_error'])
+        c3s = res_f['summary']['c3_scheduler_summary']
+        self.assertIsNotNone(c3s)
+        self.assertEqual(2, c3s['c3_ask_calls'])
+        self.assertEqual(2, c3s['steps_executed_total'])
+        self.assertEqual(123, c3s['extra_chars_total'])
+        self.assertEqual(0, c3s['model_calls_total'])
+
+        # Report renders binary provenance SHA + C3 telemetry section cleanly
+        rep = ae.build_report_envelope(
+            suite_data=mini, groups_data={'E': res_e, 'F': res_f}, executor=policy,
+            budget=ae.BudgetConfig(), environment={'git_head': '95956c9', 'seed': 20261216, 'distractors': 36, 'corpus_sha256': 'abc'},
+            repeats=1, order_seed=20261216,
+        )
+        md = ae.format_comparison_markdown(rep)
+        self.assertIn('`95956c9`', md)
+        self.assertIn('## C3 有界调度服务端遥测', md)
+        self.assertIn('code_variant_supplement', md)
+        self.assertIn('context_readback', md)
 
         # CallableAgentAdapter smoke check with isolation audit
         seen_payloads = []
+        fake_cb = FakeMCPClient(responses={
+            'files_grep': {'items': [{'path': 'manual/codes/errors.md', 'kind': 'match', 'text': 'E-417', 'ref': 'ref_e417'}], 'returned': 1},
+            'files_read': {'data': {'path': 'manual/codes/errors.md', 'text': 'E-417', 'window': {'text': '## E-417\nE-417 是旧版固件的编号写法，表示时钟同步失败。'}}},
+        })
 
         def custom_agent(payload, sb):
             seen_payloads.append(payload)
@@ -753,8 +860,9 @@ class PluggableAdapterAndReportTest(unittest.TestCase):
             }
 
         res_cb = ae.run_group_evaluation(
-            ae.CONTROL_GROUPS['E'], mini, ae.CallableAgentAdapter(custom_agent), ae.BudgetConfig(),
-            sandbox_factory=lambda c, trk, _ph: ae.McpToolSandbox(fake, FakeModels(), trk, mcp_profile='phase_a', authorized_kbs=c['public']['kbs']),
+            ae.CONTROL_GROUPS['E'], {**SUITE, 'cases': [CASES_BY_ID['agent-code-02']]},
+            ae.CallableAgentAdapter(custom_agent), ae.BudgetConfig(),
+            sandbox_factory=lambda c, trk, _ph: ae.McpToolSandbox(fake_cb, FakeModels(), trk, mcp_profile='phase_a', authorized_kbs=c['public']['kbs']),
             apply_version_change=lambda: None, capture_pre_update_refs=lambda: {}, path_prefix='manual/',
         )
         self.assertEqual(1, res_cb['summary']['passed'])
