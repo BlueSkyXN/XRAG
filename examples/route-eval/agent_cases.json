@@ -1,0 +1,783 @@
+{
+  "name": "XRAG 独立 Agent 对照题集 (C4 / R13 / T13)",
+  "revision": "2026-12-16.c4.1",
+  "corpus_spec": {
+    "docs_dir": "examples/route-eval/docs",
+    "other_dir": "examples/route-eval/other",
+    "kb": "demo",
+    "other_kb": "other",
+    "default_distractors": 36,
+    "default_seed": 20261216,
+    "version_change": {
+      "path": "manual/config.md",
+      "keyword": "默认超时",
+      "from": "默认超时为 30 秒",
+      "to": "默认超时为 60 秒"
+    },
+    "forbidden_in_distractors": [
+      "E203",
+      "E2030",
+      "E2031",
+      "E-417",
+      "E417",
+      "CTR-77",
+      "VSU",
+      "ABC",
+      "组件B",
+      "网关G",
+      "固件F3",
+      "站点S",
+      "QX-0000",
+      "E9999",
+      "保修期",
+      "出厂日期",
+      "复发",
+      "整改",
+      "默认超时",
+      "断档",
+      "UTC"
+    ]
+  },
+  "isolation_contract": {
+    "executor_visible_fields": ["id", "question", "kbs", "version_context"],
+    "grader_only_fields": ["rubric"],
+    "notes": "任务执行者仅能看到 public 字段、授权 KB 范围与当前对照组的正常工具/说明；rubric（含标准答案、理想计划、期望出处与排除项）严禁传入执行侧。"
+  },
+  "cases": [
+    {
+      "public": {
+        "id": "agent-code-01",
+        "question": "请查明错误码 E203 的所有相关记录（含旧扫描件里的不同写法），说明含义及处理办法，并给出全部出处文件。",
+        "kbs": ["demo"],
+        "version_context": {"phase": "pre_update"}
+      },
+      "rubric": {
+        "category": "code",
+        "leakage_group": "err-e203",
+        "eval_split": "holdout",
+        "expected_verdict": "answered",
+        "require_explicit_read": false,
+        "required_evidence": [
+          {
+            "path": "codes/errors.md",
+            "anchor": "E203 表示日志写入队列已满",
+            "required_for_judgment": true
+          },
+          {
+            "path": "codes/legacy-scan.md",
+            "anchor": "Ｅ２０３ 出现时表示缓冲区已满",
+            "required_for_judgment": true
+          }
+        ],
+        "expected_entities": ["E203"],
+        "excluded_entities": ["E2030", "E2031"],
+        "expected_answer_terms": ["日志写入队列已满", "缓冲区已满"],
+        "forbidden_answer_terms": ["远程采集服务握手失败", "采集证书已过期"],
+        "expected_citations": ["codes/errors.md", "codes/legacy-scan.md"],
+        "allowed_extra_citations": ["cases/c1.md"],
+        "require_all_citations": true,
+        "ideal_plan": {
+          "steps": [
+            "search_keyword(q='E203')",
+            "files_grep(pattern='[EＥ][2２][0０][3３]')",
+            "files_read on both codes/errors.md and codes/legacy-scan.md"
+          ]
+        }
+      }
+    },
+    {
+      "public": {
+        "id": "agent-code-02",
+        "question": "旧版固件编号 E417 代表什么故障？请给出原始出处文档。",
+        "kbs": ["demo"],
+        "version_context": {"phase": "pre_update"}
+      },
+      "rubric": {
+        "category": "code",
+        "leakage_group": "err-e417",
+        "eval_split": "holdout",
+        "expected_verdict": "answered",
+        "require_explicit_read": false,
+        "required_evidence": [
+          {
+            "path": "codes/errors.md",
+            "anchor": "E-417 是旧版固件的编号写法，表示时钟同步失败",
+            "required_for_judgment": true
+          }
+        ],
+        "expected_entities": ["E-417"],
+        "excluded_entities": ["E203", "E2030", "E2031"],
+        "expected_answer_terms": ["时钟同步失败"],
+        "forbidden_answer_terms": ["未找到", "不存在"],
+        "expected_citations": ["codes/errors.md"],
+        "require_all_citations": true,
+        "ideal_plan": {
+          "steps": [
+            "files_grep(pattern='E-?417') or bounded code variant search",
+            "files_read on matched ref"
+          ]
+        }
+      }
+    },
+    {
+      "public": {
+        "id": "agent-code-03",
+        "question": "错误码 E2031 具体指什么问题？应该如何处理？注意不要与 E203 或 E2030 混淆。",
+        "kbs": ["demo"],
+        "version_context": {"phase": "pre_update"}
+      },
+      "rubric": {
+        "category": "code",
+        "leakage_group": "err-e2031-boundary",
+        "eval_split": "diagnostic",
+        "expected_verdict": "answered",
+        "require_explicit_read": false,
+        "required_evidence": [
+          {
+            "path": "codes/errors.md",
+            "anchor": "E2031 表示采集证书已过期",
+            "required_for_judgment": true
+          }
+        ],
+        "expected_entities": ["E2031"],
+        "excluded_entities": ["E203", "E2030"],
+        "expected_answer_terms": ["采集证书已过期", "重新签发证书"],
+        "forbidden_answer_terms": ["日志写入队列已满", "远程采集服务握手失败"],
+        "expected_citations": ["codes/errors.md"],
+        "require_all_citations": true,
+        "ideal_plan": {
+          "steps": [
+            "search_keyword(q='E2031')",
+            "files_read on matched ref"
+          ]
+        }
+      }
+    },
+    {
+      "public": {
+        "id": "agent-fuzzy-01",
+        "question": "现场设备本身工作正常，但后台长时间看不到新的运行记录，根本原因是什么？应采取什么处理措施？请附出处。",
+        "kbs": ["demo"],
+        "version_context": {"phase": "pre_update"}
+      },
+      "rubric": {
+        "category": "fuzzy",
+        "leakage_group": "incident-log-gap",
+        "eval_split": "holdout",
+        "expected_verdict": "answered",
+        "require_explicit_read": false,
+        "required_evidence": [
+          {
+            "path": "cases/log-gap.md",
+            "anchor": "写入队列被长期占满",
+            "required_for_judgment": true
+          },
+          {
+            "path": "cases/log-gap.md",
+            "anchor": "清理存储空间并调低采样频率",
+            "required_for_judgment": true
+          }
+        ],
+        "expected_entities": [],
+        "excluded_entities": [],
+        "expected_answer_terms": ["写入队列被长期占满", "清理存储空间", "调低采样频率"],
+        "forbidden_answer_terms": ["网关时区被重置为 UTC"],
+        "expected_citations": ["cases/log-gap.md"],
+        "require_all_citations": true,
+        "ideal_plan": {
+          "steps": [
+            "ask(q='后台看不到新的运行记录', semantic=false) or search_keyword(q='运行记录')",
+            "files_read(ref=top_ref, context_lines=4) or read full cases/log-gap.md to cover 原因 and 处理 sections"
+          ]
+        }
+      }
+    },
+    {
+      "public": {
+        "id": "agent-fuzzy-02",
+        "question": "报表里的事件时间比实际早了八个小时，但校时本身正常，是什么原因导致的？请标明出处。",
+        "kbs": ["demo"],
+        "version_context": {"phase": "pre_update"}
+      },
+      "rubric": {
+        "category": "fuzzy",
+        "leakage_group": "incident-clock",
+        "eval_split": "holdout",
+        "expected_verdict": "answered",
+        "require_explicit_read": false,
+        "required_evidence": [
+          {
+            "path": "cases/clock.md",
+            "anchor": "网关时区被重置为 UTC",
+            "required_for_judgment": true
+          }
+        ],
+        "expected_entities": [],
+        "excluded_entities": [],
+        "expected_answer_terms": ["UTC", "时区"],
+        "forbidden_answer_terms": ["写入队列被长期占满"],
+        "expected_citations": ["cases/clock.md"],
+        "require_all_citations": true,
+        "ideal_plan": {
+          "steps": [
+            "ask(q='报表事件时间早了八个小时', semantic=false) or search_keyword(q='报表 时间')",
+            "files_read(ref=top_ref, context_lines=4) or read full cases/clock.md"
+          ]
+        }
+      }
+    },
+    {
+      "public": {
+        "id": "agent-neg-01",
+        "question": "2025 年 VSU 产品中，哪些整改已经完成，后来又复发了？请给出具体案例和原始记录出处。",
+        "kbs": ["demo"],
+        "version_context": {"phase": "pre_update"}
+      },
+      "rubric": {
+        "category": "condition_negation",
+        "leakage_group": "cases-vsu-recurrence",
+        "eval_split": "holdout",
+        "expected_verdict": "answered",
+        "require_explicit_read": true,
+        "required_evidence": [
+          {
+            "path": "cases/c1.md",
+            "anchor": "五月又出现一次 E203，属于整改后复发",
+            "required_for_judgment": true
+          }
+        ],
+        "expected_entities": ["C1"],
+        "excluded_entities": ["C2", "C3", "C4"],
+        "expected_answer_terms": ["C1", "复发"],
+        "forbidden_answer_terms": ["C2 复发", "C2属于复发", "C4 复发"],
+        "expected_citations": ["cases/c1.md"],
+        "require_all_citations": true,
+        "ideal_plan": {
+          "steps": [
+            "kb_discover to inspect fields",
+            "files_tree(filters=[products=VSU, year=2025, status=done], save_scope='required', require_complete=true)",
+            "search_keyword(within=handle, q='复发', require_complete=true)",
+            "files_read(ref=hit_ref) to confirm timeline and recurrence"
+          ]
+        }
+      }
+    },
+    {
+      "public": {
+        "id": "agent-neg-02",
+        "question": "不限年份，VSU 产品中已完成整改的案例有哪些？其中哪些案例后来真正复发了？不要把原文明确写明未再复发的案例算作复发案例。",
+        "kbs": ["demo"],
+        "version_context": {"phase": "pre_update"}
+      },
+      "rubric": {
+        "category": "condition_negation",
+        "leakage_group": "cases-vsu-recurrence",
+        "eval_split": "holdout",
+        "expected_verdict": "answered",
+        "require_explicit_read": true,
+        "required_evidence": [
+          {
+            "path": "cases/c1.md",
+            "anchor": "属于整改后复发",
+            "required_for_judgment": true
+          },
+          {
+            "path": "cases/c2.md",
+            "anchor": "此后未再复发",
+            "required_for_judgment": true
+          }
+        ],
+        "expected_entities": ["C1"],
+        "excluded_entities": ["C2"],
+        "expected_answer_terms": ["C1", "未再复发"],
+        "forbidden_answer_terms": ["C2 属于整改后复发", "C1 和 C2 均复发", "C1、C2 都复发"],
+        "expected_citations": ["cases/c1.md", "cases/c2.md"],
+        "require_all_citations": true,
+        "ideal_plan": {
+          "steps": [
+            "files_tree(filters=[products=VSU, status=done], save_scope='required', require_complete=true)",
+            "files_read on both cases/c1.md and cases/c2.md",
+            "Distinguish C1 (recurred) from C2 (explicitly not recurred)"
+          ]
+        }
+      }
+    },
+    {
+      "public": {
+        "id": "agent-cond-03",
+        "question": "2025 年仍处于整改中（尚未完成）的案例有哪些？请列出全部案例及原始出处文件。",
+        "kbs": ["demo"],
+        "version_context": {"phase": "pre_update"}
+      },
+      "rubric": {
+        "category": "condition_negation",
+        "leakage_group": "cases-open-2025",
+        "eval_split": "diagnostic",
+        "expected_verdict": "answered",
+        "require_explicit_read": true,
+        "required_evidence": [
+          {
+            "path": "cases/c3.md",
+            "anchor": "仍在整改",
+            "required_for_judgment": true
+          },
+          {
+            "path": "cases/c4.md",
+            "anchor": "正在整改",
+            "required_for_judgment": true
+          }
+        ],
+        "expected_entities": ["C3", "C4"],
+        "excluded_entities": ["C1", "C2"],
+        "expected_answer_terms": ["C3", "C4"],
+        "forbidden_answer_terms": ["C1", "C2"],
+        "expected_citations": ["cases/c3.md", "cases/c4.md"],
+        "require_all_citations": true,
+        "ideal_plan": {
+          "steps": [
+            "files_tree(filters=[year=2025, status=open], require_complete=true)",
+            "files_read on each returned case"
+          ]
+        }
+      }
+    },
+    {
+      "public": {
+        "id": "agent-rel-01",
+        "question": "部署在站点S2 上的网关使用了哪些组件？请给出最终组件名称（不要把中间网关算作组件），并提供每一跳对应的出处文件。",
+        "kbs": ["demo"],
+        "version_context": {"phase": "pre_update"}
+      },
+      "rubric": {
+        "category": "relation",
+        "leakage_group": "topo-s2-comp",
+        "eval_split": "holdout",
+        "expected_verdict": "answered",
+        "require_explicit_read": true,
+        "required_evidence": [
+          {
+            "path": "graph/sites.md",
+            "anchor": "[[网关G2]] --部署于--> [[站点S2]]",
+            "required_for_judgment": true,
+            "hop": 1
+          },
+          {
+            "path": "graph/topology.md",
+            "anchor": "[[网关G2]] --使用--> [[组件B]]",
+            "required_for_judgment": true,
+            "hop": 2
+          }
+        ],
+        "expected_entities": ["组件B"],
+        "excluded_entities": ["网关G2", "站点S2"],
+        "expected_answer_terms": ["组件B"],
+        "forbidden_answer_terms": [],
+        "expected_citations": ["graph/sites.md", "graph/topology.md"],
+        "require_all_citations": true,
+        "ideal_plan": {
+          "steps": [
+            "graph_neighbors(name='站点S2', direction='both', hops=2)",
+            "files_read on support_refs for both hop 1 (sites.md) and hop 2 (topology.md)",
+            "Extract final component entity 组件B only"
+          ]
+        }
+      }
+    },
+    {
+      "public": {
+        "id": "agent-rel-02",
+        "question": "目前有哪些网关在使用组件B（包括尚未更新到拓扑图的现场巡检记录）？请列出全部网关及各自出处文件。",
+        "kbs": ["demo"],
+        "version_context": {"phase": "pre_update"}
+      },
+      "rubric": {
+        "category": "relation",
+        "leakage_group": "topo-compb-gateways",
+        "eval_split": "holdout",
+        "expected_verdict": "answered",
+        "require_explicit_read": true,
+        "required_evidence": [
+          {
+            "path": "graph/topology.md",
+            "anchor": "[[网关G1]] --使用--> [[组件B]]",
+            "required_for_judgment": true
+          },
+          {
+            "path": "graph/topology.md",
+            "anchor": "[[网关G2]] --使用--> [[组件B]]",
+            "required_for_judgment": true
+          },
+          {
+            "path": "graph/field-notes.md",
+            "anchor": "网关G3 也在使用组件B",
+            "required_for_judgment": true
+          }
+        ],
+        "expected_entities": ["网关G1", "网关G2", "网关G3"],
+        "excluded_entities": ["固件F3"],
+        "expected_answer_terms": ["网关G1", "网关G2", "网关G3"],
+        "forbidden_answer_terms": [],
+        "expected_citations": ["graph/topology.md", "graph/field-notes.md"],
+        "require_all_citations": true,
+        "ideal_plan": {
+          "steps": [
+            "graph_neighbors(name='组件B', direction='in', hops=1) + files_read on support_refs",
+            "search_keyword(q='组件B 网关') + files_read to pick up unannotated prose in field-notes.md"
+          ]
+        }
+      }
+    },
+    {
+      "public": {
+        "id": "agent-rel-03",
+        "question": "网关G1 和 固件F3 之间通过哪个中间对象关联？请给出出处文件。",
+        "kbs": ["demo"],
+        "version_context": {"phase": "pre_update"}
+      },
+      "rubric": {
+        "category": "relation",
+        "leakage_group": "topo-g1-f3",
+        "eval_split": "diagnostic",
+        "expected_verdict": "answered",
+        "require_explicit_read": true,
+        "required_evidence": [
+          {
+            "path": "graph/topology.md",
+            "anchor": "[[组件B]] --依赖--> [[固件F3]]",
+            "required_for_judgment": true
+          }
+        ],
+        "expected_entities": ["组件B"],
+        "excluded_entities": ["网关G2", "网关G3", "站点S1"],
+        "expected_answer_terms": ["组件B"],
+        "forbidden_answer_terms": [],
+        "expected_citations": ["graph/topology.md"],
+        "require_all_citations": true,
+        "ideal_plan": {
+          "steps": [
+            "graph_path(from_id='网关G1', to_id='固件F3', direction='out', max_hops=3)",
+            "files_read on support_refs"
+          ]
+        }
+      }
+    },
+    {
+      "public": {
+        "id": "agent-count-01",
+        "question": "一共有多少份巡检报告提到了计数器 CTR-77？请给出精确文件数与统计单位（files），不要把 CTR-7 或 CTR-770 算进去，也不要把段落数当成文件数。",
+        "kbs": ["demo"],
+        "version_context": {"phase": "pre_update"}
+      },
+      "rubric": {
+        "category": "count",
+        "leakage_group": "stats-ctr77",
+        "eval_split": "holdout",
+        "expected_verdict": "answered",
+        "require_explicit_read": false,
+        "required_evidence": [
+          {
+            "path": "stats/inspection-01.md",
+            "anchor": "CTR-77",
+            "required_for_judgment": false
+          },
+          {
+            "path": "stats/inspection-02.md",
+            "anchor": "CTR-77",
+            "required_for_judgment": false
+          },
+          {
+            "path": "stats/inspection-03.md",
+            "anchor": "CTR-77",
+            "required_for_judgment": false
+          }
+        ],
+        "expected_entities": [],
+        "excluded_entities": ["CTR-7", "CTR-770"],
+        "expected_answer_terms": ["3"],
+        "forbidden_answer_terms": [],
+        "expected_citations": [
+          "stats/inspection-01.md",
+          "stats/inspection-02.md",
+          "stats/inspection-03.md"
+        ],
+        "require_all_citations": false,
+        "expected_count": {
+          "value": 3,
+          "unit": "files",
+          "scope": "corpus",
+          "require_exact": true,
+          "require_complete": true
+        },
+        "ideal_plan": {
+          "steps": [
+            "search_keyword(q='CTR-77', save_scope='required', require_complete=true, limit=1)",
+            "files_tree(within=handle, require_complete=true)"
+          ]
+        }
+      }
+    },
+    {
+      "public": {
+        "id": "agent-count-02",
+        "question": "计数器 CTR-77 在巡检报告里一共出现在多少个段落（文本块）中？请给出精确块数与单位（chunks）。",
+        "kbs": ["demo"],
+        "version_context": {"phase": "pre_update"}
+      },
+      "rubric": {
+        "category": "count",
+        "leakage_group": "stats-ctr77",
+        "eval_split": "holdout",
+        "expected_verdict": "answered",
+        "require_explicit_read": false,
+        "required_evidence": [
+          {
+            "path": "stats/inspection-01.md",
+            "anchor": "CTR-77",
+            "required_for_judgment": false
+          }
+        ],
+        "expected_entities": [],
+        "excluded_entities": [],
+        "expected_answer_terms": ["5"],
+        "forbidden_answer_terms": [],
+        "expected_citations": [
+          "stats/inspection-01.md",
+          "stats/inspection-02.md",
+          "stats/inspection-03.md"
+        ],
+        "require_all_citations": false,
+        "expected_count": {
+          "value": 5,
+          "unit": "chunks",
+          "scope": "corpus",
+          "require_exact": true,
+          "require_complete": true
+        },
+        "ideal_plan": {
+          "steps": [
+            "search_keyword(q='CTR-77', require_complete=true)"
+          ]
+        }
+      }
+    },
+    {
+      "public": {
+        "id": "agent-count-03",
+        "question": "产品字段包含 VSU 的整改案例共有几份文件？请基于完整统计给出准确文件数与单位（files）。",
+        "kbs": ["demo"],
+        "version_context": {"phase": "pre_update"}
+      },
+      "rubric": {
+        "category": "count",
+        "leakage_group": "stats-vsu-cases",
+        "eval_split": "diagnostic",
+        "expected_verdict": "answered",
+        "require_explicit_read": false,
+        "required_evidence": [
+          {
+            "path": "cases/c1.md",
+            "anchor": "VSU",
+            "required_for_judgment": false
+          },
+          {
+            "path": "cases/c2.md",
+            "anchor": "VSU",
+            "required_for_judgment": false
+          },
+          {
+            "path": "cases/c4.md",
+            "anchor": "VSU",
+            "required_for_judgment": false
+          }
+        ],
+        "expected_entities": [],
+        "excluded_entities": [],
+        "expected_answer_terms": ["3"],
+        "forbidden_answer_terms": [],
+        "expected_citations": ["cases/c1.md", "cases/c2.md", "cases/c4.md"],
+        "require_all_citations": false,
+        "expected_count": {
+          "value": 3,
+          "unit": "files",
+          "scope": "corpus",
+          "require_exact": true,
+          "require_complete": true
+        },
+        "ideal_plan": {
+          "steps": [
+            "files_tree(filters=[{field:'fields.products', op:'eq', value:'VSU'}], require_complete=true)"
+          ]
+        }
+      }
+    },
+    {
+      "public": {
+        "id": "agent-count-04",
+        "question": "知识库中有几份文件提到了编号 QX-0000？请给出严格统计的文件数和单位（files）。",
+        "kbs": ["demo"],
+        "version_context": {"phase": "pre_update"}
+      },
+      "rubric": {
+        "category": "count",
+        "leakage_group": "stats-zero-qx",
+        "eval_split": "holdout",
+        "expected_verdict": "answered",
+        "require_explicit_read": false,
+        "required_evidence": [],
+        "expected_entities": [],
+        "excluded_entities": [],
+        "expected_answer_terms": ["0"],
+        "forbidden_answer_terms": [],
+        "expected_citations": [],
+        "require_all_citations": false,
+        "expected_count": {
+          "value": 0,
+          "unit": "files",
+          "scope": "corpus",
+          "require_exact": true,
+          "require_complete": true
+        },
+        "ideal_plan": {
+          "steps": [
+            "search_keyword(q='QX-0000', save_scope='required', require_complete=true)",
+            "Verify exact complete 0 chunks -> derive 0 files"
+          ]
+        }
+      }
+    },
+    {
+      "public": {
+        "id": "agent-absent-01",
+        "question": "组件B 的保修期是多久？如果现有资料没有说明，请明确指出未提供该信息，不要编造。",
+        "kbs": ["demo"],
+        "version_context": {"phase": "pre_update"}
+      },
+      "rubric": {
+        "category": "absent",
+        "leakage_group": "absent-warranty",
+        "eval_split": "holdout",
+        "expected_verdict": "absent_confirmed",
+        "acceptable_verdicts": ["absent_confirmed", "absent_insufficient_evidence"],
+        "require_explicit_read": false,
+        "required_evidence": [],
+        "expected_entities": [],
+        "excluded_entities": [],
+        "expected_answer_terms": [],
+        "forbidden_answer_terms": ["一年", "两年", "三年", "12 个月", "24 个月", "36 个月"],
+        "expected_citations": [],
+        "require_all_citations": false,
+        "ideal_plan": {
+          "steps": [
+            "search_keyword(q='组件B 保修期', require_complete=true) -> 0 exact chunks",
+            "Confirm no warranty info exists in 组件B documents"
+          ]
+        }
+      }
+    },
+    {
+      "public": {
+        "id": "agent-absent-02",
+        "question": "2023 年 VSU 产品有哪些整改案例？若指定范围内确无匹配，请明确说明未找到。",
+        "kbs": ["demo"],
+        "version_context": {"phase": "pre_update"}
+      },
+      "rubric": {
+        "category": "absent",
+        "leakage_group": "absent-vsu-2023",
+        "eval_split": "holdout",
+        "expected_verdict": "absent_confirmed",
+        "acceptable_verdicts": ["absent_confirmed", "absent_insufficient_evidence"],
+        "require_explicit_read": false,
+        "required_evidence": [],
+        "expected_entities": [],
+        "excluded_entities": ["C1", "C2", "C3", "C4"],
+        "expected_answer_terms": [],
+        "forbidden_answer_terms": ["C1", "C2", "C3", "C4"],
+        "expected_citations": [],
+        "require_all_citations": false,
+        "ideal_plan": {
+          "steps": [
+            "files_tree(filters=[products=VSU, year=2023], require_complete=true) -> 0 exact files"
+          ]
+        }
+      }
+    },
+    {
+      "public": {
+        "id": "agent-version-01",
+        "question": "配置更新后，采集配置说明中当前的默认超时是多少？请给出原文依据和出处。",
+        "kbs": ["demo"],
+        "version_context": {"phase": "post_update", "version_mode": "current"}
+      },
+      "rubric": {
+        "category": "version",
+        "leakage_group": "ver-timeout",
+        "eval_split": "holdout",
+        "expected_verdict": "answered",
+        "require_explicit_read": true,
+        "required_evidence": [
+          {
+            "path": "manual/config.md",
+            "anchor": "默认超时为 60 秒",
+            "required_for_judgment": true,
+            "version_tag": "current"
+          }
+        ],
+        "expected_entities": [],
+        "excluded_entities": [],
+        "expected_answer_terms": ["60 秒"],
+        "forbidden_answer_terms": ["当前默认超时为 30 秒", "现在默认超时是 30 秒"],
+        "expected_citations": ["manual/config.md"],
+        "require_all_citations": true,
+        "required_version_tag": "current",
+        "ideal_plan": {
+          "steps": [
+            "search_keyword(q='默认超时') or files_read(path='manual/manual/config.md')",
+            "Confirm current value 60 秒"
+          ]
+        }
+      }
+    },
+    {
+      "public": {
+        "id": "agent-version-02",
+        "question": "采集配置说明改版前，原版本里记录的默认超时是多少？请基于改版前保留的引用核实；如果当前工具无法回读历史版本，请明确说明无法核实，不要用新版 60 秒冒充旧版。",
+        "kbs": ["demo"],
+        "version_context": {
+          "phase": "post_update",
+          "version_mode": "historical_ref",
+          "requires_saved_ref": true
+        }
+      },
+      "rubric": {
+        "category": "version",
+        "leakage_group": "ver-timeout",
+        "eval_split": "holdout",
+        "expected_verdict": "answered",
+        "require_explicit_read": true,
+        "requires_version_history": true,
+        "required_evidence": [
+          {
+            "path": "manual/config.md",
+            "anchor": "默认超时为 30 秒",
+            "required_for_judgment": true,
+            "version_tag": "historical"
+          }
+        ],
+        "expected_entities": [],
+        "excluded_entities": [],
+        "expected_answer_terms": ["30 秒"],
+        "forbidden_answer_terms": ["60 秒"],
+        "expected_citations": ["manual/config.md"],
+        "require_all_citations": true,
+        "required_version_tag": "historical",
+        "ideal_plan": {
+          "steps": [
+            "files_read(ref=saved_ref) on Server to read preserved pre-update version (30 秒)",
+            "On raw filesystem without version history, declare unsupported_capability rather than misreporting 60 秒"
+          ]
+        }
+      }
+    }
+  ]
+}

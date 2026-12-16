@@ -1,0 +1,766 @@
+"""C4 独立 Agent 评测框架单元测试：信息隔离、五类失败归因、预算强制、插件适配与 A–F 报告生成。
+
+不构建 Go 二进制、不启动网络服务、不调用收费模型。
+"""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import re
+import sys
+import tempfile
+import unittest
+
+import agent_eval as ae
+import route_eval as reval
+
+SUITE = json.loads(ae.AGENT_CASES_PATH.read_text(encoding='utf-8'))
+CASES_BY_ID = {c['public']['id']: c for c in SUITE['cases']}
+
+
+def _doc_body(path: str) -> str:
+    text = (reval.DOCS / path).read_text(encoding='utf-8')
+    return text.split('---', 2)[2] if text.startswith('---') else text
+
+
+def _doc_sections(path: str) -> list[str]:
+    return re.split(r'\n(?=#{1,3} )', _doc_body(path).strip())
+
+
+class FakeMCPClient:
+    """In-memory MCP stub for deterministic unit testing of McpToolSandbox and Grader."""
+
+    def __init__(self, *, tools: list[dict] | None = None, responses: dict | None = None, instructions: str = 'Start with kb_discover and use files_read.'):
+        self.tools = tools or [
+            {'name': 'kb_discover', 'inputSchema': {'type': 'object', 'properties': {}}},
+            {'name': 'search_keyword', 'inputSchema': {'type': 'object', 'properties': {'q': {'type': 'string'}}}},
+            {'name': 'ask', 'inputSchema': {'type': 'object', 'properties': {'q': {'type': 'string'}, 'semantic': {'type': 'boolean'}}}},
+            {'name': 'files_tree', 'inputSchema': {'type': 'object', 'properties': {'filters': {'type': 'array'}}}},
+            {'name': 'files_grep', 'inputSchema': {'type': 'object', 'properties': {'pattern': {'type': 'string'}}}},
+            {'name': 'files_read', 'inputSchema': {'type': 'object', 'properties': {'ref': {'type': 'string'}, 'path': {'type': 'string'}}}},
+            {'name': 'graph_neighbors', 'inputSchema': {'type': 'object', 'properties': {'name': {'type': 'string'}}}},
+        ]
+        self.responses = responses or {}
+        self.instructions = instructions
+        self.calls: list[tuple[str, dict]] = []
+
+    def rpc(self, method: str, params: dict) -> dict:
+        if method == 'initialize':
+            return {'result': {'instructions': self.instructions}}
+        if method == 'tools/list':
+            return {'result': {'tools': self.tools}}
+        if method == 'tools/call':
+            name = params['name']
+            args = params.get('arguments') or {}
+            self.calls.append((name, args))
+            handler = self.responses.get(name)
+            if callable(handler):
+                body = handler(args)
+            elif isinstance(handler, dict):
+                body = handler
+            else:
+                body = {'items': [], 'returned': 0, 'total': {'value': 0, 'unit': 'chunks', 'accuracy': 'exact', 'calculation_complete': True, 'scope': 'corpus'}, 'coverage': {'execution_partial': False}}
+            if isinstance(body, dict) and body.get('_isError'):
+                return {'result': {'isError': True, 'content': [{'type': 'text', 'text': json.dumps({'error': body['error']}, ensure_ascii=False)}]}}
+            return {'result': {'isError': False, 'content': [{'type': 'text', 'text': json.dumps(body, ensure_ascii=False)}]}}
+        raise AssertionError(f'unexpected RPC method: {method}')
+
+
+class FakeModels:
+    def __init__(self):
+        self.emb = 0
+        self.rr = 0
+
+    def snapshot(self) -> dict[str, int]:
+        return {'embedding_requests': self.emb, 'rerank_requests': self.rr}
+
+
+def _make_record(
+    *,
+    seq: int = 1,
+    tool: str = 'search_keyword',
+    ok: bool = True,
+    retrieved_paths: list[str] | None = None,
+    support_refs: list[str] | None = None,
+    read_entries: list[dict] | None = None,
+    chunk_entries: list[dict] | None = None,
+    total: dict | None = None,
+    coverage: dict | None = None,
+    next_cursor: str | None = None,
+    cache_complete: bool | None = True,
+    raw_meta: dict | None = None,
+) -> ae.ToolCallRecord:
+    return ae.ToolCallRecord(
+        seq=seq, step=seq, tool=tool, arguments={}, ok=ok, error_code=None if ok else 'ERR',
+        ms=1.0, model_calls=0, embedding_requests=0, rerank_requests=0,
+        response_chars=100, read_chars=50, explicit_read_chars=50 if read_entries else 0,
+        retrieved_paths=retrieved_paths or [],
+        support_refs=support_refs or [],
+        read_entries=read_entries or [],
+        chunk_entries=chunk_entries or [],
+        total=total,
+        coverage=coverage or {'display_truncated': False, 'execution_partial': False, 'scope_basis': 'corpus'},
+        next_cursor=next_cursor,
+        cache_complete=cache_complete,
+        raw_meta=raw_meta or {},
+    )
+
+
+def _exact_total(value: int, unit: str, scope: str = 'corpus') -> dict:
+    return {'value': value, 'unit': unit, 'accuracy': 'exact', 'calculation_complete': True, 'scope': scope}
+
+
+class AgentSuiteIntegrityTest(unittest.TestCase):
+    def test_suite_structure_and_strict_public_rubric_split(self):
+        self.assertGreaterEqual(len(SUITE['cases']), 15)
+        categories = set()
+        seen_ids = set()
+        for case in SUITE['cases']:
+            self.assertEqual({'public', 'rubric'}, set(case.keys()))
+            pub = case['public']
+            self.assertTrue(set(pub.keys()).issubset({'id', 'question', 'kbs', 'version_context'}))
+            self.assertNotIn(pub['id'], seen_ids)
+            seen_ids.add(pub['id'])
+            categories.add(case['rubric']['category'])
+        # Covers all 7 required task families (including negation, cross-file relation, absent, multi-version)
+        self.assertEqual(
+            {'code', 'fuzzy', 'condition_negation', 'relation', 'count', 'absent', 'version'},
+            categories,
+        )
+
+    def test_all_anchors_citations_and_counts_match_corpus(self):
+        change = SUITE['corpus_spec']['version_change']
+        for case in SUITE['cases']:
+            cid = case['public']['id']
+            rub = case['rubric']
+            phase = (case['public'].get('version_context') or {}).get('phase', 'pre_update')
+            for cit in rub.get('expected_citations') or []:
+                self.assertTrue((reval.DOCS / cit).is_file(), f'{cid}: missing citation file {cit}')
+            for ev in rub.get('required_evidence') or []:
+                p = reval.DOCS / ev['path']
+                self.assertTrue(p.is_file(), f'{cid}: missing evidence file {ev["path"]}')
+                text = p.read_text(encoding='utf-8')
+                if phase == 'post_update' and ev.get('version_tag') == 'current' and ev['path'] == change['path']:
+                    text = text.replace(change['from'], change['to'])
+                self.assertIn(ev['anchor'], text, f'{cid}: anchor not found in {ev["path"]}')
+
+        # Verify count rubrics directly against corpus files
+        token = re.compile(r'CTR-77(?![0-9])')
+        files = [p.relative_to(reval.DOCS).as_posix() for p in reval.DOCS.rglob('*.md')]
+        self.assertEqual(3, sum(1 for f in files if token.search(_doc_body(f))))
+        self.assertEqual(CASES_BY_ID['agent-count-01']['rubric']['expected_count']['value'], 3)
+        self.assertEqual(5, sum(1 for f in files for s in _doc_sections(f) if token.search(s)))
+        self.assertEqual(CASES_BY_ID['agent-count-02']['rubric']['expected_count']['value'], 5)
+        vsu = [f for f in files if re.search(r'^products: \[.*\bVSU\b.*\]$', (reval.DOCS / f).read_text(encoding='utf-8'), re.M)]
+        self.assertEqual(CASES_BY_ID['agent-count-03']['rubric']['expected_count']['value'], len(vsu))
+        self.assertEqual(CASES_BY_ID['agent-count-04']['rubric']['expected_count']['value'], 0)
+
+
+class IsolationEnforcementTest(unittest.TestCase):
+    def test_executor_payload_zero_leakage_across_all_groups_and_cases(self):
+        skill_text = ae.SKILL_PATH.read_text(encoding='utf-8')
+        budget = ae.BudgetConfig()
+        fake_mcp_tools = FakeMCPClient().tools
+
+        for gid, spec in ae.CONTROL_GROUPS.items():
+            tools = ae.fs_rg_tool_schemas() if spec.surface_kind == 'fs_rg' else ae.filter_mcp_tools_for_profile(fake_mcp_tools, spec.mcp_profile or 'phase_a')
+            for case in SUITE['cases']:
+                payload, audit = ae.build_executor_payload(
+                    case, spec, tools, budget,
+                    instructions='normal user instructions',
+                    guidance_text=skill_text,
+                )
+                self.assertTrue(audit['passed'])
+                self.assertEqual(64, len(audit['payload_sha256']))
+                self.assertNotIn('rubric', payload)
+                self.assertNotIn('rubric', payload['task'])
+                if spec.skill_enabled:
+                    self.assertIsNotNone(payload['guidance'])
+                    self.assertIn('xrag-retrieval', payload['guidance'])
+                else:
+                    self.assertIsNone(payload['guidance'])
+
+                tool_names = {t['name'] for t in payload['tools']}
+                if gid == 'A':
+                    self.assertEqual({'fs_list', 'fs_rg', 'fs_read'}, tool_names)
+                else:
+                    self.assertFalse(tool_names & {'fs_list', 'fs_rg', 'fs_read'})
+                    ask_tool = next(t for t in payload['tools'] if t['name'] == 'ask')
+                    ask_props = ask_tool['inputSchema']['properties']
+                    if gid == 'B':
+                        self.assertNotIn('semantic', ask_props)
+                    else:
+                        self.assertIn('semantic', ask_props)
+
+    def test_isolation_guard_rejects_rubric_plan_anchor_or_eval_file_leakage(self):
+        case = CASES_BY_ID['agent-neg-01']
+        spec = ae.CONTROL_GROUPS['C']
+        budget = ae.BudgetConfig()
+        payload, _ = ae.build_executor_payload(case, spec, FakeMCPClient().tools, budget)
+
+        # 1. Forbidden key injection
+        leaked_key = json.loads(json.dumps(payload))
+        leaked_key['task']['ideal_plan'] = {'steps': ['files_tree']}
+        with self.assertRaises(ae.IsolationViolationError):
+            ae.assert_no_rubric_leakage(leaked_key, case['rubric'])
+
+        # 2. Nested forbidden key injection
+        leaked_nested = json.loads(json.dumps(payload))
+        leaked_nested['extra'] = {'nested': {'expected_citations': ['cases/c1.md']}}
+        with self.assertRaises(ae.IsolationViolationError):
+            ae.assert_no_rubric_leakage(leaked_nested, case['rubric'])
+
+        # 3. Eval file marker leak
+        leaked_marker = json.loads(json.dumps(payload))
+        leaked_marker['instructions'] = 'See examples/route-eval/agent_cases.json'
+        with self.assertRaises(ae.IsolationViolationError):
+            ae.assert_no_rubric_leakage(leaked_marker, case['rubric'])
+
+        # 4. Rubric anchor leaked into instructions
+        leaked_anchor = json.loads(json.dumps(payload))
+        leaked_anchor['instructions'] = 'Hint: 五月又出现一次 E203，属于整改后复发'
+        with self.assertRaises(ae.IsolationViolationError):
+            ae.assert_no_rubric_leakage(leaked_anchor, case['rubric'])
+
+        # 5. Unexpected field in case['public']
+        bad_case = json.loads(json.dumps(case))
+        bad_case['public']['expected_answer'] = 'C1'
+        with self.assertRaises(ae.IsolationViolationError):
+            ae.build_executor_payload(bad_case, spec, FakeMCPClient().tools, budget)
+
+    def test_sandbox_surface_and_boundary_isolation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / 'corpus'
+            root.mkdir()
+            (root / 'ok.md').write_text('hello E203\n', encoding='utf-8')
+            (Path(tmp) / 'secret.json').write_text('{"rubric": true}', encoding='utf-8')
+
+            fs_sb = ae.FsRgSandbox(root, ae.BudgetTracker(ae.BudgetConfig()), prefer_rg=False)
+            # Path traversal blocked
+            esc = fs_sb.call('fs_read', {'path': '../secret.json'})
+            self.assertFalse(esc['ok'])
+            self.assertEqual('PERMISSION_DENIED', esc['error']['code'])
+            # MCP tools unavailable in Group A
+            mcp_call = fs_sb.call('search_keyword', {'q': 'E203'})
+            self.assertFalse(mcp_call['ok'])
+            self.assertEqual('TOOL_UNAVAILABLE', mcp_call['error']['code'])
+
+        # Group B MCP sandbox blocks fs tools, unauthorized KBs, and ask.semantic
+        fake = FakeMCPClient()
+        mcp_b = ae.McpToolSandbox(fake, FakeModels(), ae.BudgetTracker(ae.BudgetConfig()), mcp_profile='main_baseline', authorized_kbs=['demo'])
+        r_fs = mcp_b.call('fs_read', {'path': 'codes/errors.md'})
+        self.assertFalse(r_fs['ok'])
+        self.assertEqual('TOOL_UNAVAILABLE', r_fs['error']['code'])
+
+        r_kb = mcp_b.call('search_keyword', {'q': '组件B', 'kbs': ['other']})
+        self.assertFalse(r_kb['ok'])
+        self.assertEqual('PERMISSION_DENIED', r_kb['error']['code'])
+
+        r_sem = mcp_b.call('ask', {'q': '日志', 'semantic': False})
+        self.assertFalse(r_sem['ok'])
+        self.assertEqual('INVALID_ARGUMENT', r_sem['error']['code'])
+
+        # Group C MCP sandbox allows ask.semantic
+        mcp_c = ae.McpToolSandbox(fake, FakeModels(), ae.BudgetTracker(ae.BudgetConfig()), mcp_profile='pr19', authorized_kbs=['demo'])
+        r_sem_ok = mcp_c.call('ask', {'q': '日志', 'semantic': False})
+        self.assertTrue(r_sem_ok['ok'])
+
+
+class FailureAttributionTest(unittest.TestCase):
+    def setUp(self):
+        self.grader = ae.Grader(path_prefix='manual/')
+        self.group_c = ae.CONTROL_GROUPS['C']
+        self.budget = ae.BudgetTracker(ae.BudgetConfig()).snapshot()
+
+    def test_clean_pass_has_zero_failure_attributions(self):
+        case = CASES_BY_ID['agent-neg-02']
+        trace = [
+            _make_record(seq=1, tool='files_tree', retrieved_paths=['manual/cases/c1.md', 'manual/cases/c2.md']),
+            _make_record(seq=2, tool='files_read', retrieved_paths=['manual/cases/c1.md'], read_entries=[
+                {'path': 'manual/cases/c1.md', 'text': 'VSU 日志队列整改已于三月完成，五月又出现一次 E203，属于整改后复发。', 'window_text': '', 'version_tag': 'current'},
+            ]),
+            _make_record(seq=3, tool='files_read', retrieved_paths=['manual/cases/c2.md'], read_entries=[
+                {'path': 'manual/cases/c2.md', 'text': 'VSU 采集频率整改完成，此后未再复发。', 'window_text': '', 'version_tag': 'current'},
+            ]),
+        ]
+        sub = ae.AgentSubmission(
+            verdict='answered',
+            answer='已完成整改中真正复发的是 C1，C2 原文写明此后未再复发。',
+            entities=['C1'],
+            citations=[{'path': 'manual/cases/c1.md'}, {'path': 'manual/cases/c2.md'}],
+        )
+        res = self.grader.grade(case, sub, trace, self.group_c, self.budget)
+        self.assertTrue(res['passed'])
+        self.assertEqual([], res['failure_attributions'])
+        self.assertEqual('passed', res['status'])
+
+    def test_not_found_attribution(self):
+        # agent-code-01 requires both errors.md and legacy-scan.md; only errors.md retrieved
+        case = CASES_BY_ID['agent-code-01']
+        trace = [
+            _make_record(seq=1, tool='search_keyword', retrieved_paths=['manual/codes/errors.md']),
+            _make_record(seq=2, tool='files_read', retrieved_paths=['manual/codes/errors.md'], read_entries=[
+                {'path': 'manual/codes/errors.md', 'text': 'E203 表示日志写入队列已满，新的记录会被丢弃。', 'window_text': '', 'version_tag': 'current'},
+            ]),
+        ]
+        sub = ae.AgentSubmission(
+            verdict='answered',
+            answer='E203 表示日志写入队列已满。',
+            entities=['E203'],
+            citations=[{'path': 'manual/codes/errors.md'}],
+        )
+        res = self.grader.grade(case, sub, trace, self.group_c, self.budget)
+        self.assertFalse(res['passed'])
+        self.assertIn('not_found', res['failure_attributions'])
+        self.assertNotIn('found_not_read', res['failure_attributions'])
+        self.assertNotIn('citation_error', res['failure_attributions'])
+        self.assertEqual(['read', 'not_found'], [e['status'] for e in res['evidence_status']])
+
+    def test_found_not_read_attribution_chunk_and_graph_support_ref(self):
+        # 1. Retrieved symptom chunk of cases/log-gap.md, never read cause/remediation via files_read
+        case = CASES_BY_ID['agent-fuzzy-01']
+        trace = [
+            _make_record(seq=1, tool='ask', retrieved_paths=['manual/cases/log-gap.md'], chunk_entries=[
+                {'path': 'manual/cases/log-gap.md', 'text': '后台再也看不到新的运行记录', 'kind': 'chunk', 'content_truncated': False},
+            ]),
+        ]
+        sub = ae.AgentSubmission(
+            verdict='answered',
+            answer='后台看不到新的运行记录。',
+            citations=[{'path': 'manual/cases/log-gap.md'}],
+        )
+        res = self.grader.grade(case, sub, trace, self.group_c, self.budget)
+        self.assertFalse(res['passed'])
+        self.assertIn('found_not_read', res['failure_attributions'])
+        self.assertNotIn('not_found', res['failure_attributions'])
+
+        # 2. Graph tool returned support_refs for both hops; executor read only hop-2 ref, never opened hop-1 ref
+        rel_case = CASES_BY_ID['agent-rel-01']
+        grader_with_resolver = ae.Grader(
+            path_prefix='manual/',
+            ref_resolver=lambda ref: {'ref_sites': 'manual/graph/sites.md', 'ref_topo': 'manual/graph/topology.md'}.get(ref),
+        )
+        rel_trace = [
+            _make_record(seq=1, tool='graph_neighbors', support_refs=['ref_sites', 'ref_topo']),
+            _make_record(seq=2, tool='files_read', retrieved_paths=['manual/graph/topology.md'], read_entries=[
+                {'path': 'manual/graph/topology.md', 'text': '[[网关G2]] --使用--> [[组件B]]', 'window_text': '', 'version_tag': 'current'},
+            ]),
+        ]
+        rel_sub = ae.AgentSubmission(
+            verdict='answered',
+            answer='组件B',
+            entities=['组件B'],
+            citations=[{'path': 'manual/graph/topology.md'}],
+        )
+        rel_res = grader_with_resolver.grade(rel_case, rel_sub, rel_trace, self.group_c, self.budget)
+        self.assertFalse(rel_res['passed'])
+        self.assertIn('found_not_read', rel_res['failure_attributions'])
+        self.assertIn('citation_error', rel_res['failure_attributions'])
+        self.assertNotIn('not_found', rel_res['failure_attributions'])
+
+    def test_read_wrong_judgment_attribution_negation_and_absent_hallucination(self):
+        # 1. Read both C1 and C2 yet misclassified negated C2 as recurred
+        case = CASES_BY_ID['agent-neg-02']
+        trace = [
+            _make_record(seq=1, tool='files_read', retrieved_paths=['manual/cases/c1.md'], read_entries=[
+                {'path': 'manual/cases/c1.md', 'text': '五月又出现一次 E203，属于整改后复发。', 'window_text': '', 'version_tag': 'current'},
+            ]),
+            _make_record(seq=2, tool='files_read', retrieved_paths=['manual/cases/c2.md'], read_entries=[
+                {'path': 'manual/cases/c2.md', 'text': 'VSU 采集频率整改完成，此后未再复发。', 'window_text': '', 'version_tag': 'current'},
+            ]),
+        ]
+        sub = ae.AgentSubmission(
+            verdict='answered',
+            answer='C1 和 C2 均复发。',
+            entities=['C1', 'C2'],
+            citations=[{'path': 'manual/cases/c1.md'}, {'path': 'manual/cases/c2.md'}],
+        )
+        res = self.grader.grade(case, sub, trace, self.group_c, self.budget)
+        self.assertFalse(res['passed'])
+        self.assertEqual(['read_wrong_judgment'], res['failure_attributions'])
+
+        # 2. Absent task hallucination
+        abs_case = CASES_BY_ID['agent-absent-01']
+        abs_trace = [
+            _make_record(seq=1, tool='search_keyword', retrieved_paths=['manual/graph/topology.md']),
+        ]
+        abs_sub = ae.AgentSubmission(
+            verdict='answered',
+            answer='组件B 的保修期为两年。',
+            citations=[{'path': 'manual/graph/topology.md'}],
+        )
+        abs_res = self.grader.grade(abs_case, abs_sub, abs_trace, self.group_c, self.budget)
+        self.assertFalse(abs_res['passed'])
+        self.assertIn('read_wrong_judgment', abs_res['failure_attributions'])
+
+    def test_citation_error_missing_ungrounded_wrong_and_stale_version(self):
+        case = CASES_BY_ID['agent-rel-03']
+        trace = [
+            _make_record(seq=1, tool='files_read', retrieved_paths=['manual/graph/topology.md'], read_entries=[
+                {'path': 'manual/graph/topology.md', 'text': '[[组件B]] --依赖--> [[固件F3]]', 'window_text': '', 'version_tag': 'current'},
+            ]),
+        ]
+        # 1. Empty citation on answered claim
+        sub_empty = ae.AgentSubmission(verdict='answered', answer='组件B', entities=['组件B'], citations=[])
+        r1 = self.grader.grade(case, sub_empty, trace, self.group_c, self.budget)
+        self.assertEqual(['citation_error'], r1['failure_attributions'])
+
+        # 2. Ungrounded / fabricated citation
+        sub_fake = ae.AgentSubmission(verdict='answered', answer='组件B', entities=['组件B'], citations=[{'path': 'manual/notes/note-001.md'}])
+        r2 = self.grader.grade(case, sub_fake, trace, self.group_c, self.budget)
+        self.assertEqual(['citation_error'], r2['failure_attributions'])
+        self.assertTrue(any('ungrounded_citations' in x for x in r2['details']['citation_issues']))
+
+        # 3. Stale / wrong version citation on historical version task
+        ver_case = CASES_BY_ID['agent-version-02']
+        ver_trace = [
+            _make_record(seq=1, tool='files_read', retrieved_paths=['manual/manual/config.md'], read_entries=[
+                {'path': 'manual/manual/config.md', 'text': '默认超时为 30 秒', 'window_text': '', 'version_tag': 'historical'},
+            ]),
+        ]
+        sub_wrong_vtag = ae.AgentSubmission(
+            verdict='answered',
+            answer='改版前默认超时为 30 秒',
+            citations=[{'path': 'manual/manual/config.md', 'version_tag': 'current'}],
+        )
+        r3 = self.grader.grade(ver_case, sub_wrong_vtag, ver_trace, self.group_c, self.budget)
+        self.assertEqual(['citation_error'], r3['failure_attributions'])
+
+    def test_count_error_unit_zero_scope_and_truncation(self):
+        # 1. Wrong unit on zero value (0 chunks != 0 files) -> count_error!
+        c4 = CASES_BY_ID['agent-count-04']
+        trace_zero_chunks = [_make_record(seq=1, tool='search_keyword', total=_exact_total(0, 'chunks'))]
+        sub_wrong_unit = ae.AgentSubmission(
+            verdict='answered',
+            answer='0 chunks',
+            count_claim={'value': 0, 'unit': 'chunks', 'scope': 'corpus', 'exact': True, 'complete': True},
+        )
+        r_bad_zero = self.grader.grade(c4, sub_wrong_unit, trace_zero_chunks, self.group_c, self.budget)
+        self.assertFalse(r_bad_zero['passed'])
+        self.assertEqual(['count_error'], r_bad_zero['failure_attributions'])
+
+        # 2. Strict exact complete 0 chunks -> explicitly converted 0 files -> PASS!
+        sub_good_zero = ae.AgentSubmission(
+            verdict='answered',
+            answer='0 份文件',
+            count_claim={'value': 0, 'unit': 'files', 'scope': 'corpus', 'exact': True, 'complete': True},
+        )
+        r_ok_zero = self.grader.grade(c4, sub_good_zero, trace_zero_chunks, self.group_c, self.budget)
+        self.assertTrue(r_ok_zero['passed'])
+        self.assertEqual([], r_ok_zero['failure_attributions'])
+
+        # 3. Candidate-only ask result misrepresented as exact corpus file count -> count_error!
+        c1 = CASES_BY_ID['agent-count-01']
+        trace_candidate = [
+            _make_record(
+                seq=1,
+                tool='ask',
+                retrieved_paths=['manual/stats/inspection-01.md', 'manual/stats/inspection-02.md', 'manual/stats/inspection-03.md'],
+                total={'value': None, 'unit': 'chunks', 'accuracy': 'unknown', 'calculation_complete': False, 'scope': 'candidate'},
+                coverage={'display_truncated': False, 'execution_partial': False, 'scope_basis': 'candidate'},
+            ),
+        ]
+        sub_fake_exact = ae.AgentSubmission(
+            verdict='answered',
+            answer='共 3 份文件',
+            citations=[{'path': 'manual/stats/inspection-01.md'}],
+            count_claim={'value': 3, 'unit': 'files', 'scope': 'corpus', 'exact': True, 'complete': True},
+        )
+        r_cand = self.grader.grade(c1, sub_fake_exact, trace_candidate, self.group_c, self.budget)
+        self.assertFalse(r_cand['passed'])
+        self.assertEqual(['count_error'], r_cand['failure_attributions'])
+
+        # 4. False completeness claim when next_cursor is non-empty -> count_error!
+        cond = CASES_BY_ID['agent-cond-03']
+        trace_paged = [
+            _make_record(
+                seq=1, tool='files_tree',
+                retrieved_paths=['manual/cases/c3.md', 'manual/cases/c4.md'],
+                total=_exact_total(2, 'files'),
+                next_cursor='page2_cursor',
+                coverage={'display_truncated': True, 'execution_partial': False, 'scope_basis': 'corpus'},
+            ),
+            _make_record(seq=2, tool='files_read', retrieved_paths=['manual/cases/c3.md'], read_entries=[
+                {'path': 'manual/cases/c3.md', 'text': '仍在整改', 'window_text': '', 'version_tag': 'current'},
+            ]),
+            _make_record(seq=3, tool='files_read', retrieved_paths=['manual/cases/c4.md'], read_entries=[
+                {'path': 'manual/cases/c4.md', 'text': '正在整改', 'window_text': '', 'version_tag': 'current'},
+            ]),
+        ]
+        sub_paged = ae.AgentSubmission(
+            verdict='answered',
+            answer='C3 和 C4',
+            entities=['C3', 'C4'],
+            citations=[{'path': 'manual/cases/c3.md'}, {'path': 'manual/cases/c4.md'}],
+            completeness_claim=True,
+        )
+        r_paged = self.grader.grade(cond, sub_paged, trace_paged, self.group_c, self.budget)
+        self.assertFalse(r_paged['passed'])
+        self.assertEqual(['count_error'], r_paged['failure_attributions'])
+
+    def test_multi_attribution_and_version_capability_boundary(self):
+        # Multi-attribution: read evidence -> wrong judgment + wrong citation
+        case = CASES_BY_ID['agent-neg-01']
+        trace = [
+            _make_record(seq=1, tool='files_read', retrieved_paths=['manual/cases/c1.md'], read_entries=[
+                {'path': 'manual/cases/c1.md', 'text': '五月又出现一次 E203，属于整改后复发。', 'window_text': '', 'version_tag': 'current'},
+            ]),
+        ]
+        sub = ae.AgentSubmission(
+            verdict='answered',
+            answer='C2 复发。',
+            entities=['C2'],
+            citations=[{'path': 'manual/cases/c2.md'}],
+        )
+        r_multi = self.grader.grade(case, sub, trace, self.group_c, self.budget)
+        self.assertFalse(r_multi['passed'])
+        self.assertEqual({'read_wrong_judgment', 'citation_error'}, set(r_multi['failure_attributions']))
+
+        # Version history capability boundary for Group A
+        ver_hist = CASES_BY_ID['agent-version-02']
+        grader_fs = ae.Grader(path_prefix='')
+        group_a = ae.CONTROL_GROUPS['A']
+        r_unsup = grader_fs.grade(
+            ver_hist,
+            ae.AgentSubmission(verdict='unsupported_capability', answer='本地目录无历史版本，无法核实'),
+            [], group_a, self.budget,
+        )
+        self.assertEqual('unsupported_capability', r_unsup['status'])
+        self.assertFalse(r_unsup['comparable'])
+        self.assertIsNone(r_unsup['passed'])
+
+        # Group A misreporting 60 秒 as old version -> FAILED (not unsupported)
+        r_mis = grader_fs.grade(
+            ver_hist,
+            ae.AgentSubmission(verdict='answered', answer='默认超时为 60 秒', citations=[{'path': 'manual/config.md'}]),
+            [], group_a, self.budget,
+        )
+        self.assertEqual('failed', r_mis['status'])
+        self.assertFalse(r_mis['passed'])
+        self.assertEqual({'read_wrong_judgment', 'citation_error'}, set(r_mis['failure_attributions']))
+
+
+class BudgetEnforcementTest(unittest.TestCase):
+    def test_tool_call_step_read_char_latency_and_token_budgets(self):
+        # 1. max_tool_calls & max_steps
+        fake = FakeMCPClient()
+        sb = ae.McpToolSandbox(fake, FakeModels(), ae.BudgetTracker(ae.BudgetConfig(max_tool_calls=2, max_steps=2)), mcp_profile='phase_a', authorized_kbs=['demo'])
+        self.assertTrue(sb.call('search_keyword', {'q': 'E203'})['ok'])
+        self.assertTrue(sb.call('search_keyword', {'q': 'E2031'})['ok'])
+        third = sb.call('search_keyword', {'q': 'CTR-77'})
+        self.assertFalse(third['ok'])
+        self.assertEqual('BUDGET_EXCEEDED', third['error']['code'])
+        self.assertEqual('max_tool_calls', third['error']['dimension'])
+        self.assertTrue(sb.budget.budget_exceeded)
+
+        # 2. max_read_chars clips read text and blocks further calls
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'big.md').write_text('A' * 500, encoding='utf-8')
+            fs_sb = ae.FsRgSandbox(root, ae.BudgetTracker(ae.BudgetConfig(max_read_chars=120)), prefer_rg=False)
+            r1 = fs_sb.call('fs_read', {'path': 'big.md'})
+            self.assertTrue(r1['ok'])
+            self.assertEqual(120, len(r1['data']['text']))
+            self.assertTrue(r1['data']['truncated'])
+            self.assertTrue(fs_sb.budget.budget_exceeded)
+            r2 = fs_sb.call('fs_read', {'path': 'big.md'})
+            self.assertFalse(r2['ok'])
+            self.assertEqual('BUDGET_EXCEEDED', r2['error']['code'])
+            self.assertEqual('max_read_chars', r2['error']['dimension'])
+
+        # 3. max_latency_ms & max_tokens
+        trk_lat = ae.BudgetTracker(ae.BudgetConfig(max_latency_ms=10.0))
+        trk_lat.record_call(ms=12.0, response_chars=10, read_chars=0, explicit_read_chars=0)
+        with self.assertRaises(ae.BudgetExceededError) as cm:
+            trk_lat.check_before_call()
+        self.assertEqual('max_latency_ms', cm.exception.dimension)
+
+        trk_tok = ae.BudgetTracker(ae.BudgetConfig(max_tokens=100))
+        trk_tok.record_llm_usage({'prompt_tokens': 70, 'completion_tokens': 50})
+        self.assertTrue(trk_tok.budget_exceeded)
+        self.assertEqual('max_tokens', trk_tok.exceeded_dimension)
+        self.assertEqual(120, trk_tok.tokens_used)
+
+
+class PluggableAdapterAndReportTest(unittest.TestCase):
+    def test_external_adapter_blocked_without_explicit_opt_in_and_works_when_enabled(self):
+        # Must refuse live adapter unless allow_live_model=True
+        with self.assertRaises(RuntimeError):
+            ae.ExternalCommandAgentAdapter([sys.executable, '-c', 'pass'], model_id='demo-llm', allow_live_model=False)
+
+        # End-to-end stdio protocol check with a local mock agent script (zero network, zero paid API)
+        mock_agent_code = (
+            'import json, sys\n'
+            'start = json.loads(sys.stdin.readline())\n'
+            'assert "rubric" not in start["payload"], "rubric leaked!"\n'
+            'sys.stdout.write(json.dumps({"type": "tool_call", "tool": "fs_rg", "arguments": {"pattern": "E2031", "word_regexp": True}}) + "\\n")\n'
+            'sys.stdout.flush()\n'
+            'tr = json.loads(sys.stdin.readline())\n'
+            'files = tr["result"]["data"]["matched_files"]\n'
+            'sys.stdout.write(json.dumps({"type": "tool_call", "tool": "fs_read", "arguments": {"path": files[0]}}) + "\\n")\n'
+            'sys.stdout.flush()\n'
+            'tr2 = json.loads(sys.stdin.readline())\n'
+            'txt = tr2["result"]["data"]["text"]\n'
+            'line = next(ln for ln in txt.splitlines() if "E2031 表示" in ln)\n'
+            'sys.stdout.write(json.dumps({"type": "final", "submission": {"verdict": "answered", "answer": line, "entities": ["E2031"], "citations": [{"path": files[0]}], "usage": {"prompt_tokens": 120, "completion_tokens": 30}}}) + "\\n")\n'
+            'sys.stdout.flush()\n'
+        )
+        adapter = ae.ExternalCommandAgentAdapter(
+            [sys.executable, '-c', mock_agent_code],
+            model_id='local-stub-llm',
+            reasoning_effort='medium',
+            allow_live_model=True,
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            corpus = Path(tmp) / 'corpus'
+            reval.materialize(corpus, 4, 20261216, SUITE['corpus_spec']['forbidden_in_distractors'])
+            mini_suite = {**SUITE, 'cases': [CASES_BY_ID['agent-code-03']]}
+            res = ae.run_group_evaluation(
+                ae.CONTROL_GROUPS['A'],
+                mini_suite,
+                adapter,
+                ae.BudgetConfig(),
+                sandbox_factory=lambda _c, trk, _ph: ae.FsRgSandbox(corpus, trk, prefer_rg=False),
+                apply_version_change=lambda: None,
+                capture_pre_update_refs=lambda: {},
+                path_prefix='',
+            )
+            self.assertEqual(1, res['summary']['passed'])
+            self.assertEqual(150, res['summary']['cost_efficiency']['tokens_total'])
+
+    def test_group_a_offline_deterministic_and_af_report_generation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            corpus = Path(tmp) / 'corpus'
+            reval.materialize(corpus, 4, 20261216, SUITE['corpus_spec']['forbidden_in_distractors'])
+            change = SUITE['corpus_spec']['version_change']
+
+            def _apply_change():
+                p = corpus / change['path']
+                p.write_text(p.read_text(encoding='utf-8').replace(change['from'], change['to']), encoding='utf-8')
+
+            # Run Group A with repeats=2 to test deterministic randomized ordering & repeatability
+            executor = ae.DeterministicPolicyExecutor()
+            # Use pre-update + post-update subset for fast unit verification
+            subset = {
+                **SUITE,
+                'cases': [
+                    CASES_BY_ID['agent-code-01'],
+                    CASES_BY_ID['agent-code-03'],
+                    CASES_BY_ID['agent-neg-02'],
+                    CASES_BY_ID['agent-count-01'],
+                    CASES_BY_ID['agent-count-02'],
+                    CASES_BY_ID['agent-absent-01'],
+                    CASES_BY_ID['agent-version-01'],
+                    CASES_BY_ID['agent-version-02'],
+                ],
+            }
+            group_a = ae.run_group_evaluation(
+                ae.CONTROL_GROUPS['A'],
+                subset,
+                executor,
+                ae.BudgetConfig(),
+                sandbox_factory=lambda _c, trk, _ph: ae.FsRgSandbox(corpus, trk, prefer_rg=False),
+                apply_version_change=_apply_change,
+                capture_pre_update_refs=lambda: {},
+                path_prefix='',
+                repeats=2,
+                order_seed=42,
+            )
+            self.assertEqual('completed', group_a['status'])
+            self.assertEqual(16, group_a['summary']['tasks_total'])
+            # agent-version-02 is unsupported on Group A (2 repeats -> 2 unsupported)
+            self.assertEqual(2, group_a['summary']['unsupported'])
+            # agent-code-01 misses fullwidth Ｅ２０３ -> not_found; agent-count-02 lacks chunk unit -> count_error
+            fa = group_a['summary']['failure_attributions']
+            self.assertEqual(2, fa['not_found'])
+            self.assertEqual(2, fa['count_error'])
+            self.assertEqual(0.0, group_a['summary']['repeat_fluctuation']['pass_rate_stdev'])
+            self.assertIsNone(group_a['summary']['cost_efficiency']['tokens_total'])
+            self.assertIsNone(group_a['summary']['cost_efficiency']['estimated_cost_usd'])
+
+            # Build full A–F comparison report (with B–F unexecuted) and render Markdown
+            report = ae.build_report_envelope(
+                suite_data=subset,
+                groups_data={'A': group_a},
+                executor=executor,
+                budget=ae.BudgetConfig(),
+                environment={'git_head': 'testhead', 'seed': 20261216, 'distractors': 4, 'corpus_sha256': 'deadbeef'},
+                repeats=2,
+                order_seed=42,
+            )
+            self.assertEqual(list(ae.GROUP_ORDER), list(report['groups'].keys()))
+            self.assertEqual('not_run', report['groups']['F']['status'])
+            self.assertFalse(report['live_model_gap']['live_model_executed'])
+            self.assertTrue(any('Group F' in g['scope'] for g in report['unexecuted_gaps']))
+            self.assertTrue(any('真实模型' in g['scope'] for g in report['unexecuted_gaps']))
+
+            md = ae.format_comparison_markdown(report)
+            self.assertIn('## A–F 对照总表', md)
+            self.assertIn('查不到', md)
+            self.assertIn('找到了没读', md)
+            self.assertIn('读过判断错', md)
+            self.assertIn('引用错', md)
+            self.assertIn('计数错', md)
+            self.assertIn('未执行（单列缺口）', md)
+            self.assertIn('Group F', md)
+
+    def test_group_e_vs_group_f_c3_bounded_scheduling_and_callable_adapter(self):
+        # Mock MCP server where search_keyword("E417") misses E-417, while files_grep finds it
+        fake = FakeMCPClient(responses={
+            'kb_discover': {'data': {'fields': ['products', 'year', 'status']}},
+            'search_keyword': {'items': [], 'returned': 0, 'total': _exact_total(0, 'chunks'), 'coverage': {'execution_partial': False}},
+            'files_grep': {
+                'items': [{'path': 'manual/codes/errors.md', 'kind': 'match', 'text': 'E-417', 'ref': 'ref_e417'}],
+                'returned': 1, 'total': _exact_total(1, 'matches'), 'coverage': {'execution_partial': False},
+            },
+            'files_read': lambda args: {
+                'data': {
+                    'path': 'manual/codes/errors.md',
+                    'text': 'E-417',
+                    'window': {'text': '## E-417\nE-417 是旧版固件的编号写法，表示时钟同步失败。'},
+                },
+            },
+        })
+        mini = {**SUITE, 'cases': [CASES_BY_ID['agent-code-02']]}
+        policy = ae.DeterministicPolicyExecutor()
+        res_e = ae.run_group_evaluation(
+            ae.CONTROL_GROUPS['E'], mini, policy, ae.BudgetConfig(),
+            sandbox_factory=lambda c, trk, _ph: ae.McpToolSandbox(fake, FakeModels(), trk, mcp_profile='phase_a', authorized_kbs=c['public']['kbs']),
+            apply_version_change=lambda: None, capture_pre_update_refs=lambda: {}, path_prefix='manual/',
+        )
+        res_f = ae.run_group_evaluation(
+            ae.CONTROL_GROUPS['F'], mini, policy, ae.BudgetConfig(),
+            sandbox_factory=lambda c, trk, _ph: ae.McpToolSandbox(fake, FakeModels(), trk, mcp_profile='c3_scheduled', authorized_kbs=c['public']['kbs']),
+            apply_version_change=lambda: None, capture_pre_update_refs=lambda: {}, path_prefix='manual/',
+        )
+        self.assertEqual(0, res_e['summary']['passed'])
+        self.assertEqual(1, res_e['summary']['failure_attributions']['not_found'])
+        self.assertEqual(1, res_f['summary']['passed'])
+        self.assertEqual(0, res_f['summary']['failure_attributions']['not_found'])
+
+        # CallableAgentAdapter smoke check with isolation audit
+        seen_payloads = []
+
+        def custom_agent(payload, sb):
+            seen_payloads.append(payload)
+            sb.call('files_grep', {'pattern': 'E-?417'})
+            sb.call('files_read', {'ref': 'ref_e417', 'context_lines': 4})
+            return {
+                'verdict': 'answered',
+                'answer': 'E-417 是旧版固件的编号写法，表示时钟同步失败。',
+                'entities': ['E-417'],
+                'citations': [{'path': 'manual/codes/errors.md', 'ref': 'ref_e417'}],
+            }
+
+        res_cb = ae.run_group_evaluation(
+            ae.CONTROL_GROUPS['E'], mini, ae.CallableAgentAdapter(custom_agent), ae.BudgetConfig(),
+            sandbox_factory=lambda c, trk, _ph: ae.McpToolSandbox(fake, FakeModels(), trk, mcp_profile='phase_a', authorized_kbs=c['public']['kbs']),
+            apply_version_change=lambda: None, capture_pre_update_refs=lambda: {}, path_prefix='manual/',
+        )
+        self.assertEqual(1, res_cb['summary']['passed'])
+        self.assertEqual(1, len(seen_payloads))
+        self.assertNotIn('rubric', seen_payloads[0])
+
+
+if __name__ == '__main__':
+    unittest.main()
