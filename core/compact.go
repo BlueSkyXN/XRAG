@@ -19,6 +19,16 @@ type CompactReader interface {
 	QueryView(context.Context, []string, []Ref, bool) (View, error)
 }
 
+// FilteredCompactReader optionally pushes request filters down into compact
+// metadata loading so single-file, directory-prefix, and metadata-filtered
+// queries avoid materializing unrelated KB chunk metadata. Implementations
+// must validate unknown fields.* filters against the full requested scope
+// (all kbs when refs==nil, or all refs when refs!=nil) and return
+// FILTER_UNSUPPORTED identically to Engine.Run.
+type FilteredCompactReader interface {
+	QueryViewFiltered(context.Context, []string, []Ref, []Filter, bool) (View, error)
+}
+
 // RankWindow retains exact top-k with deterministic ID tie-breaking. Input is
 // streamed; memory does not grow with the number of candidate vectors.
 type RankWindow struct {

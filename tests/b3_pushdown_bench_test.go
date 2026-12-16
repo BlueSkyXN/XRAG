@@ -91,6 +91,19 @@ func (w *b3Instrument) QueryView(ctx context.Context, kbs []string, refs []core.
 	return v, err
 }
 
+func (w *b3Instrument) QueryViewFiltered(ctx context.Context, kbs []string, refs []core.Ref, filters []core.Filter, withWiki bool) (core.View, error) {
+	var st store.QueryStats
+	start := time.Now()
+	v, err := w.Store.QueryViewFiltered(store.WithQueryStats(ctx, &st), kbs, refs, filters, withWiki)
+	w.m.QueryViewMS += time.Since(start).Seconds() * 1000
+	w.addStats(st)
+	w.m.ViewDocsLoaded += len(v.Documents)
+	for _, d := range v.Documents {
+		w.m.ViewChunksLoaded += len(d.Chunks)
+	}
+	return v, err
+}
+
 func (w *b3Instrument) SelectIndex(ctx context.Context, action string, q core.Request, limit int) (core.IndexSelection, error) {
 	var st store.QueryStats
 	start := time.Now()
@@ -316,7 +329,7 @@ func TestB3PushdownBenchmark(t *testing.T) {
 		}
 
 		// 1a. Direct +ask single file (path eq goal.md)
-		report.Scenarios = append(report.Scenarios, measureB3Scenario(t, fmt.Sprintf("n%d_direct_ask_single_file", nDocs), totalDocs, totalChunks, warmups, runs, "direct +ask with path eq goal.md (core/engine.go still calls unfiltered QueryView until post-B2 wiring)", func() b3RunMetrics {
+		report.Scenarios = append(report.Scenarios, measureB3Scenario(t, fmt.Sprintf("n%d_direct_ask_single_file", nDocs), totalDocs, totalChunks, warmups, runs, "direct +ask with path eq goal.md (end-to-end FilteredCompactReader pushdown)", func() b3RunMetrics {
 			clearCache()
 			inst.reset()
 			start := time.Now()
@@ -329,6 +342,9 @@ func TestB3PushdownBenchmark(t *testing.T) {
 			inst.m.TotalMS = time.Since(start).Seconds() * 1000
 			if resp.Returned != 1 || resp.Items[0].Path != "goal.md" {
 				t.Fatalf("unexpected direct +ask result: %+v", resp)
+			}
+			if inst.m.ViewDocsLoaded != 1 || inst.m.ViewChunksLoaded != 1 || inst.m.DependenciesCount != 1 {
+				t.Fatalf("direct +ask single file must not materialize full-KB chunks: %+v", inst.m)
 			}
 			inst.m.Returned = resp.Returned
 			inst.m.TotalValue = resp.Total.Value
@@ -772,6 +788,9 @@ func TestB3PushdownBenchmark(t *testing.T) {
 			if resp.Returned != 1 || resp.Items[0].Path != "goal.md" {
 				t.Fatalf("unexpected multichunk small +ask result: %+v", resp)
 			}
+			if inst.m.ViewDocsLoaded != 1 || inst.m.ViewChunksLoaded != 1 {
+				t.Fatalf("direct +ask on small goal.md must not materialize 200-chunk long_manual.md: %+v", inst.m)
+			}
 			inst.m.Returned = resp.Returned
 			inst.m.TotalValue = resp.Total.Value
 			return inst.m
@@ -891,4 +910,122 @@ func TestB3EndToEndPushdownAndWithdrawalInvariants(t *testing.T) {
 	}
 	_, err = e.Run(ctx, "files.read", core.Request{Kbs: []string{"demo"}, Ref: zeroDir.SummaryRef}, "tester")
 	code(t, err, "REF_WITHDRAWN")
+
+	// 3. Direct +ask end-to-end single-file pushdown: materializes 1 doc/1 chunk,
+	// writes 1 dep, preserves known-field vs unknown-field validation across full KB,
+	// and preserves B2 per-KB execution recording.
+	pub(t, s, "target/only_field_elsewhere.md", "---\nonly_elsewhere: yes\n---\n# Elsewhere\nSHARED_KEY\n")
+	off := false
+	inst.reset()
+	askRes := run(t, e, "+ask", core.Request{
+		Q:        "SHARED_KEY",
+		Filters:  []core.Filter{{Field: "path", Op: "eq", Value: "target/a.md"}},
+		Limit:    1,
+		Semantic: &off,
+	})
+	if askRes.Returned != 1 || askRes.Items[0].Path != "target/a.md" {
+		t.Fatalf("direct +ask single-file pushdown failed: %+v", askRes)
+	}
+	if inst.m.ViewDocsLoaded != 1 || inst.m.ViewChunksLoaded != 1 || inst.m.DependenciesCount != 1 {
+		t.Fatalf("direct +ask single-file must materialize 1 doc/1 chunk and 1 dep: %+v", inst.m)
+	}
+	if _, ok := askRes.Strategy["by_kb"]; !ok {
+		t.Fatalf("expected B2 strategy.by_kb to remain populated: %+v", askRes.Strategy)
+	}
+
+	// Known field present on another file (not target/a.md) -> 0 hits (NOT FILTER_UNSUPPORTED).
+	inst.reset()
+	zeroKnown := run(t, e, "+ask", core.Request{
+		Q: "SHARED_KEY",
+		Filters: []core.Filter{
+			{Field: "path", Op: "eq", Value: "target/a.md"},
+			{Field: "fields.only_elsewhere", Op: "eq", Value: "yes"},
+		},
+		Semantic: &off,
+	})
+	if zeroKnown.Returned != 0 || inst.m.ViewDocsLoaded != 0 {
+		t.Fatalf("expected 0 hits / 0 loaded docs for known field absent on target/a.md: resp=%+v stats=%+v", zeroKnown, inst.m)
+	}
+
+	// Truly unknown field combined with single-file filter -> FILTER_UNSUPPORTED.
+	_, err = e.Run(ctx, "+ask", core.Request{
+		Kbs: []string{"demo"},
+		Q:   "SHARED_KEY",
+		Filters: []core.Filter{
+			{Field: "path", Op: "eq", Value: "target/a.md"},
+			{Field: "fields.truly_unknown_b3", Op: "eq", Value: "x"},
+		},
+		Semantic: &off,
+	}, "tester")
+	code(t, err, "FILTER_UNSUPPORTED")
+
+	// 4. Filtered-to-zero exact query inside a saved within handle MUST preserve
+	// upstream handle dependencies so withdrawing a handle member blocks derived Knowledge!
+	pub(t, s, "within_scope/x.md", "---\nstatus: open\n---\n# X\nWITHIN_ZERO_TEST\n")
+	treeH := run(t, e, "files.tree", core.Request{
+		Filters:   []core.Filter{{Field: "path", Op: "prefix", Value: "within_scope"}},
+		SaveScope: "required",
+	})
+	inst.reset()
+	zeroWithin := run(t, e, "files.tree", core.Request{
+		Within:  treeH.Handle,
+		Filters: []core.Filter{{Field: "fields.status", Op: "eq", Value: "closed"}},
+	})
+	if zeroWithin.Total.Value == nil || *zeroWithin.Total.Value != 0 || !zeroWithin.Total.CalculationComplete {
+		t.Fatalf("expected exact 0 in filtered within tree: %+v", zeroWithin.Total)
+	}
+	if inst.m.ViewDocsLoaded != 0 || inst.m.DependenciesCount != 1 {
+		t.Fatalf("filtered-to-zero within tree must load 0 query_documents yet retain 1 upstream handle dep: %+v", inst.m)
+	}
+	kWithinZero, err := s.SaveKnowledge(actor, store.Knowledge{
+		KB:    "demo",
+		Title: "Zero closed in within_scope",
+		Body:  "Confirmed 0 closed files inside saved handle.",
+		Refs:  []string{zeroWithin.SummaryRef},
+	})
+	must(t, err)
+	j2 := claim(t, s, "publish", map[string]any{"id": kWithinZero.ID, "revision": kWithinZero.Draft})
+	pubRes2, err := b.RunPublish(ctx, j2)
+	must(t, err)
+	must(t, s.Finish(ctx, j2, pubRes2, nil))
+	must(t, s.Withdraw(ctx, "demo", "within_scope/x.md"))
+	gotKW, err := s.Knowledge(ctx, kWithinZero.ID, "")
+	must(t, err)
+	if gotKW.State != "blocked" {
+		t.Fatalf("withdrawing upstream within handle member must block filtered-to-zero derived knowledge: %+v", gotKW)
+	}
+	_, err = e.Run(ctx, "files.read", core.Request{Kbs: []string{"demo"}, Ref: zeroWithin.SummaryRef}, "tester")
+	code(t, err, "REF_WITHDRAWN")
+}
+
+// supersetFilteredStore simulates a FilteredCompactReader that does NOT push down all
+// predicates (returns unfiltered QueryView) to prove Engine.Run still evaluates every
+// non-pushed-down predicate before candidate truncation (A1/R01).
+type supersetFilteredStore struct{ *store.Store }
+
+func (s supersetFilteredStore) QueryViewFiltered(ctx context.Context, kbs []string, refs []core.Ref, _ []core.Filter, withWiki bool) (core.View, error) {
+	return s.Store.QueryView(ctx, kbs, refs, withWiki)
+}
+
+func TestB3NonPushedDownPredicateStillExecutesBeforeTruncation(t *testing.T) {
+	s, _ := setup(t)
+	var noise strings.Builder
+	noise.WriteString("---\nkind_tag: distractor\n---\n# Noise\n")
+	for i := 0; i < 501; i++ {
+		fmt.Fprintf(&noise, "## N%03d\npump42 pump42 pump42 pump42 pump42\n", i)
+	}
+	pub(t, s, "noise.md", noise.String())
+	pub(t, s, "goal.md", "---\nkind_tag: target\n---\n# Goal\npump42 "+strings.Repeat("ordinary ", 55)+"\n")
+
+	off := false
+	eng := &core.Engine{Repo: supersetFilteredStore{s}, Mode: "server"}
+	resp := run(t, eng, "+ask", core.Request{
+		Q:        "pump42",
+		Filters:  []core.Filter{{Field: "fields.kind_tag", Op: "eq", Value: "target"}},
+		Limit:    1,
+		Semantic: &off,
+	})
+	if resp.Returned != 1 || resp.Items[0].Path != "goal.md" {
+		t.Fatalf("non-pushed-down predicate failed before truncation: %+v", resp)
+	}
 }

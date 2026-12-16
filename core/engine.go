@@ -169,10 +169,17 @@ func (e *Engine) Run(ctx context.Context, action string, q Request, owner string
 	var view View
 	var err error
 	qr, _ := e.Repo.(CompactReader)
+	fqr, hasFilteredCompact := e.Repo.(FilteredCompactReader)
 	canCompact := plan.CanCompact
+	filtersPreValidated := false
 	if q.Within == "" {
 		if canCompact {
-			view, err = qr.QueryView(ctx, q.Kbs, nil, action == "+context")
+			if hasFilteredCompact && len(q.Filters) > 0 {
+				view, err = fqr.QueryViewFiltered(ctx, q.Kbs, nil, q.Filters, action == "+context")
+				filtersPreValidated = true
+			} else {
+				view, err = qr.QueryView(ctx, q.Kbs, nil, action == "+context")
+			}
 		} else {
 			view, err = e.Repo.Snapshot(ctx, q.Kbs)
 		}
@@ -184,6 +191,7 @@ func (e *Engine) Run(ctx context.Context, action string, q Request, owner string
 	allowed := map[string]bool{}
 	basis := "corpus"
 	withinWholeFiles := false
+	var withinRefs []Ref
 	if q.Within != "" {
 		c, er := e.load(ctx, q.Within, "handle", owner, q.Kbs)
 		if er != nil {
@@ -195,12 +203,18 @@ func (e *Engine) Run(ctx context.Context, action string, q Request, owner string
 		}
 		withinWholeFiles = scopeIsWholeFiles(h)
 		if len(h.Refs) > 0 {
+			withinRefs = h.Refs
 			ir, ok := e.Repo.(IndexedReader)
 			if !ok {
 				return resp, Err("CAPABILITY_UNAVAILABLE", "saved scope requires indexed reader", 422)
 			}
 			if canCompact {
-				h.View, er = qr.QueryView(ctx, q.Kbs, h.Refs, action == "+context")
+				if hasFilteredCompact && len(q.Filters) > 0 {
+					h.View, er = fqr.QueryViewFiltered(ctx, q.Kbs, h.Refs, q.Filters, action == "+context")
+					filtersPreValidated = true
+				} else {
+					h.View, er = qr.QueryView(ctx, q.Kbs, h.Refs, action == "+context")
+				}
 			} else {
 				h.View, er = ir.ViewFromReferences(ctx, h.Refs)
 			}
@@ -267,16 +281,19 @@ func (e *Engine) Run(ctx context.Context, action string, q Request, owner string
 		}
 	}
 	// Reject unknown registered fields rather than returning a misleading empty result.
-	for _, f := range q.Filters {
-		if strings.HasPrefix(f.Field, "fields.") {
-			found := false
-			for _, d := range view.Documents {
-				if _, ok := d.Fields[strings.TrimPrefix(f.Field, "fields.")]; ok {
-					found = true
+	// FilteredCompactReader already validates unknown fields against the full KB/refs scope.
+	if !filtersPreValidated {
+		for _, f := range q.Filters {
+			if strings.HasPrefix(f.Field, "fields.") {
+				found := false
+				for _, d := range view.Documents {
+					if _, ok := d.Fields[strings.TrimPrefix(f.Field, "fields.")]; ok {
+						found = true
+					}
 				}
-			}
-			if !found {
-				return resp, Err("FILTER_UNSUPPORTED", "unknown field: "+f.Field, 422)
+				if !found {
+					return resp, Err("FILTER_UNSUPPORTED", "unknown field: "+f.Field, 422)
+				}
 			}
 		}
 	}
@@ -868,6 +885,18 @@ func (e *Engine) Run(ctx context.Context, action string, q Request, owner string
 	deps := []Ref{}
 	for _, d := range view.Documents {
 		deps = append(deps, Ref{Origin: view.Origin, KB: d.KB, Path: d.Path, Edition: d.Edition, FileHash: d.FileHash})
+	}
+	// When a filtered query on a pinned scope yields an exact zero-document view,
+	// retain the pinned file editions so archived zero-match claims remain tied to
+	// withdrawal invalidation of their upstream scope (A2c/T04).
+	if len(deps) == 0 && len(withinRefs) > 0 && complete {
+		seenDep := map[string]bool{}
+		for _, r := range withinRefs {
+			if !seenDep[r.Edition] {
+				seenDep[r.Edition] = true
+				deps = append(deps, Ref{Origin: r.Origin, KB: r.KB, Path: r.Path, Edition: r.Edition, FileHash: r.FileHash})
+			}
+		}
 	}
 	if view.Compact {
 		for i := range items {
