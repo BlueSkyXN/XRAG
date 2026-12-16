@@ -1031,5 +1031,137 @@ class C2ContextReadbackTest(unittest.TestCase):
         self.assertEqual(1, s_f2['c1_c2_ask_lexical']['c2']['newly_gained_targets'])
 
 
+class C3BoundedSchedulerRouteTest(unittest.TestCase):
+    def test_c3_routes_opt_in_and_text_routes_untouched(self):
+        seen_calls = []
+
+        def handler(tool: str, args: dict):
+            seen_calls.append((tool, dict(args)))
+            if tool == 'ask' and args.get('schedule'):
+                if args.get('semantic') is False:
+                    return {
+                        'items': [
+                            {'path': 'manual/cases/log-gap.md', 'text': '## 现象\n后台看不到新的运行记录', 'kind': 'chunk', 'line_start': 6, 'line_end': 8},
+                            {'path': 'manual/cases/log-gap.md', 'text': '## 原因\n写入队列被长期占满，后续条目全部被丢弃。', 'kind': 'chunk', 'line_start': 9, 'line_end': 11},
+                        ],
+                        'returned': 2,
+                        'total': {'value': None, 'unit': 'chunks', 'accuracy': 'unknown', 'calculation_complete': False, 'scope': 'candidate'},
+                        'coverage': {'execution_partial': False},
+                        'strategy': {
+                            'schedule': {
+                                'enabled': True,
+                                'mode': 'bounded_v1',
+                                'max_follow_up_steps': 1,
+                                'steps_executed': 1,
+                                'follow_up_action': 'context_readback',
+                                'trigger': 'causal_query_on_phenomenon_hit',
+                                'stop_reason': 'completed',
+                                'stop_detail': 'same_version_window_lines=2..12',
+                                'fallback_to_baseline': False,
+                                'calls_used': 1,
+                                'extra_chars_used': 87,
+                                'model_calls_used': 0,
+                                'disabled_model_routes': ['semantic:explicit_off', 'rerank:not_requested'],
+                                'baseline_candidates': 1,
+                                'final_candidates': 2,
+                                'added_candidates': 1,
+                                'promoted_candidates': 0,
+                                'readback': {'path': 'manual/cases/log-gap.md', 'edition_id': 'ed_1', 'freshness': 'current', 'line_start': 2, 'line_end': 12, 'extra_chars': 87, 'added_chunk_id': 'ch_2'},
+                            },
+                        },
+                        'trace': [
+                            {'stage': 'keyword', 'count': 1, 'status': 'executed'},
+                            {'stage': 'schedule_decision', 'count': 1, 'status': 'executed', 'reason': 'completed'},
+                            {'stage': 'schedule_followup', 'count': 2, 'status': 'executed', 'reason': 'completed'},
+                        ],
+                    }, False
+                return {
+                    'items': [
+                        {'path': 'manual/cases/log-gap.md', 'text': '## 现象\n后台看不到新的运行记录', 'kind': 'chunk', 'line_start': 6, 'line_end': 8},
+                    ],
+                    'returned': 1,
+                    'total': {'value': None, 'unit': 'chunks', 'accuracy': 'unknown', 'calculation_complete': False, 'scope': 'candidate'},
+                    'coverage': {'execution_partial': False},
+                    'strategy': {
+                        'schedule': {
+                            'enabled': True,
+                            'mode': 'bounded_v1',
+                            'max_follow_up_steps': 1,
+                            'steps_executed': 0,
+                            'follow_up_action': 'context_readback',
+                            'stop_reason': 'ambiguous',
+                            'stop_detail': 'cross_route_file_disagreement',
+                            'fallback_to_baseline': True,
+                            'calls_used': 0,
+                            'extra_chars_used': 0,
+                            'model_calls_used': 0,
+                            'baseline_candidates': 1,
+                            'final_candidates': 1,
+                            'added_candidates': 0,
+                        },
+                    },
+                    'trace': [{'stage': 'schedule_decision', 'count': 1, 'status': 'skipped', 'reason': 'ambiguous'}],
+                }, False
+            return {
+                'items': [{'path': 'manual/cases/log-gap.md', 'text': '## 现象\n后台看不到新的运行记录', 'kind': 'chunk', 'line_start': 6, 'line_end': 8}],
+                'returned': 1,
+                'total': {'value': None, 'unit': 'chunks', 'accuracy': 'unknown', 'calculation_complete': False, 'scope': 'candidate'},
+                'coverage': {'execution_partial': False},
+                'strategy': {'name': '+ask'},
+            }, False
+
+        mcp = _FakeMCP(['search_keyword', 'search_semantic', 'ask'], handler)
+        runner = r.Runner('server', mcp, _FakeModels(), 'manual/', kbs=['demo'], semantic=True)
+        case = BY_ID['fuzzy-02']
+
+        # Default text_routes MUST NOT pass schedule=True and MUST NOT emit c3_* routes.
+        base_routes = runner.text_routes(case)
+        self.assertNotIn('c3_ask', base_routes)
+        self.assertNotIn('c3_ask_lexical', base_routes)
+        for tool, args in seen_calls:
+            self.assertNotIn('schedule', args, f'default route {tool} must not send schedule param')
+
+        # Opt-in c3_routes calls ask with schedule=True, trace=True (and semantic=False for c3_ask_lexical).
+        c3_routes = runner.c3_routes(case)
+        self.assertEqual({'c3_ask', 'c3_ask_lexical'}, set(c3_routes))
+        scored = r.score_case(case, {**base_routes, **c3_routes}, 'manual/')
+        self.assertFalse(scored['ask_lexical']['hit'])
+        self.assertTrue(scored['c3_ask_lexical']['hit'])
+        self.assertTrue(scored['c3_ask_lexical']['all_hit'])
+        self.assertEqual('completed', scored['c3_ask_lexical']['c3']['stop_reason'])
+        self.assertEqual('context_readback', scored['c3_ask_lexical']['c3']['follow_up_action'])
+        self.assertEqual(0, scored['c3_ask_lexical']['c3']['model_calls_used'])
+        self.assertEqual(87, scored['c3_ask_lexical']['c3']['extra_chars_used'])
+        self.assertEqual(['keyword', 'schedule_decision', 'schedule_followup'], scored['c3_ask_lexical']['c3']['trace_stages'])
+        self.assertEqual('ambiguous', scored['c3_ask']['c3']['stop_reason'])
+        self.assertTrue(scored['c3_ask']['c3']['fallback_to_baseline'])
+
+    def test_c3_count_route_preserves_unknown_candidate_contract(self):
+        def handler(tool: str, args: dict):
+            self.assertEqual('ask', tool)
+            self.assertTrue(args.get('schedule'))
+            return {
+                'items': [],
+                'returned': 0,
+                'total': {'value': None, 'unit': 'chunks', 'accuracy': 'unknown', 'calculation_complete': False, 'scope': 'candidate'},
+                'coverage': {'execution_partial': False},
+                'strategy': {'schedule': {'enabled': True, 'mode': 'bounded_v1', 'stop_reason': 'no_new_evidence', 'fallback_to_baseline': True}},
+            }, False
+
+        mcp = _FakeMCP(['ask'], handler)
+        runner = r.Runner('server', mcp, _FakeModels(), 'manual/', kbs=['demo'], semantic=False)
+        case = BY_ID['count-01']
+        c3_cnt = runner.c3_count_routes(case)
+        scored = r.score_case(case, c3_cnt, 'manual/')['c3_ask_total']
+        self.assertFalse(scored['count_ok'])
+        self.assertIsNone(scored['answer'])
+        self.assertEqual('unknown', scored['accuracy'])
+        self.assertEqual('no_new_evidence', scored['c3']['stop_reason'])
+
+    def test_extract_c3_meta_none_when_schedule_absent(self):
+        self.assertIsNone(r.extract_c3_meta({'name': '+ask'}, []))
+        self.assertIsNone(r.extract_c3_meta(None, None))
+
+
 if __name__ == '__main__':
     unittest.main()

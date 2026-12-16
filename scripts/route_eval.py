@@ -1053,6 +1053,47 @@ def score_c2_readback(route: dict, expected: list[dict], prefix: str, k: int = K
     }
 
 
+def extract_c3_meta(strategy: dict | None, trace: list | None = None) -> dict | None:
+    """提取 C3 有界调度在 strategy.schedule 与 trace 中记录的触发、成本与停止原因。"""
+    sched = (strategy or {}).get('schedule')
+    if not isinstance(sched, dict):
+        return None
+    stages = [st.get('stage') for st in (trace or []) if isinstance(st, dict) and st.get('stage')]
+    rb = sched.get('readback') if isinstance(sched.get('readback'), dict) else None
+    return {
+        'enabled': bool(sched.get('enabled')),
+        'mode': sched.get('mode'),
+        'max_follow_up_steps': sched.get('max_follow_up_steps', 0),
+        'steps_executed': sched.get('steps_executed', 0),
+        'follow_up_action': sched.get('follow_up_action') or 'none',
+        'trigger': sched.get('trigger') or '',
+        'stop_reason': sched.get('stop_reason') or '',
+        'stop_detail': sched.get('stop_detail') or '',
+        'fallback_to_baseline': bool(sched.get('fallback_to_baseline')),
+        'calls_used': sched.get('calls_used', 0),
+        'extra_chars_used': sched.get('extra_chars_used', 0),
+        'model_calls_used': sched.get('model_calls_used', 0),
+        'disabled_model_routes': list(sched.get('disabled_model_routes') or []),
+        'baseline_candidates': sched.get('baseline_candidates', 0),
+        'final_candidates': sched.get('final_candidates', 0),
+        'added_candidates': sched.get('added_candidates', 0),
+        'promoted_candidates': sched.get('promoted_candidates', 0),
+        'code_variant_target': sched.get('code_variant_target') or '',
+        'code_variant_mode': sched.get('code_variant_mode') or '',
+        'readback': {
+            'path': rb.get('path'),
+            'edition_id': rb.get('edition_id'),
+            'freshness': rb.get('freshness'),
+            'line_start': rb.get('line_start'),
+            'line_end': rb.get('line_end'),
+            'extra_chars': rb.get('extra_chars', 0),
+            'added_chunk_id': rb.get('added_chunk_id'),
+        } if rb else None,
+        'next_step': sched.get('next_step') or '',
+        'trace_stages': stages,
+    }
+
+
 # ---------- route execution ----------
 
 class Runner:
@@ -1113,6 +1154,10 @@ class Runner:
                 coverage=b.get('coverage'),
                 notes=b.get('notes'),
             )
+            if args.get('schedule'):
+                c3_meta = extract_c3_meta(b.get('strategy'), b.get('trace'))
+                if c3_meta is not None:
+                    out['c3_meta'] = c3_meta
         return out
 
     def text_routes(self, case: dict) -> dict:
@@ -1668,6 +1713,27 @@ class Runner:
                 )
         return out
 
+    def c3_routes(self, case: dict) -> dict:
+        """C3 有界调度实验路线（--enable-c3 显式开启，在 text_routes 之外单列）。"""
+        if 'ask' not in self.tools:
+            return {}
+        q = case['question']
+        routes = {
+            'c3_ask': self.search('ask', {'q': q, 'schedule': True, 'trace': True}),
+        }
+        if self.semantic:
+            routes['c3_ask_lexical'] = self.search('ask', {'q': q, 'semantic': False, 'schedule': True, 'trace': True})
+        return routes
+
+    def c3_count_routes(self, case: dict) -> dict:
+        """核验 C3 在统计题上仍严格守住 +ask 的候选/未知总数契约。"""
+        if 'ask' not in self.tools:
+            return {}
+        a = self.search('ask', {'q': case['question'], 'schedule': True, 'trace': True})
+        return {
+            'c3_ask_total': {**a, 'answer': (a.get('total') or {}).get('value'), 'unit': (a.get('total') or {}).get('unit')},
+        }
+
 
 def score_case(case: dict, routes: dict, prefix: str) -> dict:
     t = case['type']
@@ -1725,11 +1791,13 @@ def score_case(case: dict, routes: dict, prefix: str) -> dict:
             s.update(score_count(r, case['expected_count']))
         if r.get('c1_meta') is not None:
             s['c1'] = dict(r['c1_meta'])
+        if r.get('c3_meta') is not None:
+            s['c3'] = dict(r['c3_meta'])
         scores[name] = s
     return scores
 
 
-def run_mode(mode: str, runner: Runner, suite: dict, apply_change, prefix: str, *, enable_c1: bool = False, enable_c2: bool = False, context_lines: int = C2_DEFAULT_CONTEXT_LINES) -> dict:
+def run_mode(mode: str, runner: Runner, suite: dict, apply_change, prefix: str, *, enable_c1: bool = False, enable_c2: bool = False, enable_c3: bool = False, context_lines: int = C2_DEFAULT_CONTEXT_LINES) -> dict:
     change = suite['version_change']
     before = runner.search('search_keyword', {'q': change['keyword']})
     old_ref = before['items'][0]['ref'] if before.get('items') else None
@@ -1741,6 +1809,8 @@ def run_mode(mode: str, runner: Runner, suite: dict, apply_change, prefix: str, 
         plan, routes = case.get('plan', {}), {}
         if case['type'] == 'count':
             routes = runner.count_routes(case)
+            if enable_c3:
+                routes.update(runner.c3_count_routes(case))
         else:
             routes = runner.text_routes(case)
             if plan.get('filters'):
@@ -1751,6 +1821,8 @@ def run_mode(mode: str, runner: Runner, suite: dict, apply_change, prefix: str, 
                 routes.update(runner.c1_routes(case, routes))
             if enable_c2:
                 routes.update(runner.c2_routes(case, routes, context_lines=context_lines, include_c1_combined=enable_c1))
+            if enable_c3:
+                routes.update(runner.c3_routes(case))
         cases.append({'id': case['id'], 'type': case['type'], 'routes': score_case(case, routes, prefix)})
     apply_change()
     for case in [c for c in suite['cases'] if c['type'] == 'version']:
@@ -2114,6 +2186,7 @@ def main() -> int:
     parser.add_argument('--diff-out', type=Path, help='逐题差异表 Markdown 输出路径（默认打印到 stdout）')
     parser.add_argument('--enable-c1', action='store_true', help='启用 C1 编号变体实验路线（默认关闭，不改变原有默认路线）')
     parser.add_argument('--enable-c2', action='store_true', help='启用 C2 上下文 ±N 行补读实验路线（默认关闭，在 text_routes 之外单列）')
+    parser.add_argument('--enable-c3', action='store_true', help='启用 C3 有界调度实验路线（默认关闭，显式传 schedule=true 且不改变默认路线）')
     parser.add_argument('--c2-context-lines', type=int, default=C2_DEFAULT_CONTEXT_LINES, help='C2 补读上下文行数（默认 4）')
     args = parser.parse_args()
     suite = json.loads(SUITE.read_text(encoding='utf-8'))
@@ -2145,6 +2218,8 @@ def main() -> int:
             if args.enable_c2:
                 exp_meta['c2'] = True
                 exp_meta['c2_context_lines'] = args.c2_context_lines
+            if args.enable_c3:
+                exp_meta['c3'] = True
             report = {
                 'suite': {'name': suite['name'], 'revision': suite['revision'], 'cases': len(suite['cases'])},
                 'scorer': scorer_metadata(suite['revision']),
@@ -2196,7 +2271,7 @@ def main() -> int:
                     raise RuntimeError(f'rebuild: {job}')
 
             runner = Runner('server', HttpMCP(url, key), models, 'manual/', kbs=[suite['kb']], rerank=True, graph=True)
-            result = run_mode('server', runner, suite, server_change, 'manual/', enable_c1=args.enable_c1, enable_c2=args.enable_c2, context_lines=args.c2_context_lines)
+            result = run_mode('server', runner, suite, server_change, 'manual/', enable_c1=args.enable_c1, enable_c2=args.enable_c2, enable_c3=args.enable_c3, context_lines=args.c2_context_lines)
             result['checks'] = server_checks(runner, suite['kb'])
             result['build_model_calls'] = build_calls
             result['summary'] = summarize(result['cases'])
@@ -2210,7 +2285,7 @@ def main() -> int:
                     raise RuntimeError(f'rebuild plain: {job}')
 
             runner = Runner('server_lexical', HttpMCP(url, key), models, 'manual/', kbs=['plain'], semantic=False, graph=True)
-            result = run_mode('server_lexical', runner, suite, plain_change, 'manual/', enable_c1=args.enable_c1, enable_c2=args.enable_c2, context_lines=args.c2_context_lines)
+            result = run_mode('server_lexical', runner, suite, plain_change, 'manual/', enable_c1=args.enable_c1, enable_c2=args.enable_c2, enable_c3=args.enable_c3, context_lines=args.c2_context_lines)
             result['note'] = '同一语料、未配置 embedding 和重排的知识库，用来单独看语义融合对 ask 的影响。'
             result['summary'] = summarize(result['cases'])
             report['modes']['server_lexical'] = result
@@ -2226,7 +2301,7 @@ def main() -> int:
             stdio = StdioMCP([str(bins / 'xrag'), '--config', str(tmp / 'client-local.json'), 'mcp', '--local', str(local), '--kb', suite['kb']])
             try:
                 runner = Runner('local', stdio, models, '')
-                result = run_mode('local', runner, suite, local_change, '', enable_c1=args.enable_c1, enable_c2=args.enable_c2, context_lines=args.c2_context_lines)
+                result = run_mode('local', runner, suite, local_change, '', enable_c1=args.enable_c1, enable_c2=args.enable_c2, enable_c3=args.enable_c3, context_lines=args.c2_context_lines)
                 result['checks'] = local_checks(runner)
                 result['summary'] = summarize(result['cases'])
                 report['modes']['local'] = result
