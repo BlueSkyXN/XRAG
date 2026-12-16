@@ -412,7 +412,7 @@ func (r Runner) Run(ctx context.Context, task Task) (out Result, err error) {
 			return out, core.Err("RESULT_LIMIT", "single tool result exceeds investigation context budget", 422)
 		}
 		registerRefs(resp)
-		if (d.Action == "search.keyword" || d.Action == "files.grep") && resp.SummaryRef != "" && resp.Total.Value != nil {
+		if (d.Action == "search.keyword" || d.Action == "files.grep") && resp.SummaryRef != "" && isExactCompleteMetric(&resp.Total, resp.Coverage) {
 			m := resp.Total
 			addEvidence(resp.SummaryRef, "aggregate", map[string]any{"metric": m, "action": d.Action, "query": q, "coverage": resp.Coverage}, &m, resp.Coverage)
 		}
@@ -478,18 +478,48 @@ func RenderFindings(findings []Finding, evidence []Evidence) ([]Finding, error) 
 		for _, q := range f.Quantities {
 			e, ok := by[q.EvidenceID]
 			m := e.Metric
-			if !ok || !ids[q.EvidenceID] || q.Metric != "total" || q.Slot == "" || strings.ContainsAny(q.Slot, "{} ") || slots[q.Slot] || m == nil || m.Value == nil || m.Accuracy != "exact" || !m.CalculationComplete || e.Coverage.ExecutionPartial {
+			if !ok || !ids[q.EvidenceID] || q.Metric != "total" || q.Slot == "" || strings.ContainsAny(q.Slot, "{} ") || slots[q.Slot] || !isExactCompleteMetric(m, e.Coverage) {
 				return nil, core.Err("QUANTITY_UNSUPPORTED", "quantities must bind exact complete total metrics in cited evidence", 502)
 			}
 			slot := "{" + q.Slot + "}"
 			if !strings.Contains(f.Claim, slot) {
 				return nil, core.Err("QUANTITY_UNSUPPORTED", "quantity slot is absent from claim", 502)
 			}
-			f.Claim = strings.ReplaceAll(f.Claim, slot, fmt.Sprintf("%d %s", *m.Value, m.Unit))
+			f.Claim = strings.ReplaceAll(f.Claim, slot, formatQuantity(*m))
 			slots[q.Slot] = true
 		}
 		f.EvidenceRefs = core.Unique(refs)
 		out = append(out, f)
 	}
 	return out, nil
+}
+
+func isExactCompleteMetric(m *core.Metric, cov core.Coverage) bool {
+	if m == nil || m.Value == nil || m.Accuracy != "exact" || !m.CalculationComplete {
+		return false
+	}
+	if cov.ExecutionPartial || cov.Approximate {
+		return false
+	}
+	unit := strings.TrimSpace(m.Unit)
+	scope := strings.TrimSpace(m.Scope)
+	if unit == "" || scope == "" {
+		return false
+	}
+	if cov.ScopeBasis != "" && scope != cov.ScopeBasis {
+		return false
+	}
+	return true
+}
+
+func formatQuantity(m core.Metric) string {
+	base := fmt.Sprintf("%d %s", *m.Value, m.Unit)
+	switch m.Scope {
+	case "candidate":
+		return base + " (candidate scope)"
+	case "expanded":
+		return base + " (expanded scope)"
+	default:
+		return base
+	}
 }

@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"encoding/json"
+	"strings"
 	"time"
 	"github.com/BlueSkyXN/XRAG/core"
 	db "github.com/BlueSkyXN/XRAG/internal/sqlite"
@@ -88,10 +89,12 @@ func (s *Store) prepareEvidence(ctx context.Context, raw, kb string) (archivedEv
 		return a, e
 	}
 	if r.Index == -1 {
-		if frozen.Response.Total.Value == nil || !frozen.Response.Total.CalculationComplete || frozen.Response.Total.Accuracy != "exact" || frozen.Response.Coverage.ExecutionPartial {
+		m := frozen.Response.Total
+		cov := frozen.Response.Coverage
+		if m.Value == nil || !m.CalculationComplete || m.Accuracy != "exact" || cov.ExecutionPartial || cov.Approximate || strings.TrimSpace(m.Unit) == "" || strings.TrimSpace(m.Scope) == "" || (cov.ScopeBasis != "" && m.Scope != cov.ScopeBasis) {
 			return a, core.Err("INCOMPLETE_RESULT", "this result cannot support an exact aggregate claim", 422)
 		}
-		a.Data = map[string]any{"kind": "aggregate", "metric": frozen.Response.Total, "coverage": frozen.Response.Coverage, "request": frozen.Request, "query_id": frozen.Response.QueryID, "source_refs": frozen.Dependencies}
+		a.Data = map[string]any{"kind": "aggregate", "metric": m, "coverage": cov, "request": frozen.Request, "query_id": frozen.Response.QueryID, "source_refs": frozen.Dependencies}
 		for _, ref := range frozen.Dependencies {
 			if ref.KB != kb {
 				return a, core.Err("PERMISSION_DENIED", "cross-KB dependency", 403)

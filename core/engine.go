@@ -995,6 +995,7 @@ func (e *Engine) read(ctx context.Context, q Request, owner string, resp Respons
 				if found {
 					resp.Data = data
 					resp.Total = Count(1, "evidence", "archived result")
+					resp.Coverage = Coverage{Consistency: consistency(e.Mode), ScopeBasis: "enumerated"}
 					return resp, nil
 				}
 			}
@@ -1022,6 +1023,7 @@ func (e *Engine) read(ctx context.Context, q Request, owner string, resp Respons
 			if ref.Index == -1 {
 				resp.Data = map[string]any{"kind": "aggregate", "metric": d.Response.Total, "coverage": d.Response.Coverage, "result_id": ref.ResultID, "query_id": d.Response.QueryID}
 				resp.Total = Count(1, "metrics", "saved result")
+				resp.Coverage = Coverage{Consistency: consistency(e.Mode), ScopeBasis: "enumerated"}
 				return resp, nil
 			}
 			if ref.Index < 0 || ref.Index >= len(d.Items) {
@@ -1041,6 +1043,7 @@ func (e *Engine) read(ctx context.Context, q Request, owner string, resp Respons
 				resp.Data = it
 			}
 			resp.Total = Count(1, "results", "saved result")
+			resp.Coverage = Coverage{Consistency: consistency(e.Mode), ScopeBasis: "enumerated"}
 			return resp, nil
 		}
 	} else {
