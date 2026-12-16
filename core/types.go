@@ -81,9 +81,11 @@ type Request struct {
 	Trace           bool     `json:"trace,omitempty"`
 	Graph           *bool    `json:"graph,omitempty"`
 	Rerank          *bool    `json:"rerank,omitempty"`
-	External        *bool    `json:"external,omitempty"`
-	Semantic        *bool    `json:"semantic,omitempty"`
-	RequireComplete bool     `json:"require_complete,omitempty"`
+	External        *bool           `json:"external,omitempty"`
+	Semantic        *bool           `json:"semantic,omitempty"`
+	Schedule        *bool           `json:"schedule,omitempty"`
+	ScheduleBudget  *ScheduleBudget `json:"schedule_budget,omitempty"`
+	RequireComplete bool            `json:"require_complete,omitempty"`
 	Snippet         bool     `json:"snippet,omitempty"`
 	Path            string   `json:"path,omitempty"`
 	Ref             string   `json:"ref,omitempty"`

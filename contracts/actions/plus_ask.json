@@ -106,6 +106,51 @@
       "type": "integer",
       "minimum": 1,
       "maximum": 100
+    },
+    "schedule": {
+      "description": "实验性有界调度开关（默认 false）；设为 true 时仅根据请求与首轮已返回事实最多执行 1 次确定性补查（不调用未启用模型、不跨范围边界），并在 strategy.schedule 记录触发与停止原因。",
+      "type": "boolean"
+    },
+    "schedule_budget": {
+      "description": "schedule=true 时的可选预算与策略上限。",
+      "type": "object",
+      "properties": {
+        "max_steps": {
+          "description": "最多允许追加的动作步数（0 或 1，默认 1）。",
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 1
+        },
+        "max_calls": {
+          "description": "追加动作允许的底层读取/检索调用次数（默认 1）。",
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4
+        },
+        "max_chars": {
+          "description": "追加动作允许引入的额外字符预算（默认 1200）。",
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 20000
+        },
+        "max_model_calls": {
+          "description": "追加动作允许的模型调用次数（有界确定性调度固定上限为 0）。",
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 0
+        },
+        "context_lines": {
+          "description": "同版本上下文补读的上下扩展行数（默认 4，范围 1..20）。",
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 20
+        },
+        "allow_hyphen_variants": {
+          "description": "显式控制编号变体补查是否允许连字符等价；省略时仅在原写法零命中时启用以防同形异义编号误匹配。",
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": false
     }
   },
   "required": [

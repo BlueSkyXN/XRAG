@@ -48,7 +48,7 @@ type Config struct {
 
 func reorder(args []string) ([]string, []string) {
 	flags, rest := []string{}, []string{}
-	bools := map[string]bool{"--wait": true, "--trace": true, "--graph": true, "--rerank": true, "--dry-run": true, "--confirm": true}
+	bools := map[string]bool{"--wait": true, "--trace": true, "--graph": true, "--rerank": true, "--schedule": true, "--dry-run": true, "--confirm": true}
 	for i := 0; i < len(args); i++ {
 		a := args[i]
 		if strings.HasPrefix(a, "--") {
@@ -257,6 +257,7 @@ func Main(args []string, out, errout io.Writer) error {
 	trace := f.Bool("trace", false, "actual trace")
 	graph := f.Bool("graph", false, "include graph in ask")
 	rerank := f.Bool("rerank", false, "enable reranker")
+	schedule := f.Bool("schedule", false, "enable bounded follow-up scheduling in ask (opt-in, default false)")
 	dry := f.Bool("dry-run", false, "explain without execution")
 	format := f.String("format", "json", "json|table")
 	output := f.String("out", "", "write JSON or downloaded file to a NEW path")
@@ -518,6 +519,7 @@ func Main(args []string, out, errout io.Writer) error {
 		set("trace", *trace, "trace")
 		set("graph", *graph, "graph")
 		set("rerank", *rerank, "rerank")
+		set("schedule", *schedule, "schedule")
 		set("save_scope", *saveScope, "save-scope")
 		set("within", *within, "within")
 		set("path", *path, "path")

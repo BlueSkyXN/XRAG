@@ -481,6 +481,15 @@ func (e *Engine) Run(ctx context.Context, action string, q Request, owner string
 			trace = append(trace, Step{Stage: "keyword", Count: len(items), IDs: itemIDs(items, 30), Status: ExecStatusExecuted})
 			if action == "+ask" {
 				complete = false
+				var rawLexScores map[string]float64
+				if plan.Schedule.Enabled && len(items) > 0 {
+					rawLexScores = make(map[string]float64, len(items))
+					for _, it := range items {
+						if it.ChunkID != "" {
+							rawLexScores[it.ChunkID] = it.Score
+						}
+					}
+				}
 				if view.Compact && plan.LexicalWindow > 0 && len(items) > plan.LexicalWindow {
 					items = items[:plan.LexicalWindow]
 					trace = append(trace, Step{Stage: "keyword_candidate_window", Count: len(items), Note: fmt.Sprintf("hybrid retrieval uses at most %d lexical candidates; not an exhaustive result", plan.LexicalWindow)})
@@ -648,6 +657,37 @@ func (e *Engine) Run(ctx context.Context, action string, q Request, owner string
 				kept, removed := ApplyPerFile(items, plan.PerFile)
 				trace = append(trace, Step{Stage: "per_file", Count: len(kept), Note: fmt.Sprintf("removed %d candidates by per-file limit", removed), IDs: itemIDs(kept, 100), Status: ExecStatusExecuted})
 				items = kept
+				if plan.Schedule.Enabled {
+					schedItems, schedReport, schedSteps, schedNote := e.runBoundedSchedule(ctx, scheduleInput{
+						Plan:             plan,
+						Request:          q,
+						View:             view,
+						Chunks:           chunks,
+						WithinWholeFiles: withinWholeFiles,
+						BaselineItems:    items,
+						RawLexScores:     rawLexScores,
+						RankedRoutes:     len(routes),
+						SemExecuted:      semExecuted,
+					})
+					items = schedItems
+					resp.Strategy["schedule"] = schedReport
+					trace = append(trace, schedSteps...)
+					if schedNote != "" {
+						resp.Notes = append(resp.Notes, schedNote)
+					}
+					schedStatus := ExecStatusSkipped
+					if schedReport.StepsExecuted > 0 {
+						schedStatus = ExecStatusExecuted
+					}
+					for _, kb := range Unique(q.Kbs) {
+						obs.RecordRoute(kb, RouteExecution{
+							Route:  "schedule",
+							Status: schedStatus,
+							Reason: schedReport.StopReason,
+							Count:  IntPtr(schedReport.AddedCandidates),
+						})
+					}
+				}
 			}
 		}
 	case "graph.entity", "graph.neighbors", "graph.path", "graph.chunks", "+context":

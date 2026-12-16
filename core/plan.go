@@ -96,6 +96,7 @@ type QueryPlan struct {
 	Graph           RouteDecision
 	External        RouteDecision
 	Rerank          RouteDecision
+	Schedule        RouteDecision
 	RequireComplete bool
 	SaveScope       string
 }
@@ -152,11 +153,15 @@ func PlanQuery(action string, q Request, caps PlanCapabilities, capacity int) (Q
 	if q.Limit < 1 || q.Limit > MaxLimit || q.MaxChars < 1 || q.MaxChars > MaxMaxChars || q.MaxHops > 5 || q.MaxExpansions > 100000 || q.Offset < 0 || q.Length < 0 || q.PerFile < 0 {
 		return QueryPlan{}, Err("INVALID_ARGUMENT", "limit or range outside allowed bounds", 400)
 	}
+	if err := ValidateScheduleBudget(q.ScheduleBudget); err != nil {
+		return QueryPlan{}, err
+	}
 
 	semSwitch := ResolveSwitch(q.Semantic)
 	graphSwitch := ResolveSwitch(q.Graph)
 	rerankSwitch := ResolveSwitch(q.Rerank)
 	externalSwitch := ResolveSwitch(q.External)
+	scheduleSwitch := ResolveSwitch(q.Schedule)
 
 	if graphSwitch == SwitchOn && (caps.Mode == "local" || (caps.Mode == "direct" && !caps.HasGraph)) {
 		return QueryPlan{}, Err("CAPABILITY_UNAVAILABLE", "selected mode has no graph reader", 422)
@@ -194,6 +199,7 @@ func PlanQuery(action string, q Request, caps PlanCapabilities, capacity int) (Q
 		Graph:           RouteDecision{Switch: graphSwitch, Reason: "not_applicable"},
 		External:        RouteDecision{Switch: externalSwitch, Reason: "not_applicable"},
 		Rerank:          RouteDecision{Switch: rerankSwitch, Reason: "not_applicable"},
+		Schedule:        RouteDecision{Switch: scheduleSwitch, Reason: "not_applicable"},
 	}
 
 	switch action {
@@ -255,6 +261,15 @@ func PlanQuery(action string, q Request, caps PlanCapabilities, capacity int) (Q
 			plan.Rerank = RouteDecision{Enabled: false, Switch: SwitchOmitted, Reason: "not_requested"}
 		}
 
+		// Bounded scheduling (C3) is explicitly opt-in (default OFF per PRD D5).
+		if scheduleSwitch == SwitchOn {
+			plan.Schedule = RouteDecision{Enabled: true, Switch: SwitchOn, Reason: "explicit_on"}
+		} else if scheduleSwitch == SwitchOff {
+			plan.Schedule = RouteDecision{Enabled: false, Switch: SwitchOff, Reason: "explicit_off"}
+		} else {
+			plan.Schedule = RouteDecision{Enabled: false, Switch: SwitchOmitted, Reason: "default_off"}
+		}
+
 		if canCompact {
 			plan.LexicalWindow = DefaultAskCandidateWindow
 			if plan.Rerank.Enabled {
@@ -303,7 +318,7 @@ func CanDirectNativeSelect(hasQdrant bool, action string, q Request) bool {
 	if action != "search.keyword" && action != "search.semantic" && action != "+ask" {
 		return false
 	}
-	if action == "+ask" && (ResolveSwitch(q.Graph) == SwitchOn || ResolveSwitch(q.External) == SwitchOn || ResolveSwitch(q.Rerank) == SwitchOn) {
+	if action == "+ask" && (ResolveSwitch(q.Graph) == SwitchOn || ResolveSwitch(q.External) == SwitchOn || ResolveSwitch(q.Rerank) == SwitchOn || ResolveSwitch(q.Schedule) == SwitchOn) {
 		return false
 	}
 	for _, f := range q.Filters {
@@ -359,6 +374,7 @@ func PlanDirectAsk(q Request, hasEmbed bool, capacity int) QueryPlan {
 		Graph:         RouteDecision{Enabled: false, Switch: ResolveSwitch(q.Graph), Reason: "not_requested"},
 		External:      RouteDecision{Enabled: false, Switch: ResolveSwitch(q.External), Reason: "not_requested"},
 		Rerank:        RouteDecision{Enabled: false, Switch: ResolveSwitch(q.Rerank), Reason: "not_requested"},
+		Schedule:      RouteDecision{Enabled: false, Switch: ResolveSwitch(q.Schedule), Reason: "default_off"},
 	}
 }
 
