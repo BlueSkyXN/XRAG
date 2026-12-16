@@ -15,7 +15,7 @@ import (
 	"time"
 )
 
-const Version = "0.10.5"
+const Version = "0.11.0"
 
 // Commit is the source revision the binary was built from. It stays "dev"
 // unless the build injects it with -ldflags -X.

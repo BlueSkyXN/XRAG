@@ -2,7 +2,7 @@
 
 XRAG 把 Markdown/TXT 资料组织成可持续更新的知识库，提供关键词、语义和关系检索，保留可回读的文件版本，并支持知识草稿、Wiki、反馈评测与有界调查。工作台、CLI、HTTP 和 MCP 共用检索与任务能力；不配模型也能从文本检索开始使用。
 
-当前版本为 [0.10.5](https://github.com/BlueSkyXN/XRAG/releases/tag/v0.10.5)，包含工作台输入法快捷键与通知可用性修复。项目处于实验阶段，功能与验证边界统一见 [当前状态](docs/STATUS.md)。
+当前版本为 [0.11.0](https://github.com/BlueSkyXN/XRAG/releases/tag/v0.11.0)，包含 Agent/MCP 契约修复、范围内召回、范围与证据链统一、过滤下推、`+ask` 语义开关及 opt-in 有界调度。项目处于实验阶段，功能与验证边界统一见 [当前状态](docs/STATUS.md)。
 
 ```mermaid
 flowchart LR
@@ -43,7 +43,7 @@ bash demo.sh
 
 ```bash
 docker run -d --name xrag -p 8765:8765 \
-  -v xrag-data:/data ghcr.io/blueskyxn/xrag:0.10.5
+  -v xrag-data:/data ghcr.io/blueskyxn/xrag:0.11.0
 docker exec xrag cat /data/xrag/admin.key
 ```
 

@@ -1,3 +1,30 @@
+# 0.11.0（2026-12-16）
+
+## 查询内核与范围语义
+
+- **范围内词法召回**：`+ask` 在 `within` 或 `filters` 生效时先应用受限视图再执行 500 候选窗口截断，修复高干扰文档下的漏检；未过滤路径与 `search.keyword` 严格语义保持不变。
+- **范围、单位与证据链统一**：`indexed` 与通用路径共用范围分类规则，`limit` 翻页不降级范围，仅 `per_file` 实际裁剪成员时将保存句柄标为 `candidate`；区分整文件（`files`）与部分块（`chunks`）句柄，缺完整范围证明的旧句柄不放宽为整文件；`files.read` 补齐 `coverage`，草稿归档与 Research 结论仅引用准确、完整、非部分失败且口径一致的统计依据；CLI、HTTP/stdio MCP 与工作台统一区分精确总数、候选集合、零匹配、未知总数与部分执行失败。
+- **`+ask` 语义开关与提前拒绝**：`+ask` 新增 `semantic=false` 参数按次跳过语义分支（Server 与 direct 均支持）；`search.semantic`、`+ask`、`search.external` 带 `require_complete=true` 时在执行模型或外部请求前即返回 `INCOMPLETE_RESULT`；direct 索引路径同步强制检查 `require_complete`。
+- **跨库重排预检**：跨库重排按实际候选分组并先预检全部参与库配置与凭据，任一参与库缺少重排配置时在 0 次重排调用前返回 `CAPABILITY_UNAVAILABLE`。
+- **规划解耦、按库执行解释与过滤下推**：抽离基线查询规划与只读查询装配，缺失构建插件不再阻断只读检索、Research、Recipe 与图片描述；复用 `strategy.by_kb`、`trace`、`notes` 说明每库各路线的实际执行、跳过或失败状态；SQLite 紧凑存储实现固定版本、精确 `path`、目录边界 `prefix`、`title` 与 `fields.*` 过滤下推及 FTS5 查询计划优化，单文件直查不再物化全库块元数据。
+- **opt-in 有界调度**：`+ask` 新增默认关闭的 `schedule` 参数（CLI `--schedule`），显式开启时最多执行 1 步有界追加动作并记录选择与停止原因；默认关闭时与基线行为完全一致。
+
+## Agent 与 MCP 契约
+
+- 补齐 22 个动作（查询、写入与调查/配方/任务）共 164 个顶层参数的 Schema 说明，同步更新 MCP `initialize` 指引、`xrag://guide/retrieval` 与随附检索 skill。
+- 修复 `xrag-server --help` 或未知子命令提前创建数据目录的问题；修复 `graph_neighbors` 二跳关系 `support_refs` 混入上层出处的问题；对齐 HTTP/stdio/direct 模式的 MCP 工具发现列表。
+- **兼容性变更**：MCP 工具调用失败时不再返回与 `outputSchema` 冲突的 `structuredContent`，改为仅在文本内容中返回同一份错误 JSON（成功结果结构不变）。直接读取失败结果 `structuredContent.error` 的客户端需改为从文本内容解析错误 JSON。
+
+## 评测与实验框架
+
+- 内置评测新增 `ask_lexical` 策略与贴近日常请求装配的 `RunDailyEval` 入口，工作台评测页同步更新。
+- 新增分题型合成检索题集与路线对照脚本（`examples/route-eval/`、`scripts/route_eval.py`，含 opt-in 编号变体与上下文补读实验开关）、C3 有界调度对照脚本（`scripts/c3_scheduler_eval.py`）以及 `public`/`rubric` 信息隔离的独立 Agent A–F 评测脚本（`scripts/agent_eval.py`）。
+
+## 已知限制
+
+- 路线对照、策略实验与 Agent 评测使用合成语料与确定性本机模拟器；真实商业模型语义质量与真实 Neo4j 联调需在目标环境另行验收。
+- `+ask` 的 `schedule` 及评测实验开关均默认关闭，以保持原有默认检索与严格原词行为。
+
 # 0.10.5（2026-11-13）
 
 ## 工作台可用性
