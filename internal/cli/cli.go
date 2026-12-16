@@ -429,7 +429,7 @@ func Main(args []string, out, errout io.Writer) error {
 		if *dry {
 			return print(out, map[string]any{"mode": p.Type, "toolsets": *toolsets})
 		}
-		m := mcp.Server{Assets: true, AllowImage: p.Type == "server", AllowTasks: p.Type == "server", AllowWrite: p.Type == "server", Execute: execAction, Semantic: p.Embedding != nil, Graph: p.Type == "server" || p.Neo4j != nil, Toolsets: *toolsets}
+		m := mcp.Server{Assets: true, AllowImage: p.Type == "server", AllowTasks: p.Type == "server", AllowWrite: p.Type == "server", Execute: execAction, Semantic: p.Embedding != nil, Graph: p.Type == "server" || p.Neo4j != nil, ChunksOnly: p.Type == "direct", Toolsets: *toolsets}
 		if p.Type != "server" {
 			engine, e = LocalEngine(p, cacheDir)
 			if e != nil {
@@ -439,11 +439,15 @@ func Main(args []string, out, errout io.Writer) error {
 			m.Graph = engine.Graph != nil
 		}
 		if p.Type == "server" {
-			v, e := Remote(ctx, p, "GET", "/v1/system", nil, "")
-			if e != nil {
-				return e
+			// Semantic search is listed when kb.discover reports it for the default knowledge
+			// bases, including knowledge-base-level embedding settings. A failed discovery
+			// leaves it unlisted; kb_discover then reports the error.
+			if v, e := Remote(ctx, p, "POST", "/v1/discover", map[string]any{"kbs": p.KBs}, ""); e == nil {
+				if r, ok := v.(map[string]any); ok {
+					data, _ := r["data"].(map[string]any)
+					m.Semantic = data["semantic"] == true
+				}
 			}
-			m.Semantic = v.(map[string]any)["embedding"] == true
 		}
 		return m.Stdio(context.Background(), os.Stdin, out)
 	}

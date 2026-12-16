@@ -18,6 +18,8 @@ type Server struct {
 	AllowImage bool
 	Semantic   bool
 	Graph      bool
+	// ChunksOnly hides files.tree and files.grep, which need whole files (direct mode).
+	ChunksOnly bool
 	Toolsets   string
 	// Assets enables static usage resources, reference reads and retrieval prompts.
 	Assets bool
@@ -43,6 +45,9 @@ func (s Server) Tools() []map[string]any {
 			continue
 		}
 		if (strings.HasPrefix(a.Action, "graph.") || a.Action == "+context") && !s.Graph {
+			continue
+		}
+		if s.ChunksOnly && (a.Action == "files.tree" || a.Action == "files.grep") {
 			continue
 		}
 		output := contracts.Output()
