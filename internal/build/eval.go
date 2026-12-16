@@ -98,6 +98,8 @@ func (b *Builder) RunEval(ctx context.Context, j store.Job) (any, error) {
 				action = "search.keyword"
 			case "semantic":
 				action = "search.semantic"
+			case "ask_lexical":
+				q.Semantic = &no
 			case "ask_graph":
 				q.Graph = &yes
 			case "ask_rerank":

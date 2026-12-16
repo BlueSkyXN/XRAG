@@ -87,7 +87,7 @@ type Report struct {
 	Notes        []string  `json:"notes"`
 }
 
-var Strategies = []string{"keyword", "semantic", "ask", "ask_graph", "ask_rerank"}
+var Strategies = []string{"keyword", "semantic", "ask", "ask_lexical", "ask_graph", "ask_rerank"}
 
 func ValidateSet(s Set) error {
 	if s.Family != "" && !core.ValidKB(s.Family) {

@@ -16,6 +16,7 @@
           "keyword",
           "semantic",
           "ask",
+          "ask_lexical",
           "ask_graph",
           "ask_rerank"
         ]
