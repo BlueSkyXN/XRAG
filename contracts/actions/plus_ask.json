@@ -76,7 +76,7 @@
       "type": "boolean"
     },
     "require_complete": {
-      "description": "此工具的结果总是不完整，设为 true 只会得到 INCOMPLETE_RESULT，报错前可能已调用模型或外部服务。",
+      "description": "此工具的结果总是不完整，设为 true 会直接得到 INCOMPLETE_RESULT，不执行检索。",
       "type": "boolean"
     },
     "q": {
@@ -84,6 +84,10 @@
       "type": "string",
       "minLength": 1,
       "maxLength": 1000
+    },
+    "semantic": {
+      "description": "为 false 时不做语义检索、不调用 embedding 模型，只用关键词召回；默认开启，知识库未配置语义模型时自动只用关键词。",
+      "type": "boolean"
     },
     "graph": {
       "description": "为 true 时加入图关系候选，默认关闭；需要图后端。",

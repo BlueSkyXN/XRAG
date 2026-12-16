@@ -474,7 +474,7 @@ func (d *Direct) selectAsk(ctx context.Context, q core.Request, capacity int) (c
 		lex.Items[i].Routes = []string{"keyword"}
 	}
 	routes := [][]core.Item{lex.Items}
-	if d.Q.Embed != nil {
+	if d.Q.Embed != nil && !core.Off(q.Semantic) {
 		sem, e := d.SelectIndex(ctx, "search.semantic", part, min(capacity, 200))
 		if e != nil {
 			return out, e

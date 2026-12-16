@@ -95,7 +95,7 @@
     "cli": "+ask",
     "tool": "ask",
     "group": "core",
-    "description": "自然语言检索的默认入口：去掉问句词后按 OR 召回，已配置语义时一并检索，可按需加入图、重排和外部检索，按排名融合后返回资料，不生成答案。需要严格匹配或精确计数时改用 search_keyword。",
+    "description": "自然语言检索的默认入口：去掉问句词后按 OR 召回，已配置语义时一并检索（semantic=false 可关闭），可按需加入图、重排和外部检索，按排名融合后返回资料，不生成答案。需要严格匹配或精确计数时改用 search_keyword。",
     "input": "plus_ask.json"
   },
   {

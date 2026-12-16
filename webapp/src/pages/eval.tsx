@@ -19,11 +19,13 @@ import { activeStates } from '../features/jobs'
 const strategies = [
   { id: 'keyword', label: '关键词' },
   { id: 'ask', label: '组合检索' },
+  { id: 'ask_lexical', label: '组合·仅关键词', needs: 'embedding' as const },
   { id: 'ask_graph', label: '组合＋图' },
   { id: 'semantic', label: '纯语义', needs: 'embedding' as const },
   { id: 'ask_rerank', label: '组合＋重排', needs: 'rerank' as const }
 ]
 const strategyLabel = (id: string) => strategies.find(s => s.id === id)?.label ?? id
+const maxStrategies = 5
 
 function Report({ report }: { report: EvalReport }) {
   if (!report.summaries) return <ErrorLine>{report.message || '这份报告不可用'}</ErrorLine>
@@ -149,12 +151,13 @@ function Compare() {
     }
   }
 
+  const usable = chosen.filter(id => {
+    const need = strategies.find(s => s.id === id)?.needs
+    return !need || caps[need]
+  })
+
   async function submit(event: SyntheticEvent) {
     event.preventDefault()
-    const usable = chosen.filter(id => {
-      const need = strategies.find(s => s.id === id)?.needs
-      return !need || caps[need]
-    })
     const job = await run(async () => {
       if (!setId) throw new Error('先导入或载入一个题集')
       if (!usable.length) throw new Error('至少选择一种已配置的策略')
@@ -218,12 +221,13 @@ function Compare() {
               <div className="flex flex-wrap gap-1.5">
                 {strategies.map(s => {
                   const off = s.needs && !caps[s.needs]
+                  const full = !chosen.includes(s.id) && usable.length >= maxStrategies
                   return (
                     <Chip
                       key={s.id}
                       pressed={chosen.includes(s.id) && !off}
-                      disabled={Boolean(off)}
-                      title={off ? (s.needs === 'embedding' ? '未配置向量模型' : '未配置重排模型') : undefined}
+                      disabled={Boolean(off) || full}
+                      title={off ? (s.needs === 'embedding' ? '未配置向量模型' : '未配置重排模型') : full ? `一次最多比较 ${maxStrategies} 种策略` : undefined}
                       onClick={() => setChosen(c => (c.includes(s.id) ? c.filter(x => x !== s.id) : [...c, s.id]))}
                     >
                       {s.label}

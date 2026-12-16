@@ -80,6 +80,7 @@ type Request struct {
 	Graph           *bool    `json:"graph,omitempty"`
 	Rerank          *bool    `json:"rerank,omitempty"`
 	External        *bool    `json:"external,omitempty"`
+	Semantic        *bool    `json:"semantic,omitempty"`
 	RequireComplete bool     `json:"require_complete,omitempty"`
 	Snippet         bool     `json:"snippet,omitempty"`
 	Path            string   `json:"path,omitempty"`
@@ -328,6 +329,9 @@ type Reranker interface {
 }
 
 func Bool(v *bool) bool { return v != nil && *v }
+
+// Off reports an explicit false, for options that are on unless turned off.
+func Off(v *bool) bool { return v != nil && !*v }
 func Unique(xs []string) []string {
 	m := map[string]bool{}
 	out := []string{}

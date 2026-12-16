@@ -23,7 +23,7 @@
 ./bin/xrag graph path --from 设备A --to 日志事件 --profile team
 ```
 
-`+ask` 返回检索结果。关闭模型时也可使用词法路线；开启语义、重排等能力会调用配置的服务。实际采用的路线、候选数与回退原因以响应 `strategy`、`notes` 和 `trace` 为准。
+`+ask` 返回检索结果。关闭模型时也可使用词法路线；开启语义、重排等能力会调用配置的服务。已配置语义的知识库，传 `semantic=false` 可让单次 `+ask` 只用词法候选，不调用 embedding。实际采用的路线、候选数与回退原因以响应 `strategy`、`notes` 和 `trace` 为准。
 
 ## keyword 与 ask 的词法差异
 

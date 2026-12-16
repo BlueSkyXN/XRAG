@@ -273,6 +273,9 @@ class Runner:
         if self.semantic:
             routes['semantic'] = self.search('search_semantic', {'q': q})
         routes['ask'] = self.search('ask', {'q': q})
+        if self.semantic:
+            # 同一个库关掉语义再跑一次，对照语义对 ask 的贡献。
+            routes['ask_lexical'] = self.search('ask', {'q': q, 'semantic': False})
         if self.graph:
             routes['ask_graph'] = self.search('ask', {'q': q, 'graph': True})
         if self.rerank:

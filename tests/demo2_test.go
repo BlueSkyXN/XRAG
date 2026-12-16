@@ -15,6 +15,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"github.com/BlueSkyXN/XRAG/adapters"
 	"github.com/BlueSkyXN/XRAG/core"
 	"github.com/BlueSkyXN/XRAG/evaluation"
 	"github.com/BlueSkyXN/XRAG/internal/automation"
@@ -385,6 +386,24 @@ func TestEvalRunsFrozenPairedStrategiesAndSavesRealMetrics(t *testing.T) {
 	must(t, e)
 	if saved.State != "succeeded" {
 		t.Fatal(saved)
+	}
+}
+func TestEvalAskLexicalSkipsSemantic(t *testing.T) {
+	s, _ := setup(t)
+	pub(t, s, "a.md", "# 日志\n日志样本")
+	set, e := s.SaveEvalSet(ctx, tinySet())
+	must(t, e)
+	// Embedding is configured but nothing was embedded, so a semantic branch fails the case.
+	b := &build.Builder{Store: s, Config: adapters.Config{Embedding: &adapters.Endpoint{URL: "http://127.0.0.1:1", Model: "m", Dimension: 2}}}
+	j := claim(t, s, "eval", evaluation.Request{Set: set, Strategies: []string{"ask", "ask_lexical"}, K: 5})
+	out, e := b.RunEval(ctx, j)
+	must(t, e)
+	by := map[string]evaluation.Summary{}
+	for _, sum := range out.(evaluation.Report).Summaries {
+		by[sum.Strategy] = sum
+	}
+	if by["ask"].Errors == 0 || by["ask_lexical"].Errors != 0 || by["ask_lexical"].HitAtK != 1 {
+		t.Fatalf("ask_lexical must run ask without the semantic branch: %+v", by)
 	}
 }
 func TestEvalStaleExpectedAnchorFailsInsteadOfSkipping(t *testing.T) {

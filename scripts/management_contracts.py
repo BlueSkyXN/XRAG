@@ -12,7 +12,7 @@ expected=obj({'path':{'type':'string','minLength':1},'anchor':{'type':'string','
 case=obj({'id':{'type':'string','minLength':1},'question':{'type':'string','minLength':1,'maxLength':2000},'expected':{'type':'array','maxItems':20,'items':expected},'expected_empty':{'type':'boolean'}},['id','question'])
 case['oneOf']=[{'required':['expected'],'properties':{'expected':{'minItems':1},'expected_empty':{'const':False}}},{'required':['expected_empty'],'properties':{'expected_empty':{'const':True},'expected':{'maxItems':0}}}]
 write('eval-set',obj({'id':{'type':'string'},'kb':{'type':'string','minLength':1},'name':{'type':'string','minLength':1},'revision':{'type':'string'},'family':{'type':'string'},'purpose':{'enum':['development','holdout']},'cases':{'type':'array','minItems':1,'maxItems':100,'items':case}},['kb','name','cases']))
-write('eval-run',obj({'set_id':{'type':'string','minLength':1},'strategies':{'type':'array','minItems':1,'maxItems':5,'uniqueItems':True,'items':{'enum':['keyword','semantic','ask','ask_graph','ask_rerank']}},'k':{'type':'integer','minimum':1,'maximum':50}},['set_id']))
+write('eval-run',obj({'set_id':{'type':'string','minLength':1},'strategies':{'type':'array','minItems':1,'maxItems':5,'uniqueItems':True,'items':{'enum':['keyword','semantic','ask','ask_lexical','ask_graph','ask_rerank']}},'k':{'type':'integer','minimum':1,'maximum':50}},['set_id']))
 write('hook',obj({'reason':{'type':'string'}}))
 management=[
  {'path':'/v1/kbs/{kb}/sources','methods':['GET','POST'],'note':'GET items保持兼容，新增details含policy/status；POST可kind=git并带git_ref'},

@@ -76,7 +76,7 @@
       "type": "boolean"
     },
     "require_complete": {
-      "description": "此工具的结果总是不完整，设为 true 只会得到 INCOMPLETE_RESULT，报错前可能已调用模型或外部服务。",
+      "description": "此工具的结果总是不完整，设为 true 会直接得到 INCOMPLETE_RESULT，不执行检索。",
       "type": "boolean"
     },
     "q": {

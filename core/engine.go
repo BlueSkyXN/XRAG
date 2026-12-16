@@ -109,6 +109,10 @@ func (e *Engine) Run(ctx context.Context, action string, q Request, owner string
 	if Bool(q.Graph) && (e.Mode == "local" || (e.Mode == "direct" && e.Graph == nil)) {
 		return resp, Err("CAPABILITY_UNAVAILABLE", "selected mode has no graph reader", 422)
 	}
+	// These actions never have a complete total; refuse before any model or external call.
+	if q.RequireComplete && (action == "search.semantic" || action == "+ask" || action == "search.external") {
+		return resp, Err("INCOMPLETE_RESULT", "this action cannot promise a complete corpus result", 422)
+	}
 	if action == "results.page" {
 		return e.Page(ctx, q, owner)
 	}
@@ -416,7 +420,7 @@ func (e *Engine) Run(ctx context.Context, action string, q Request, owner string
 					trace = append(trace, Step{Stage: "keyword_candidate_window", Count: len(items), Note: "hybrid retrieval uses at most 200 lexical candidates; not an exhaustive result"})
 				}
 				routes := [][]Item{tagRoute(items, "keyword")}
-				if e.Semantic != nil {
+				if e.Semantic != nil && !Off(q.Semantic) {
 					rs, er := e.Semantic.Search(ctx, subsetView(view, chunks), q.Q)
 					if er != nil {
 						resp.Coverage.ExecutionPartial = true
@@ -426,7 +430,7 @@ func (e *Engine) Run(ctx context.Context, action string, q Request, owner string
 						routes = append(routes, sem)
 						trace = append(trace, Step{Stage: "semantic", Count: len(sem), IDs: itemIDs(sem, 30)})
 					}
-				} else {
+				} else if e.Semantic == nil {
 					resp.Notes = append(resp.Notes, "Semantic is not configured; this run uses lexical retrieval.")
 				}
 				if Bool(q.Graph) {

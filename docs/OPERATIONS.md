@@ -110,7 +110,7 @@ flowchart LR
 ./bin/xrag eval report JOB_ID --profile team
 ```
 
-题集最多 100 题、5 个策略，k 为 1–50，默认 5。支持 keyword、semantic、ask、ask_graph、ask_rerank；模型策略需对应配置。正例有 expected 路径及可选 anchor，负例显式 `expected_empty=true`。运行前检查路径和锚点，失效返回 `EVAL_DATASET_INVALID`。
+题集最多 100 题、5 个策略，k 为 1–50，默认 5。支持 keyword、semantic、ask、ask_lexical、ask_graph、ask_rerank；模型策略需对应配置。ask_lexical 是关闭语义的 ask，与 ask 对比可看出语义对组合检索的影响。正例有 expected 路径及可选 anchor，负例显式 `expected_empty=true`。运行前检查路径和锚点，失效返回 `EVAL_DATASET_INVALID`。
 
 一次任务使用固定文件版视图，阻止同 KB 构建/知识发布并行。其他库的 FTS 词频和外部模型仍可能变化，精细比较应控制这些变量。Hit@K、Recall@K、MRR 按正例计算，负例单独统计；错误计入分母并使任务 partial。p50/p95 是本次题集耗时。评测模型调用纳入任务预算记录。
 
