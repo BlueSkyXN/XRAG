@@ -945,6 +945,91 @@ class C2ContextReadbackTest(unittest.TestCase):
         tr_fuzzy = runner_tr.text_routes(BY_ID['fuzzy-02'])
         self.assertEqual({'keyword', 'keyword_question', 'ask'}, set(tr_fuzzy.keys()))
 
+    def test_c1_c2_combined_composition(self):
+        err_text = (r.DOCS / 'codes/errors.md').read_text(encoding='utf-8')
+        leg_text = (r.DOCS / 'codes/legacy-scan.md').read_text(encoding='utf-8')
+        log_gap = (r.DOCS / 'cases/log-gap.md').read_text(encoding='utf-8')
+        docs_by_path = {
+            'manual/codes/errors.md': err_text,
+            'manual/codes/legacy-scan.md': leg_text,
+            'manual/cases/log-gap.md': log_gap,
+        }
+
+        def handler(tool: str, args: dict):
+            if tool == 'files_grep':
+                hits = []
+                for p, txt in docs_by_path.items():
+                    hits.extend(_simulate_grep_items(txt, args['pattern'], path=p))
+                return {
+                    'result_id': 'rs_grep', 'items': hits, 'returned': len(hits),
+                    'next_cursor': '', 'cache_complete': True,
+                    'total': exact_total(len(hits), 'matches'), 'coverage': {'execution_partial': False},
+                }, False
+            if tool == 'files_read':
+                ref = args['ref']
+                if ref == 'ref_log_gap_phenom':
+                    return {
+                        'data': {
+                            'ref': ref, 'kb': 'demo', 'path': 'manual/cases/log-gap.md',
+                            'edition': 'ed_1', 'file_hash': 'h_1', 'freshness': 'current', 'kind': 'chunk',
+                            'text': '## 现象\n设备连续运行约两周后，后台再也看不到新的运行记录，但设备本身工作正常。\n',
+                            'window': _make_window(log_gap, 6, 8, args['context_lines']),
+                        },
+                    }, False
+                if ref == 'ref_errors_e203':
+                    return {
+                        'data': {
+                            'ref': ref, 'kb': 'demo', 'path': 'manual/codes/errors.md',
+                            'edition': 'ed_e', 'file_hash': 'h_e', 'freshness': 'current', 'kind': 'chunk',
+                            'text': '## E203\nE203 表示日志写入队列已满，新的记录会被丢弃。先检查日志目录剩余空间和写入频率。\n',
+                            'window': _make_window(err_text, 6, 8, args['context_lines']),
+                        },
+                    }, False
+            raise AssertionError(f'unexpected tool/args: {tool} {args}')
+
+        mcp = _FakeMCP(['files_grep', 'files_read', 'handle_describe', 'search_keyword', 'ask'], handler)
+        runner = r.Runner('server', mcp, _FakeModels(), 'manual/', kbs=['demo'], semantic=False)
+
+        # code-06：C1 补回全角目标，C1+C2 组合保持 2/2 齐备且不产生回归
+        c6 = BY_ID['code-06']
+        base_c6 = {
+            'keyword': {
+                'steps': 1, 'ms': 1.0, 'model_calls': 0, 'error': None,
+                'items': [{'path': 'manual/codes/errors.md', 'text': '## E203\nE203 表示日志写入队列已满', 'ref': 'ref_errors_e203', 'edition': 'ed_e', 'file_hash': 'h_e', 'line_start': 6, 'line_end': 8}],
+                'total': exact_total(1, 'chunks'), 'coverage': {},
+            },
+            'ask': {
+                'steps': 1, 'ms': 1.0, 'model_calls': 0, 'error': None,
+                'items': [{'path': 'manual/codes/errors.md', 'text': '## E203\nE203 表示日志写入队列已满', 'ref': 'ref_errors_e203', 'edition': 'ed_e', 'file_hash': 'h_e', 'line_start': 6, 'line_end': 8}],
+                'total': {'value': None, 'accuracy': 'unknown', 'calculation_complete': False}, 'coverage': {},
+            },
+        }
+        r_c6 = {**base_c6}
+        r_c6.update(runner.c1_routes(c6, r_c6))
+        r_c6.update(runner.c2_routes(c6, r_c6, include_c1_combined=True))
+        s_c6 = r.score_case(c6, r_c6, 'manual/')
+        self.assertTrue(s_c6['c1_c2_keyword']['all_hit'])
+        self.assertEqual(1.0, s_c6['c1_c2_keyword']['recall'])
+        self.assertEqual(0, s_c6['c1_c2_keyword']['c2']['newly_gained_targets'])
+        self.assertTrue(s_c6['c1_c2_ask_lexical']['all_hit'])
+
+        # fuzzy-02：C1 不触发，C1+C2 组合由 C2 找回原因段
+        f2 = BY_ID['fuzzy-02']
+        base_f2 = {
+            'ask': {
+                'steps': 1, 'ms': 1.0, 'model_calls': 0, 'error': None,
+                'items': [{'path': 'manual/cases/log-gap.md', 'text': '## 现象\n后台再也看不到新的运行记录', 'ref': 'ref_log_gap_phenom', 'edition': 'ed_1', 'file_hash': 'h_1', 'line_start': 6, 'line_end': 8}],
+                'total': {'value': None, 'accuracy': 'unknown', 'calculation_complete': False}, 'coverage': {},
+            },
+        }
+        r_f2 = {**base_f2}
+        self.assertEqual({}, runner.c1_routes(f2, r_f2))
+        r_f2.update(runner.c2_routes(f2, r_f2, include_c1_combined=True))
+        s_f2 = r.score_case(f2, r_f2, 'manual/')
+        self.assertFalse(s_f2['c1_c2_ask_lexical']['initial']['hit'])
+        self.assertTrue(s_f2['c1_c2_ask_lexical']['all_hit'])
+        self.assertEqual(1, s_f2['c1_c2_ask_lexical']['c2']['newly_gained_targets'])
+
 
 if __name__ == '__main__':
     unittest.main()
