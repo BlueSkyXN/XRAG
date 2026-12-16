@@ -49,7 +49,7 @@ func (e *Engine) capacity() int {
 	if e.MaxItems > 0 {
 		return e.MaxItems
 	}
-	return 20000
+	return DefaultCapacity
 }
 func Subset(a, b []string) bool {
 	set := map[string]bool{}
@@ -97,22 +97,11 @@ func (e *Engine) Run(ctx context.Context, action string, q Request, owner string
 	}
 	start := time.Now()
 	resp := Response{SchemaVersion: "0.7-demo", QueryID: ID("q_"), Action: action, Mode: e.Mode, Kbs: q.Kbs, Items: []Item{}, Notes: []string{}, CacheComplete: true, Strategy: map[string]any{"name": action, "graph": false, "rerank": false, "external": false}}
-	if q.Limit == 0 {
-		q.Limit = 10
+	plan, planErr := e.Plan(action, q)
+	if planErr != nil {
+		return resp, planErr
 	}
-	if q.MaxChars == 0 {
-		q.MaxChars = 8000
-	}
-	if q.Limit < 1 || q.Limit > 100 || q.MaxChars < 1 || q.MaxChars > 200000 || q.MaxHops > 5 || q.MaxExpansions > 100000 || q.Offset < 0 || q.Length < 0 || q.PerFile < 0 {
-		return resp, Err("INVALID_ARGUMENT", "limit or range outside allowed bounds", 400)
-	}
-	if Bool(q.Graph) && (e.Mode == "local" || (e.Mode == "direct" && e.Graph == nil)) {
-		return resp, Err("CAPABILITY_UNAVAILABLE", "selected mode has no graph reader", 422)
-	}
-	// These actions never have a complete total; refuse before any model or external call.
-	if q.RequireComplete && (action == "search.semantic" || action == "+ask" || action == "search.external") {
-		return resp, Err("INCOMPLETE_RESULT", "this action cannot promise a complete corpus result", 422)
-	}
+	q = plan.Request
 	if action == "results.page" {
 		return e.Page(ctx, q, owner)
 	}
@@ -133,38 +122,29 @@ func (e *Engine) Run(ctx context.Context, action string, q Request, owner string
 	if action == "files.read" {
 		return e.read(ctx, q, owner, resp)
 	}
-	if action == "kb.discover" {
-		if m, ok := e.Repo.(MetadataReader); ok {
-			data, err := m.Discover(ctx, q.Kbs)
-			if err != nil {
-				return resp, err
-			}
-			data["version"] = Version
-			data["semantic"] = e.Semantic != nil
-			data["graph"] = e.Mode == "server" || e.Graph != nil
-			data["external"] = e.External != nil
-			data["investigation_in_core"] = false
-			resp.Data = data
-			resp.Total = Unknown("files", "registered metadata")
-			resp.Coverage = Coverage{Consistency: consistency(e.Mode), ScopeBasis: "corpus"}
-			return resp, nil
+	if action == "kb.discover" && plan.ExecutionPath == ExecutionDirectOp {
+		m := e.Repo.(MetadataReader)
+		data, err := m.Discover(ctx, q.Kbs)
+		if err != nil {
+			return resp, err
 		}
+		data["version"] = Version
+		data["semantic"] = e.Semantic != nil
+		data["graph"] = e.Mode == "server" || e.Graph != nil
+		data["external"] = e.External != nil
+		data["investigation_in_core"] = false
+		resp.Data = data
+		resp.Total = Unknown("files", "registered metadata")
+		resp.Coverage = Coverage{Consistency: consistency(e.Mode), ScopeBasis: "corpus"}
+		return resp, nil
 	}
-	nativeIndex := action == "search.keyword" || action == "files.tree"
-	if n, ok := e.Repo.(NativeIndexSelector); ok {
-		nativeIndex = n.CanSelectIndex(action, q)
-	}
-	if ir, ok := e.Repo.(IndexedReader); ok && q.Within == "" && nativeIndex {
-		return e.indexed(ctx, action, q, owner, resp, ir)
+	if plan.ExecutionPath == ExecutionIndexed {
+		return e.indexed(ctx, plan, owner, resp, e.Repo.(IndexedReader))
 	}
 	var view View
 	var err error
-	qr, canCompact := e.Repo.(CompactReader)
-	_, canHydrate := e.Repo.(IndexedReader)
-	canCompact = canCompact && canHydrate && action != "files.grep"
-	if canCompact && e.Semantic != nil && (action == "search.semantic" || action == "+ask") {
-		_, canCompact = e.Semantic.(CompactSemantic)
-	}
+	qr, _ := e.Repo.(CompactReader)
+	canCompact := plan.CanCompact
 	if q.Within == "" {
 		if canCompact {
 			view, err = qr.QueryView(ctx, q.Kbs, nil, action == "+context")
@@ -275,7 +255,7 @@ func (e *Engine) Run(ctx context.Context, action string, q Request, owner string
 			}
 		}
 	}
-	if !view.Compact && len(chunks) > e.capacity() {
+	if !view.Compact && len(chunks) > plan.Capacity {
 		return resp, Err("VIEW_TOO_LARGE", "view exceeds configured item limit; narrow the knowledge bases", 422)
 	}
 	resp.Coverage.ScopeBasis = basis
@@ -367,7 +347,7 @@ func (e *Engine) Run(ctx context.Context, action string, q Request, owner string
 					if hi == lo {
 						continue
 					}
-					if len(items) >= e.capacity() {
+					if len(items) >= plan.Capacity {
 						return resp, Err("RESULT_TOO_LARGE", "grep match count exceeds result capacity; narrow scope", 422)
 					}
 					ref := Ref{Origin: view.Origin, KB: d.KB, Path: d.Path, Edition: d.Edition, FileHash: d.FileHash, RangeStart: &lo, RangeEnd: &hi}
@@ -399,8 +379,8 @@ func (e *Engine) Run(ctx context.Context, action string, q Request, owner string
 			resp.Coverage.Approximate = true
 		} else {
 			var er error
-			if reader, ok := e.Repo.(ScopedLexicalReader); action == "+ask" && ok {
-				selection, er := reader.SelectLexical(ctx, subsetView(view, chunks), q.Q)
+			if plan.Lexical == LexicalScoped {
+				selection, er := e.Repo.(ScopedLexicalReader).SelectLexical(ctx, subsetView(view, chunks), q.Q)
 				if er != nil {
 					return resp, er
 				}
@@ -409,11 +389,11 @@ func (e *Engine) Run(ctx context.Context, action string, q Request, owner string
 				complete = false
 			} else {
 				lexical := e.Repo.Lexical
-				if relaxed, ok := e.Repo.(RelaxedLexical); action == "+ask" && ok {
-					lexical = relaxed.RelaxedLexical
+				if plan.Lexical == LexicalRelaxed {
+					lexical = e.Repo.(RelaxedLexical).RelaxedLexical
 				}
 				lexicalView := view
-				if q.Within != "" || len(q.Filters) > 0 {
+				if plan.ScopedLexical {
 					lexicalView = subsetView(view, chunks)
 				}
 				rs, er := lexical(ctx, lexicalView, q.Q)
@@ -436,12 +416,12 @@ func (e *Engine) Run(ctx context.Context, action string, q Request, owner string
 			trace = append(trace, Step{Stage: "keyword", Count: len(items), IDs: itemIDs(items, 30)})
 			if action == "+ask" {
 				complete = false
-				if view.Compact && len(items) > 200 {
-					items = items[:200]
-					trace = append(trace, Step{Stage: "keyword_candidate_window", Count: len(items), Note: "hybrid retrieval uses at most 200 lexical candidates; not an exhaustive result"})
+				if plan.LexicalWindow > 0 && len(items) > plan.LexicalWindow {
+					items = items[:plan.LexicalWindow]
+					trace = append(trace, Step{Stage: "keyword_candidate_window", Count: len(items), Note: fmt.Sprintf("hybrid retrieval uses at most %d lexical candidates; not an exhaustive result", plan.LexicalWindow)})
 				}
 				routes := [][]Item{tagRoute(items, "keyword")}
-				if e.Semantic != nil && !Off(q.Semantic) {
+				if plan.Semantic.Enabled {
 					rs, er := e.Semantic.Search(ctx, subsetView(view, chunks), q.Q)
 					if er != nil {
 						resp.Coverage.ExecutionPartial = true
@@ -454,7 +434,7 @@ func (e *Engine) Run(ctx context.Context, action string, q Request, owner string
 				} else if e.Semantic == nil {
 					resp.Notes = append(resp.Notes, "Semantic is not configured; this run uses lexical retrieval.")
 				}
-				if Bool(q.Graph) {
+				if plan.Graph.Enabled {
 					if e.Mode == "local" {
 						return resp, Err("MODE_UNSUPPORTED", "local mode has no graph index", 422)
 					}
@@ -477,7 +457,7 @@ func (e *Engine) Run(ctx context.Context, action string, q Request, owner string
 					resp.Strategy["graph"] = true
 					trace = append(trace, Step{Stage: "graph_supplement", Count: len(g)})
 				}
-				if Bool(q.External) {
+				if plan.External.Enabled {
 					if e.External == nil {
 						return resp, Err("CAPABILITY_UNAVAILABLE", "no external search provider configured", 422)
 					}
@@ -493,19 +473,20 @@ func (e *Engine) Run(ctx context.Context, action string, q Request, owner string
 					resp.Coverage.Consistency = "mixed_live"
 					trace = append(trace, Step{Stage: "external", Count: len(ext)})
 				}
-				items = Fuse(routes)
 				resp.Strategy["ranked_routes"] = len(routes)
-				if e.Mode == "direct" {
+				if plan.FusionMode == "rrf_ranked" {
 					items = FuseRanked(routes)
+				} else {
+					items = Fuse(routes)
 				}
 				trace = append(trace, Step{Stage: "fusion", Count: len(items), IDs: itemIDs(items, 30)})
-				if Bool(q.Rerank) {
+				if plan.Rerank.Enabled {
 					if e.Rerank == nil {
 						return resp, Err("CAPABILITY_UNAVAILABLE", "reranker is not configured", 422)
 					}
 					if view.Compact {
-						if len(items) > 200 {
-							items = items[:200]
+						if plan.RerankWindow > 0 && len(items) > plan.RerankWindow {
+							items = items[:plan.RerankWindow]
 						}
 						items, er = e.Repo.(IndexedReader).HydrateItems(ctx, items)
 						if er != nil {
@@ -519,19 +500,9 @@ func (e *Engine) Run(ctx context.Context, action string, q Request, owner string
 					resp.Strategy["rerank"] = true
 					trace = append(trace, Step{Stage: "rerank", Count: len(items), IDs: itemIDs(items, 100)})
 				}
-				if q.PerFile == 0 {
-					q.PerFile = 3
-				}
-				counts := map[string]int{}
-				kept := []Item{}
-				for _, it := range items {
-					key := it.KB + ":" + it.Path
-					if counts[key] < q.PerFile {
-						kept = append(kept, it)
-						counts[key]++
-					}
-				}
-				trace = append(trace, Step{Stage: "per_file", Count: len(kept), Note: fmt.Sprintf("removed %d candidates by per-file limit", len(items)-len(kept)), IDs: itemIDs(kept, 100)})
+				q.PerFile = plan.PerFile
+				kept, removed := ApplyPerFile(items, plan.PerFile)
+				trace = append(trace, Step{Stage: "per_file", Count: len(kept), Note: fmt.Sprintf("removed %d candidates by per-file limit", removed), IDs: itemIDs(kept, 100)})
 				items = kept
 			}
 		}
@@ -635,18 +606,10 @@ func (e *Engine) Run(ctx context.Context, action string, q Request, owner string
 		return resp, Err("MODE_UNSUPPORTED", "unknown or unimplemented action: "+action, 422)
 	}
 	trimmed := false
-	if action == "search.keyword" && q.PerFile > 0 {
+	if action == "search.keyword" && plan.PerFile > 0 {
 		uncappedTotal = len(items)
-		counts := map[string]int{}
-		kept := []Item{}
-		for _, it := range items {
-			key := it.KB + ":" + it.Path
-			if counts[key] < q.PerFile {
-				kept = append(kept, it)
-				counts[key]++
-			}
-		}
-		if len(kept) < len(items) {
+		kept, removed := ApplyPerFile(items, plan.PerFile)
+		if removed > 0 {
 			trimmed = true
 			if complete {
 				resp.Notes = append(resp.Notes, "per_file limits selected results, not the complete keyword count")
@@ -654,7 +617,7 @@ func (e *Engine) Run(ctx context.Context, action string, q Request, owner string
 		}
 		items = kept
 	}
-	if len(items) > e.capacity() {
+	if len(items) > plan.Capacity {
 		return resp, Err("RESULT_TOO_LARGE", "result cache capacity exceeded; narrow the scope", 422)
 	}
 	for _, it := range items {
@@ -697,7 +660,7 @@ func (e *Engine) Run(ctx context.Context, action string, q Request, owner string
 		handleCount = len(items)
 	}
 	if q.SaveScope != "none" && handleCount > 0 {
-		if handleCount > e.capacity() {
+		if handleCount > plan.Capacity {
 			if q.SaveScope == "required" {
 				return resp, Err("HANDLE_TOO_LARGE", "scope exceeds saved member limit", 422)
 			}
@@ -964,10 +927,10 @@ func (e *Engine) Page(ctx context.Context, q Request, owner string) (Response, e
 		return zero, Err("INVALID_ARGUMENT", "invalid cursor offset", 400)
 	}
 	if q.Limit == 0 {
-		q.Limit = 10
+		q.Limit = DefaultLimit
 	}
 	if q.MaxChars == 0 {
-		q.MaxChars = 8000
+		q.MaxChars = DefaultMaxChars
 	}
 	if d.Lazy {
 		d.ViewEpoch = c.Epoch

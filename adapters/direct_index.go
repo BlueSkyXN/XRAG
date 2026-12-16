@@ -277,32 +277,7 @@ func directFilter(q core.Request, kb, origin string) (map[string]any, error) {
 	return map[string]any{"must": must}, nil
 }
 func (d *Direct) CanSelectIndex(action string, q core.Request) bool {
-	if d.Q == nil || q.Within != "" {
-		return false
-	}
-	if action != "search.keyword" && action != "search.semantic" && action != "+ask" {
-		return false
-	}
-	if action == "+ask" && (core.Bool(q.Graph) || core.Bool(q.External) || core.Bool(q.Rerank)) {
-		return false
-	}
-	for _, f := range q.Filters {
-		if f.Op != "eq" && f.Op != "in" {
-			return false
-		}
-		switch f.Value.(type) {
-		case string, bool:
-		case []any:
-			for _, value := range f.Value.([]any) {
-				if _, ok := value.(string); !ok {
-					return false
-				}
-			}
-		default:
-			return false
-		}
-	}
-	return true
+	return core.CanDirectNativeSelect(d.Q != nil, action, q)
 }
 func (d *Direct) SelectIndex(ctx context.Context, action string, q core.Request, capacity int) (core.IndexSelection, error) {
 	if action == "+ask" {
@@ -341,7 +316,7 @@ func (d *Direct) selectIndex(ctx context.Context, action string, q core.Request,
 				Points []directPoint `json:"points"`
 			} `json:"result"`
 		}
-		e = d.Q.call(ctx, "POST", "/collections/"+d.Collection+"/points/query", map[string]any{"using": core.LexicalVectorName, "query": vec, "filter": filter, "limit": min(200, capacity), "with_payload": directMetadataFields, "with_vector": false}, &res)
+		e = d.Q.call(ctx, "POST", "/collections/"+d.Collection+"/points/query", map[string]any{"using": core.LexicalVectorName, "query": vec, "filter": filter, "limit": min(core.DefaultAskCandidateWindow, capacity), "with_payload": directMetadataFields, "with_vector": false}, &res)
 		if e != nil {
 			return out, e
 		}
@@ -359,7 +334,7 @@ func (d *Direct) selectIndex(ctx context.Context, action string, q core.Request,
 				Points []directPoint `json:"points"`
 			} `json:"result"`
 		}
-		e = d.Q.call(ctx, "POST", "/collections/"+d.Collection+"/points/query", map[string]any{"query": vec[0], "filter": filter, "limit": min(200, capacity), "with_payload": directMetadataFields, "with_vector": false}, &res)
+		e = d.Q.call(ctx, "POST", "/collections/"+d.Collection+"/points/query", map[string]any{"query": vec[0], "filter": filter, "limit": min(core.DefaultAskCandidateWindow, capacity), "with_payload": directMetadataFields, "with_vector": false}, &res)
 		if e != nil {
 			return out, e
 		}
@@ -460,9 +435,10 @@ func (d *Direct) selectIndex(ctx context.Context, action string, q core.Request,
 // selectAsk uses backend candidates, never an unfiltered corpus scroll. Optional
 // graph/rerank branches deliberately retain the shared planner until selected.
 func (d *Direct) selectAsk(ctx context.Context, q core.Request, capacity int) (core.IndexSelection, error) {
+	plan := core.PlanDirectAsk(q, d.Q != nil && d.Q.Embed != nil, capacity)
 	part := q
 	part.PerFile = 0
-	lex, err := d.selectLexical(ctx, part, min(capacity, 200), nil)
+	lex, err := d.selectLexical(ctx, part, plan.LexicalWindow, nil)
 	if err != nil {
 		return lex, err
 	}
@@ -474,8 +450,8 @@ func (d *Direct) selectAsk(ctx context.Context, q core.Request, capacity int) (c
 		lex.Items[i].Routes = []string{"keyword"}
 	}
 	routes := [][]core.Item{lex.Items}
-	if d.Q.Embed != nil && !core.Off(q.Semantic) {
-		sem, e := d.SelectIndex(ctx, "search.semantic", part, min(capacity, 200))
+	if plan.Semantic.Enabled {
+		sem, e := d.SelectIndex(ctx, "search.semantic", part, plan.LexicalWindow)
 		if e != nil {
 			return out, e
 		}
@@ -486,23 +462,11 @@ func (d *Direct) selectAsk(ctx context.Context, q core.Request, capacity int) (c
 		routes = append(routes, sem.Items)
 	}
 	out.Items = core.FuseRanked(routes)
-	per := q.PerFile
-	if per == 0 {
-		per = 3
-	}
-	counts := map[string]int{}
-	kept := []core.Item{}
-	for _, it := range out.Items {
-		k := it.KB + ":" + it.Path
-		if counts[k] < per {
-			kept = append(kept, it)
-			counts[k]++
-		}
-	}
+	kept, _ := core.ApplyPerFile(out.Items, plan.PerFile)
 	out.Items = kept
 	out.SelectedTotal = len(kept)
-	if len(out.Items) > capacity {
-		out.Items = out.Items[:capacity]
+	if len(out.Items) > plan.Capacity {
+		out.Items = out.Items[:plan.Capacity]
 	}
 	for _, it := range out.Items {
 		r, _ := core.DecodeRef(it.Ref)

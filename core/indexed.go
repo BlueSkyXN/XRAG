@@ -39,9 +39,11 @@ type ScopedLexicalReader interface {
 	SelectLexical(context.Context, View, string) (IndexSelection, error)
 }
 
-func (e *Engine) indexed(ctx context.Context, action string, q Request, owner string, resp Response, ir IndexedReader) (Response, error) {
+func (e *Engine) indexed(ctx context.Context, plan QueryPlan, owner string, resp Response, ir IndexedReader) (Response, error) {
 	start := time.Now()
-	sel, err := ir.SelectIndex(ctx, action, q, e.capacity())
+	action := plan.Action
+	q := plan.Request
+	sel, err := ir.SelectIndex(ctx, action, q, plan.Capacity)
 	if err != nil {
 		return resp, err
 	}
