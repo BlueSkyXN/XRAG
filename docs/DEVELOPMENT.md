@@ -74,6 +74,14 @@ python3 scripts/corpus_eval.py --docs 1000 10000 --seed 20261016 \
 
 生成器的输出目录须是新目录。评测使用 `bin/` 中程序，创建临时库，记录构建耗时、SQLite 大小、命中、延迟、精确计数和实际失败阶段。Server 大语料按来源上限拆分；`--server-only` 可跳过 local 并在报告中标记。
 
+查询路线对照：
+
+```bash
+python3 scripts/route_eval.py --report /tmp/xrag-route-eval.json --summary /tmp/xrag-route-eval.md
+```
+
+题集与合成资料在 `examples/route-eval/`，共 7 类题：精确编号、模糊描述、实体关系、组合条件、统计、无答案、版本。脚本从当前源码构建程序，启动临时 Server 与本机模拟模型服务，通过 MCP 逐题运行各条路线（关键词与原问句当关键词、grep、语义、`ask` 及其图/重排变体、过滤、计数链、图查询、引用回读），记录命中、计数、出处、步数、延迟和模型调用次数。Server 分有语义和无语义两个同语料知识库，另跑 local；direct 需要 Qdrant，不在其中。模拟语义与重排只说明流程和调用次数，不代表语义质量。除耗时外，同一 seed 的结果可逐项复现。
+
 `direct_recall_eval.py` 需要指定 Qdrant，会写独立测试集合；先检查其 `--help`、服务和清理范围。该基线使用确定性向量/协议 fixture 时，应按受控模型结果解释，真实模型联调另见 [LIVE_INTEGRATION.md](LIVE_INTEGRATION.md)。
 
 历史资源实验保留在 [RESOURCE_PROBE.md](RESOURCE_PROBE.md) 和 [RESOURCE_PROBE7.md](RESOURCE_PROBE7.md)，其数值只对应当时样本与环境。
