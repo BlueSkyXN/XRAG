@@ -115,7 +115,7 @@ func TestB2Step3ExecutionExplanationAcrossModesAndConsumers(t *testing.T) {
 	cfgFile := filepath.Join(t.TempDir(), "client.json")
 	cliBase := []string{"--config", cfgFile, "--server", ts.URL, "--key-file", keyFile}
 
-	// 1. Single-KB: semantic=false with independent rerank=true (T08).
+	// 1. Single-KB: semantic=false with independent rerank=true (T08), plus Diagnose per_file execution_status.
 	t.Run("single_kb_semantic_off_with_independent_rerank", func(t *testing.T) {
 		okEmbedCalls.Store(0)
 		okRerankCalls.Store(0)
@@ -148,6 +148,20 @@ func TestB2Step3ExecutionExplanationAcrossModesAndConsumers(t *testing.T) {
 		}
 		if rt := findRoute(t, ex, "rerank"); rt.Status != core.ExecStatusExecuted || rt.Count == nil || *rt.Count != 1 {
 			t.Fatalf("expected rerank executed, got %+v", rt)
+		}
+		diag, err := s.Diagnose(ctx, principal, resp.QueryID, "kb_exec", "exec.md", "EXPLAINTOKEN")
+		must(t, err)
+		foundPerFile := false
+		for _, st := range diag["stages"].([]map[string]any) {
+			if st["stage"] == "per_file" {
+				foundPerFile = true
+				if st["execution_status"] != core.ExecStatusExecuted || st["ids_complete"] != true || st["status"] != "observed" {
+					t.Fatalf("Diagnose per_file stage must report execution_status=executed and observed: %+v", st)
+				}
+			}
+		}
+		if !foundPerFile {
+			t.Fatalf("Diagnose missing per_file stage: %+v", diag["stages"])
 		}
 	})
 
@@ -189,6 +203,33 @@ func TestB2Step3ExecutionExplanationAcrossModesAndConsumers(t *testing.T) {
 		semSkip, _ := core.ExtractKBExecution(semResp.Strategy, "kb_skip")
 		if semExec.Status != core.ExecStatusExecuted || semSkip.Status != core.ExecStatusSkipped {
 			t.Fatalf("expected kb_exec=executed and kb_skip=skipped for search.semantic, got %+v / %+v", semExec, semSkip)
+		}
+
+		// Filtered multi-KB where BOTH KBs have embeddings & published vectors, but filter leaves
+		// 0 in-scope documents in kb_exec2: must report skipped:no_candidates (NOT no_vector_projection).
+		must(t, s.CreateKB(ctx, "kb_exec2", "Executed KB 2"))
+		pubInKB(t, s, "kb_exec2", "only-in-kb2.md", "# KB2\n\nEXPLAINTOKEN appears in kb_exec2.\n", &okEmbedEp, []float64{1, 0})
+		_, err = s.SetKBSettings(ctx, "kb_exec2", store.KBSettings{
+			Providers: &adapters.Config{Embedding: &okEmbedEp},
+		}, 0)
+		must(t, err)
+		keyAll, err := s.CreateKey(ctx, "b2-step3-filtered", "admin", []string{"kb_exec", "kb_exec2"})
+		must(t, err)
+		pAll, err := s.Authenticate(ctx, keyAll)
+		must(t, err)
+		filteredAny, err := app.Execute(ctx, pAll, "+ask", []byte(`{"kbs":["kb_exec","kb_exec2"],"q":"EXPLAINTOKEN","filters":[{"field":"path","op":"eq","value":"exec.md"}],"trace":true}`))
+		must(t, err)
+		filteredResp := filteredAny.(core.Response)
+		ex2, ok := core.ExtractKBExecution(filteredResp.Strategy, "kb_exec2")
+		if !ok {
+			t.Fatalf("missing kb_exec2 execution summary: %+v", filteredResp.Strategy)
+		}
+		sem2 := findRoute(t, ex2, "semantic")
+		if sem2.Status != core.ExecStatusSkipped || sem2.Reason != "no_candidates" {
+			t.Fatalf("filtered-empty KB with valid vectors must report semantic skipped:no_candidates (not no_vector_projection), got %+v", sem2)
+		}
+		if strings.Contains(strings.Join(filteredResp.Notes, "\n"), "no_vector_projection") {
+			t.Fatalf("notes must not falsely blame no_vector_projection for filtered-empty KB: %+v", filteredResp.Notes)
 		}
 	})
 

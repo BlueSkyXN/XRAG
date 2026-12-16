@@ -191,6 +191,40 @@ func TestB2Step1BaselinePlanEquivalenceAcrossModes(t *testing.T) {
 		if embedCalls.Load() != prevEmbed || rerankCalls.Load() != prevRerank {
 			t.Fatalf("refused queries must not invoke models")
 		}
+
+		// 7. Legacy inline non-compact handle (h.View.Compact==false) with >200 lexical items
+		// must NOT apply compact 200-item keyword_candidate_window truncation (pre-B2 equivalence).
+		var bigSB strings.Builder
+		bigSB.WriteString("# Legacy\n")
+		for i := 1; i <= 205; i++ {
+			bigSB.WriteString(fmt.Sprintf("\n## Sec %03d\nLEGACYWIN item %03d\n", i, i))
+		}
+		bigDoc := pub(t, s, "legacy_205.md", bigSB.String())
+		ids := make([]string, 0, len(bigDoc.Chunks))
+		for _, ch := range bigDoc.Chunks {
+			ids = append(ids, ch.ID)
+		}
+		epNow, err := s.Epoch(ctx)
+		must(t, err)
+		legacyHandle := core.ID("h_legacy_")
+		legacyPayload := map[string]any{
+			"view":  core.View{Origin: s.Origin, Epoch: epNow, Mode: "server", Compact: false, Documents: []core.Document{bigDoc}},
+			"ids":   ids,
+			"basis": "corpus",
+		}
+		must(t, s.PutCache(ctx, legacyHandle, core.Cache{
+			Kind: "handle", Owner: "tester", Expires: 4102444800, Epoch: epNow, Kbs: []string{"demo"},
+			Data: json.RawMessage(core.JSON(legacyPayload)),
+		}))
+		rLegacy := run(t, eng, "+ask", core.Request{Q: "LEGACYWIN", Within: legacyHandle, Semantic: &no, PerFile: 250, Limit: 10, Trace: true})
+		for _, st := range rLegacy.Trace {
+			if st.Stage == "keyword_candidate_window" {
+				t.Fatalf("non-compact legacy inline handle must not trigger compact keyword_candidate_window: %+v", rLegacy.Trace)
+			}
+			if st.Stage == "fusion" && st.Count != 205 {
+				t.Fatalf("expected all 205 lexical candidates preserved in fusion for non-compact legacy handle, got %d", st.Count)
+			}
+		}
 	})
 
 	t.Run("local_identity_order_and_errors", func(t *testing.T) {

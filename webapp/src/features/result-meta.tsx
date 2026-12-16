@@ -25,6 +25,7 @@ const stageNames: Record<string, { label: string; route?: Stage['route']; unit?:
 const skipReasonLabels: Record<string, string> = {
   explicit_off: '请求显式关闭语义检索，未执行',
   not_configured: '未配置向量模型，未执行',
+  no_candidates: '当前范围内无候选参与语义检索，未执行',
   no_vector_projection: '当前知识库缺少可用向量投影，未执行',
   aborted_after_sibling_failure: '同次跨库语义路线失败后中止'
 }

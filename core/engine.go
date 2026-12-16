@@ -464,7 +464,7 @@ func (e *Engine) Run(ctx context.Context, action string, q Request, owner string
 			trace = append(trace, Step{Stage: "keyword", Count: len(items), IDs: itemIDs(items, 30), Status: ExecStatusExecuted})
 			if action == "+ask" {
 				complete = false
-				if plan.LexicalWindow > 0 && len(items) > plan.LexicalWindow {
+				if view.Compact && plan.LexicalWindow > 0 && len(items) > plan.LexicalWindow {
 					items = items[:plan.LexicalWindow]
 					trace = append(trace, Step{Stage: "keyword_candidate_window", Count: len(items), Note: fmt.Sprintf("hybrid retrieval uses at most %d lexical candidates; not an exhaustive result", plan.LexicalWindow)})
 				}
@@ -629,7 +629,7 @@ func (e *Engine) Run(ctx context.Context, action string, q Request, owner string
 				}
 				q.PerFile = plan.PerFile
 				kept, removed := ApplyPerFile(items, plan.PerFile)
-				trace = append(trace, Step{Stage: "per_file", Count: len(kept), Note: fmt.Sprintf("removed %d candidates by per-file limit", removed), IDs: itemIDs(kept, 100)})
+				trace = append(trace, Step{Stage: "per_file", Count: len(kept), Note: fmt.Sprintf("removed %d candidates by per-file limit", removed), IDs: itemIDs(kept, 100), Status: ExecStatusExecuted})
 				items = kept
 			}
 		}

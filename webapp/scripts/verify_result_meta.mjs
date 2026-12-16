@@ -198,4 +198,23 @@ const failStages = meta.pipelineStages(semFailed, true)
 assert.equal(failStages[1].label, '语义 · 失败')
 assert.ok(failStages[1].title.includes('BACKEND_UNAVAILABLE'), failStages[1].title)
 
+const semNoCand = makeResponse({
+  action: '+ask',
+  trace: [{ stage: 'keyword', count: 0, duration_ms: 1 }],
+  strategy: {
+    name: '+ask',
+    semantic: false,
+    by_kb: {
+      kb_a: {
+        kb: 'kb_a',
+        status: 'executed',
+        routes: [{ route: 'semantic', status: 'skipped', reason: 'no_candidates' }]
+      }
+    }
+  }
+})
+const noCandStages = meta.pipelineStages(semNoCand, true)
+assert.equal(noCandStages[1].label, '语义 · 跳过')
+assert.ok(noCandStages[1].title.includes('无候选'), noCandStages[1].title)
+
 console.log('ALL 9 webapp result-meta & rendered UI assertions PASSED')

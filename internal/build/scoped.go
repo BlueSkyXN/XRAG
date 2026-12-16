@@ -112,6 +112,7 @@ func searchScopedSemantic(ctx context.Context, st *store.Store, resolve kbResolv
 	groups := map[string]core.View{}
 	cfgs := map[string]adapters.Config{}
 	collections := map[string]map[string]string{}
+	hasDocs := map[string]bool{}
 	hasVectors := map[string]bool{}
 	seenKBs := map[string]bool{}
 	if obs != nil {
@@ -121,6 +122,9 @@ func searchScopedSemantic(ctx context.Context, st *store.Store, resolve kbResolv
 	}
 	for _, d := range v.Documents {
 		seenKBs[d.KB] = true
+		if len(d.Chunks) > 0 {
+			hasDocs[d.KB] = true
+		}
 		byGen := map[string][]core.Chunk{}
 		for _, c := range d.Chunks {
 			if c.VectorState == "failed" || c.Generation == "" {
@@ -188,7 +192,13 @@ func searchScopedSemantic(ctx context.Context, st *store.Store, resolve kbResolv
 			if er == nil && !qcfg.HasEmbedding() {
 				obs.RecordRoute(kb, core.RouteExecution{Route: "semantic", Status: core.ExecStatusSkipped, Reason: "not_configured"})
 			} else if len(groups) == 0 {
-				obs.RecordRoute(kb, core.RouteExecution{Route: "semantic", Status: core.ExecStatusFailed, Reason: "no_vector_projection", Code: "CAPABILITY_UNAVAILABLE"})
+				reason := "no_vector_projection"
+				if !hasDocs[kb] {
+					reason = "no_candidates"
+				}
+				obs.RecordRoute(kb, core.RouteExecution{Route: "semantic", Status: core.ExecStatusFailed, Reason: reason, Code: "CAPABILITY_UNAVAILABLE"})
+			} else if !hasDocs[kb] {
+				obs.RecordRoute(kb, core.RouteExecution{Route: "semantic", Status: core.ExecStatusSkipped, Reason: "no_candidates"})
 			} else {
 				obs.RecordRoute(kb, core.RouteExecution{Route: "semantic", Status: core.ExecStatusSkipped, Reason: "no_vector_projection"})
 			}

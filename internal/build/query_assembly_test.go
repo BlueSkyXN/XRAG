@@ -132,6 +132,7 @@ func TestQueryAssemblerWholesaleProviderOverrideAndImmutability(t *testing.T) {
 		Config: adapters.Config{
 			Embedding: &defEmbed,
 			Rerank:    &defRerank,
+			External:  []adapters.ExternalConfig{{ID: "ext1", URL: "http://127.0.0.1:10003", Kbs: []string{"remote-a"}}},
 		},
 	}
 
@@ -142,20 +143,23 @@ func TestQueryAssemblerWholesaleProviderOverrideAndImmutability(t *testing.T) {
 
 	defCfg, _ := assembly.ConfigFor("default_kb")
 	ovCfg, _ := assembly.ConfigFor("override_kb")
-	if !defCfg.HasEmbedding() || defCfg.Embedding.Model != "def-embed" || !defCfg.HasRerank() {
+	if !defCfg.HasEmbedding() || defCfg.Embedding.Model != "def-embed" || !defCfg.HasRerank() || len(defCfg.External) != 1 {
 		t.Fatalf("default_kb should inherit defaults: %+v", defCfg)
 	}
-	if !ovCfg.HasEmbedding() || ovCfg.Embedding.Model != "kb-embed" || ovCfg.HasRerank() {
-		t.Fatalf("override_kb must replace providers wholesale (rerank must be nil): %+v", ovCfg)
+	if !ovCfg.HasEmbedding() || ovCfg.Embedding.Model != "kb-embed" || ovCfg.HasRerank() || ovCfg.HasExternal() {
+		t.Fatalf("override_kb must replace providers wholesale (rerank/external must be empty): %+v", ovCfg)
 	}
 
-	// Mutating caller's Builder.Config or returned KBQueryConfig must not mutate the pinned QueryAssembly.
+	// Mutating caller's Builder.Config or returned KBQueryConfig (including External[i].Kbs)
+	// must not mutate the pinned QueryAssembly.
 	b.Config.Embedding.Model = "mutated-default"
+	b.Config.External[0].Kbs[0] = "mutated-remote"
+	defCfg.External[0].Kbs[0] = "mutated-copy-remote"
 	ovCfg.Embedding.Model = "mutated-copy"
 	defAgain, _ := assembly.ConfigFor("default_kb")
 	ovAgain, _ := assembly.ConfigFor("override_kb")
-	if defAgain.Embedding.Model != "def-embed" || ovAgain.Embedding.Model != "kb-embed" {
-		t.Fatalf("QueryAssembly was not immutable: def=%+v ov=%+v", defAgain.Embedding, ovAgain.Embedding)
+	if defAgain.Embedding.Model != "def-embed" || ovAgain.Embedding.Model != "kb-embed" || defAgain.External[0].Kbs[0] != "remote-a" {
+		t.Fatalf("QueryAssembly was not immutable: def=%+v ov=%+v ext=%+v", defAgain.Embedding, ovAgain.Embedding, defAgain.External)
 	}
 }
 

@@ -318,5 +318,10 @@ func cloneExternalConfigs(xs []adapters.ExternalConfig) []adapters.ExternalConfi
 	}
 	out := make([]adapters.ExternalConfig, len(xs))
 	copy(out, xs)
+	for i := range out {
+		if len(out[i].Kbs) > 0 {
+			out[i].Kbs = append([]string(nil), out[i].Kbs...)
+		}
+	}
 	return out
 }
