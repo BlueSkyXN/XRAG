@@ -5,30 +5,30 @@ description: Use XRAG to search documents, inspect source-backed relationships, 
 
 # XRAG Agent 使用说明
 
-先用 kb_discover 了解**所选KB与当前模式**的实际能力。+ask/ask只组合搜索，不生成最终答案；现在可显式启用research工具组执行有界调查或固定配方。不要杜撰可调用工具。
+按当前 `tools/list` 选择工具和参数。目标库、字段或能力不明确时用 `kb_discover`，已知目标库可直接查关键词或回读引用。工具支持时用 `compact=true` 精简响应，需要完整诊断时用 `trace=true`。调查或固定配方使用显式启用的 research 工具组。
 
 ## 选择动作
 
 | 意图 | 动作 |
 |---|---|
-| 编号/关键词 | search_keyword；先从问句取出关键词再传，所有词都须出现，0 条只说明这组词没有同时出现；总数单位是匹配块，不是客户数；数文件时把handle交给files_tree |
+| 编号/关键词 | 提取关键词交给 `search_keyword`，所有词都须出现。严格计数传 `require_complete=true`，默认数块。Server 和 Local 数文件优先用 `count_by=files`，`matched_chunks` 另报命中块数。旧版用 `save_scope=required` 保存完整命中范围，省略 `per_file`，有命中时用 `files_tree(within=handle)` 数文件 |
 | 同义、模糊表述 | 配置可用时 search_semantic；否则说明缺少模型 |
-| 自动合并候选 | ask；可启用图、重排、已登记external；semantic=false 时只用关键词、不调用模型；不是无限调查 |
-| 完整原文 | files_read；offset/length是Unicode字符，使用返回next_offset |
+| 自动合并候选 | `ask` 返回候选。`semantic=false` 跳过嵌入，图、重排和外部检索分别控制。`schedule=true` 最多追加一步，检查 `strategy.schedule.stop_reason`。问题同时要原因和措施时分别核对两类依据 |
+| 完整原文 | `files_read` 传单个 `ref` 固定版本，用 `data.next_offset` 续读。批量传 1–32 个原文 `refs`，按 `data.reads[].index` 对应输入，逐项检查 `status`。批量时 `returned=0`，用 `data.reads` 判断实际读到哪些内容 |
 | 跨块正则 | files_grep；按允许原文范围匹配，不拼接不连续范围 |
-| 对象/关系 | graph_entity/neighbors/path；方向和出处一起阅读 |
+| 对象/关系 | 用 `graph_entity` 确认实体。`graph_neighbors`、`graph_path` 可传 `include_evidence=true`。逐跳核实方向，按 `evidence_index` 核对 `data.evidence.reads`，0 是有效索引。缺少的依据用 `support_refs` 补读。需覆盖未入图的现场记录时，在相同范围内用 `search_keyword` 查正文 |
 | 继续结果页 | results_page(result_id,cursor)，不重搜冒充下一页 |
 | 限定资料 | 把上一次结果的 handle 作为 within；每条关系支撑也在范围内 |
 | 扩大关联 | scope_expand；仍遵守filters和KB范围 |
 | 已有检索服务 | search_external；必须事先登记，不发送任意URL |
 
-检索结果带三样东西：ref 交给 files_read 读取固定版本的原文；handle 作为后续查询的 within，在同一范围里继续缩小（24 小时内有效；只有 scope_expand 会取到范围外、标注了同一实体的块）；result_id 和 next_cursor 交给 results_page 翻页（10 分钟内有效），不重新检索。
+准确计数先核对 `total` 的数值、单位、范围、精度和计算完成状态，再检查 `coverage` 是否有部分失败或近似召回。语义 Top K 和候选内计数不能外推至全集。图路径说明已登记的关系，缺边不能排除现实关联。有路径也不能据此推断因果，支撑块数不能当作概率。
 
-五种常见误用：语义TopK不代表全集；没有图边不证明现实无关联；关系路径不是因果；支持块数不是事实概率；显示10条不等于只算了10条。
+将 `handle` 传给 `within` 前，核对 `saved_scope` 中的成员数、单位和范围属性。旧版用 `handle_describe` 核对。句柄有效期 24 小时，冻结结果有效期 10 分钟。缺少句柄时不要省略指定范围继续查询。
 
 ## 依据与沉淀
 
-文档用返回ref；纯统计可用summary_ref；路径/关系用各项ref。Read能返回原文或结构，不能强找一篇无关文档作为计数依据。路径和统计采用后保存结构、范围、资料依赖，资料撤回时停止使用。
+引用原文时保留该段的 `ref`，纯统计用 `summary_ref`，路径和关系用各项的 `ref`。结构化结果用单个引用回读。复核原文时比较 `edition_id`，保留范围和资料依赖，资料撤回时停止使用。
 
 只有明确要求提交且write工具组已启用时，才调用 knowledge_submit（title/body_md/refs，可含applies_to、not_applies_to）。它只保存草稿，不发布、不写回。feedback_submit保存有用/无关/错误/过时反馈，不训练模型、不改排名。
 
@@ -36,7 +36,7 @@ description: Use XRAG to search documents, inspect source-backed relationships, 
 
 ## 模式与预算
 
-server：Server执行并使用发布视图。direct：已登记Qdrant/Neo4j布局，只读、backend_live；Neo4j-only可能没有文本。local：目录扫描，不建设知识索引。只保证操作结果含义一致，不保证排名、覆盖或时效相同。
+Server 使用发布视图。Direct 只读已登记的 Qdrant/Neo4j 布局，`coverage.consistency` 为 `direct_live`，仅有 Neo4j 时可能无法获取原文。Local 扫描当前目录，文件变化后需重新检索。
 
 配置的模型操作会消耗额度。query/build/eval/wiki共用各自运行的预算记录；预算不足、价格缺失或调用结果未知时说明状态，不建议自动无限重试。历史trace查看不发起新调用。
 

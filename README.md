@@ -2,7 +2,9 @@
 
 XRAG 把 Markdown/TXT 资料组织成可持续更新的知识库，提供关键词、语义和关系检索，保留可回读的文件版本，并支持知识草稿、Wiki、反馈评测与有界调查。工作台、CLI、HTTP 和 MCP 共用检索与任务能力；不配模型也能从文本检索开始使用。
 
-当前版本为 [0.11.0](https://github.com/BlueSkyXN/XRAG/releases/tag/v0.11.0)，包含 Agent/MCP 契约修复、范围内召回、范围与证据链统一、过滤下推、`+ask` 语义开关及 opt-in 有界调度。项目处于实验阶段，功能与验证边界统一见 [当前状态](docs/STATUS.md)。
+已发行版本为 [0.11.0](https://github.com/BlueSkyXN/XRAG/releases/tag/v0.11.0)。当前源码还提供按文件统计、精简响应、批量回读和逐跳取证。使用开发版连接 Server 时，请从同一份源码构建 Client 和 Server。项目处于实验阶段，验证范围见[当前状态](docs/STATUS.md)。
+
+第一次使用可以先跑[演示库](#快速开始)。给 Agent 接入时，按[检索实战](docs/AGENT_WORKFLOWS.md)从一个问题走到可核对的原文和统计结果。
 
 ```mermaid
 flowchart LR
@@ -29,7 +31,9 @@ make web
 bash demo.sh
 ```
 
-浏览器打开 `http://127.0.0.1:8765`，输入终端显示的 API Key。`demo.sh` 编译两个 Go 程序，初始化 `.xrag/`，导入合成示例并排队构建 `demo` 库。等任务完成后搜索 `E203`；按 Ctrl+C 停止，资料保留。
+浏览器打开 `http://127.0.0.1:8765`，输入终端显示的 API Key。等 `demo` 库构建完成后搜索 `E203`。按 Ctrl+C 停止，资料保留。
+
+`demo.sh` 编译两个 Go 程序。首次初始化时，Server 把 `examples/docs/` 复制到默认数据目录下的 `.xrag/sources/demo/`，以后构建读取这份副本。Local 模式直接读取命令中指定的目录。两边内容不一致时，先核对实际读取的文件。
 
 `make web` 安装前端锁定依赖并生成内嵌资源，前端有改动后需重新执行。只运行 `make build` 或 `demo.sh` 不会构建前端；缺少产物时 `/` 返回 503，API 与 MCP 仍可运行。默认启动不下载模型或外部数据库。
 
@@ -65,11 +69,20 @@ docker exec xrag cat /data/xrag/admin.key
 
 `search.keyword` 适合编号、关键词和完整计数；`+ask` 使用宽松词法召回，并按配置组合语义、图与重排，返回资料候选。需要多步调查与结论时使用 Research；固定步骤使用 Recipe。详见 [检索指南](docs/RETRIEVAL.md) 和 [调查与配方](docs/RESEARCH.md)。
 
-直接读取本地目录可以跳过 Server：
+直接读取本地目录可以跳过 Server。以下命令在仓库根目录执行。
 
 ```bash
 ./bin/xrag +ask "日志丢失怎么排查" --local ./examples/docs --kb demo
 ```
+
+用开发版 Client 可以在同一批资料上统计文件数。
+
+```bash
+./bin/xrag search keyword E203 --local ./examples/docs --kb demo \
+  --count-by files --limit 1 --compact --data '{"require_complete":true}'
+```
+
+原始示例中，2 个文件共命中 3 个文本块。本页只展示 1 块，仍可在全部 3 个命中块内继续检索。各字段含义见[开发版的查询选项](docs/RETRIEVAL.md#开发版的查询选项)。
 
 ## 选择接入方式
 
@@ -94,6 +107,7 @@ docker exec xrag cat /data/xrag/admin.key
 | 理解组件、存储和发布流程 | [架构图解](docs/ARCHITECTURE.md) |
 | 导入资料、持续更新、比较效果 | [来源与构建](docs/OPERATIONS.md) |
 | 检索、范围、分页、统计和固定引用 | [检索指南](docs/RETRIEVAL.md) |
+| 让 Agent 检索、筛选、核实关系和引用 | [检索实战](docs/AGENT_WORKFLOWS.md) · [API 与 MCP](docs/API_MCP.md) |
 | 模型、专业后端与三种 Client | [连接与配置](docs/CONNECTIONS.md) |
 | 草稿、Wiki、外部来源与写回 | [知识生命周期](docs/LIFECYCLE_AND_SOURCES.md) |
 | 角色、登录、配置与维护 | [日常管理](docs/PRODUCT_OPERATIONS.md) |

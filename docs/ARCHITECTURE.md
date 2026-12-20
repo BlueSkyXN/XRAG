@@ -77,6 +77,37 @@ flowchart LR
 
 产品版本、响应 `schema_version` 和磁盘 `store_schema` 分别承担发行、响应格式和磁盘兼容判断。当前值与升级边界见 [状态](STATUS.md)。
 
+## 开发版查询与证据
+
+一次检索会回答三个不同的问题。匹配了多少内容，看 `total`。后续查询可以用哪些成员，看 `handle` 和 `saved_scope`。本页实际交付了什么，看 `items` 和 `data`。三者分开计算，调用方才能在缩短页面或限制每文件条数后，继续引用原始统计。
+
+```mermaid
+flowchart TB
+    Scope["知识库、范围与过滤条件"] --> Match["检索与排序"]
+    Match --> Measure["裁剪前计数"]
+    Match --> Select["选择保留的成员"]
+    Select --> Handle["范围与成员信息"]
+    Select --> Freeze["冻结顺序与版本"]
+    Freeze --> Page["读取本页"]
+    More["results.page"] --> Page
+    Page --> Output["组装本次响应"]
+    Page -.-> Evidence["回读关系出处"]
+    Evidence --> Output
+    Measure --> Output
+    Handle --> Output
+    Output --> Format["完整或精简输出"]
+```
+
+| 决策 | 行为与原因 | 实现入口 |
+|---|---|---|
+| 如何按文件计数 | Server 索引按匹配文件版去重。若候选窗口提前装满，另在相同条件下统计全部匹配。Local 和范围内查询在裁剪前按知识库及文件版去重。计数无需遍历客户端页面 | [索引查询](../internal/store/indexed.go) · [通用查询](../core/engine.go) |
+| 如何保留可用范围 | `total.scope` 描述本次统计域。`saved_scope` 使用实际保存的成员和单位。每文件上限裁掉块后，续查范围降为候选集合，避免下一次查询把未保留的同文件内容算进去 | [范围分类](../core/scope.go) |
+| 何时自动补查 | `+ask` 在首轮候选上判断是否补查编号或补读同版本邻近块，最多一步。部分块范围不向外补读。处理原因和措施时分别检查缺口，新增整块和所需行窗口均要满足额外字符预算 | [调度器](../core/scheduler.go) |
+| 何时读取关系出处 | 查询先固定支撑引用，取页时再按知识库、版本和块去重。每条边通过页内索引指向共用的原文。批量回读按输入位置报告错误，Server 在交付前还会核对撤回记录 | [批量回读与图证据](../core/reads.go) |
+| 何时精简输出 | 交付时才移除冗余字段。Server 先记录诊断摘要，缓存保留原结果以支持下次完整翻页。MCP 工具展示和调用复用可用性检查，单次调用无需组装整份工具清单 | [响应处理](../core/output.go) · [Server](../internal/server/server.go) · [MCP](../protocols/mcp/mcp.go) |
+
+存储层的 `View.Compact` 控制何时加载正文。请求参数 `compact` 控制客户端看到哪些字段。前者减少查询时装入的正文，后者减少传入客户端的内容。详见[检索参数](RETRIEVAL.md#开发版的查询选项)和[评测口径](DEVELOPMENT.md#agent-工具开销与任务对照)。
+
 ## 固定引用与生命周期
 
 ```mermaid
@@ -92,7 +123,7 @@ flowchart LR
     GC --> Gone["已清理引用返回 REF_GONE"]
 ```
 
-`ref` 固定资料域、KB、路径及物化版/块身份。`path` 阅读选择当前发布文件，`ref` 阅读选择签发时版本。结果分页缓存保存有序身份，后续页按原版本补取正文，不重新检索。
+Server 的原文 `ref` 固定资料域、KB、路径及物化版或块身份。`path` 阅读选择当前发布文件，`ref` 阅读选择签发时版本。结果分页缓存保存有序身份，后续页按原版本补取正文。统计、路径等结果引用指向结构化结果，图关系的原文依据另见 `support_refs`。
 
 知识修订、反馈、题集、有效结果与任务等会持有引用，影响可清理版本。明确撤回优先于历史保留：数据仍在备份或历史存储里，也不能继续通过应用读取已撤回内容。详细操作见 [检索](RETRIEVAL.md)、[恢复](DATA_RECOVERY.md) 和 [维护](HISTORY_MAINTENANCE.md)。
 

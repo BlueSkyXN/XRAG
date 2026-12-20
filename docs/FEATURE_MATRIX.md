@@ -1,6 +1,6 @@
 # 当前功能索引
 
-保留原 F01–F66 编号，F67 为图片描述（面向 `0.11.0` 核对）。表格描述当前实现和操作边界；版本、测试环境与已知问题统一见 [STATUS.md](STATUS.md)。
+沿用 F01–F67 编号。表格以发行版 `0.11.0` 为基线，标有“开发版”的内容需要当前源码。版本、测试环境与已知问题见[当前状态](STATUS.md)。
 
 ## 资料与构建
 
@@ -37,13 +37,13 @@
 
 | ID | 功能 | 当前行为 |
 |---|---|---|
-| F25 | 关键词/编号 | Server FTS5 严格匹配与精确块计数；正文按页取 |
-| F26 | 文件树与原文 | 元数据树、按 path 当前文件、按 ref 固定版本和片段 |
+| F25 | 关键词/编号 | 严格匹配，默认按块计数。开发版 Server 和 Local 支持 `count_by=files`，另报 `matched_chunks` |
+| F26 | 文件树与原文 | 按 path 读当前文件，按 ref 读固定版本。开发版 `refs` 一次读取 1–32 个原文引用，共享字符预算，逐项报告状态 |
 | F27 | grep | 完整原文 RE2，可跨块；total 单位 matches |
 | F28 | within/字段 | 固定引用范围与请求过滤，不能隐式扩域 |
 | F29 | scope.expand | 显式扩大实体提及范围，继续应用 filters |
-| F30 | handle/result/cursor | 缓存有序身份并按原版本翻页；窗口/期限/撤回检查 |
-| F31 | +ask | 问句词处理、宽松词法、可选语义/图/重排；RRF 排名融合 |
+| F30 | handle/result/cursor | 按原版本翻页，检查身份、期限和撤回。开发版 `saved_scope` 给出句柄实际保存的成员数、单位和范围属性 |
+| F31 | +ask | 宽松词法、可选语义/图/重排、RRF 融合。可选一次有界补查。开发版分别检查原因与措施，并对追加整块校验预算 |
 | F32 | +context | 实体、关系、出处与相关已发布 Wiki |
 | F33 | 外部搜索 | 具名 XRAG peer 的实时检索和引用阅读 |
 | F34 | Discover | 当前配置与资料能力说明；无模型健康探测调用 |
@@ -52,7 +52,7 @@
 | F37 | Rerank | 显式 rerank 接口和已配置模型 |
 | F38 | Qdrant | 向量/词法稀疏索引、过滤、物理集合及 descriptor |
 | F39 | Neo4j | Query API v2 写入和按图前沿读取关系支撑 |
-| F40 | 图查询 | 实体、邻居、路径、提及块；保留方向与来源 |
+| F40 | 图查询 | 实体、邻居、路径、提及块。开发版邻居和路径支持 `include_evidence`，同页共用来源去重，按边核对出处 |
 | F41 | 图计数 | relations 与 support_count 分别记录 |
 | F42 | LLM 抽图 | 按库模型、类型/路径过滤、原文 evidence 校验 |
 | F43 | 插件 | parser/extractor 命名注册与 JSONL；按调用进程，无市场/沙箱/进程池 |
@@ -60,12 +60,12 @@
 | F45 | 向量代际与 GC | 登记模型身份/物理集合，保留期与持有者检查后离线回收空集合 |
 | F46 | server Client | XRAG Key、发布视图、读取与持久任务 |
 | F47 | local Client | MD/TXT 只读扫描；ask OR/BM25；最多 20,000 文件/50 MiB |
-| F48 | direct Client | 后端 binding、稀疏词法/语义候选、按点取正文；旧集合可回退并提示重建 |
-| F49 | Profile 与输出 | JSON/table、dry-run、配置隔离、输出文件拒绝覆盖 |
-| F50 | HTTP/MCP | JSON/SSE/stdio、取消、资源/提示、可选外部 OAuth 资源验证 |
+| F48 | direct Client | 后端 binding、稀疏词法/语义候选、按点取正文，旧集合可回退并提示重建。关键词检索按块返回，无法精确统计文件 |
+| F49 | Profile 与输出 | JSON/table、dry-run、配置隔离、输出文件拒绝覆盖。开发版支持 `--compact` 精简查询响应 |
+| F50 | HTTP/MCP | JSON/SSE/stdio、取消、资源/提示、可选外部 OAuth 资源验证。开发版支持单次 `compact` 和 stdio 会话默认精简 |
 | F51 | MCP 写工具 | 显式 write 组的草稿/反馈提交，受 Contributor 权限限制 |
 
-操作见 [检索指南](RETRIEVAL.md)、[API 与 MCP](API_MCP.md)。
+操作见[检索指南](RETRIEVAL.md)、[API 与 MCP](API_MCP.md) 和 [Agent 检索实战](AGENT_WORKFLOWS.md)。
 
 ## 知识、评测与维护
 
@@ -81,7 +81,7 @@
 | F59 | 题集与策略 | 批准后发布不可变题集、family/purpose、导出和同题比较 |
 | F60 | 诊断与留出 | 读取保存 trace/当前文件；字面题去重，无完整历史重放或语义盲评 |
 | F61 | 角色/Key | Reader/Contributor/Maintainer/Admin，范围与期限，永久 Admin 保护 |
-| F62 | 工作台/设置 | 按角色导航、概览、接入、配置、Key/密码登录入口 |
+| F62 | 工作台/设置 | 按角色导航、概览、接入、配置、Key/密码登录入口。开发版支持[统计文件数和逐跳查看原文](PRODUCT_OPERATIONS.md#开发版工作台检索) |
 | F63 | 备份/恢复 | 导出、SQLite 快照、新目录隔离恢复、已存外部投影恢复 |
 | F64 | 维护 | 备份计划、记录轮转、在线内容批次、离线 prune/集合 GC |
 | F65 | 构建交付 | Linux amd64 完整包、4 个纯 Client 包、源码、校验和、GHCR/HF workflow |

@@ -1,12 +1,12 @@
 # 检索、范围与引用
 
-先用 `kb discover` 查看当前资料与能力。以下命令假定已按 [README](../README.md) 保存 `team` profile，默认知识库为 `demo`。
+目标库、字段或可用能力尚未确定时，先用 `kb discover` 核对。带 `--profile team` 的命令假定已按 [README](../README.md#第一次查询) 连接默认演示库 `demo`。带 `--local` 的命令直接读取指定目录。要串起多个动作，见 [Agent 检索实战](AGENT_WORKFLOWS.md)。
 
 ## 按问题选择动作
 
 | 目的 | 动作 | 返回含义 |
 |---|---|---|
-| 找编号、关键词并统计 | `search.keyword` | 严格匹配；Server/local 可计算匹配块数 |
+| 找编号、关键词并统计 | `search.keyword` | 严格匹配。Server/local 默认统计块数，开发版也可按文件计数 |
 | 用自然语言找资料 | `+ask` | 宽松词法候选，可组合语义、图、重排与外部检索 |
 | 按含义找相近内容 | `search.semantic` | 需要 Embedding；Top K 候选 |
 | 核对原文或正则匹配 | `files.read` / `files.grep` | 固定版本阅读 / RE2 文本匹配 |
@@ -18,12 +18,116 @@
 ./bin/xrag kb discover --profile team
 ./bin/xrag search keyword E203 --profile team --trace
 ./bin/xrag +ask "日志丢失怎么排查" --profile team --trace
-./bin/xrag search semantic "日志丢失" --profile team
 ./bin/xrag graph neighbors --name 设备A --profile team
 ./bin/xrag graph path --from 设备A --to 日志事件 --profile team
 ```
 
-`+ask` 返回检索结果。关闭模型时也可使用词法路线；开启语义、重排等能力会调用配置的服务。已配置语义的知识库，传 `semantic=false` 可让单次 `+ask` 只用词法候选，不调用 embedding。实际采用的路线、候选数与回退原因以响应 `strategy`、`notes` 和 `trace` 为准。
+`+ask` 返回检索候选。传 `semantic=false` 可跳过本次查询向量生成。关系、重排和外部检索由各自的选项控制。只有在 `kb discover` 确认已配置 Embedding 后，才使用独立的 `search semantic`。实际采用的路线、候选数与回退原因见 `strategy`、`notes` 和 `trace`。
+
+## 开发版的查询选项
+
+本节使用当前源码。MCP 客户端先检查 `tools/list` 中对应工具的 `inputSchema`。使用 Server profile 时，Client 与 Server 都需支持这些参数。旧版的文件统计方法见[兼容旧服务](API_MCP.md#兼容旧服务)。
+
+### 数文件并保留匹配原文
+
+```bash
+./bin/xrag search keyword E203 --profile team \
+  --count-by files --limit 1 --compact --data '{"require_complete":true}'
+```
+
+默认演示库中，`manual/01-overview.md` 有 1 个命中块，`manual/02-errors.md` 有 2 个。后者的 E2030 段落也明确写出了 E203，因此计入匹配。翻页始终按块进行。
+
+| 字段 | 上例 | 再加 `per_file=1` |
+|---|---|---|
+| `total.value` / `total.unit` | 2 个文件 | 2 个文件 |
+| `matched_chunks` | 3 个块 | 3 个块 |
+| `returned` | 本页 1 块 | 本页 1 块 |
+| `saved_scope.members` / `unit` | 3 个块 | 2 个块 |
+| `saved_scope.basis` | `corpus` | `candidate`，原因是 `per_file` |
+
+将上例中 `--data` 后的 JSON 换成 `'{"require_complete":true,"per_file":1}'` 可复现右列。`total` 和 `matched_chunks` 在裁剪和分页前计算。Server 和 Local 默认按块计数，`count_by=files` 按匹配的文件版本去重，跨库同名文件分别计算。Direct 请求按文件计数会返回 `CAPABILITY_UNAVAILABLE`。
+
+签发 `handle` 时，`saved_scope` 描述下次传给 `within` 的范围。只在实际裁掉成员时标记 `reason=per_file`。如果输入范围本来就是候选集合，精确统计也只适用于该集合。
+
+### 缩短工具响应
+
+查询传 `compact=true` 或 CLI 加 `--compact`，可省略重复的块标识、哈希、原始分数和常规诊断。仍保留正文、固定引用、位置、统计、范围、截断与失败信息。支持 `trace` 的动作以 `trace=true` 优先。翻页可以重新选择是否精简，缓存中的顺序和引用保持不变。
+
+### 一次读取多份原文
+
+```bash
+./bin/xrag files read REF_A REF_B --profile team --max-chars 4000 --data '{"context_lines":2}'
+```
+
+把 `REF_A`、`REF_B` 换成同一资料域内的原文引用，或直接运行[筛选与批量回读示例](AGENT_WORKFLOWS.md#筛选后批量读原文)。HTTP/MCP 使用 `refs` 数组，和单个 `ref`、`path` 三选一。每批 1–32 个原文引用，支持文档、块和匹配区间。统计摘要、临时结果和外部服务引用请用单个 `ref` 回读。
+
+**先看 `data.reads[].status`。** 批量回读把原文放在 `data.reads`，`items` 为空，所以两条都成功时 `returned` 仍为 0。`total.value` 统计请求的引用数，单位为 `references`。每项的 `index` 按输入顺序从 0 开始，`data` 沿用单条原文结构。
+
+正文和行窗口按输入顺序共享 `max_chars`，默认 8,000 个 Unicode 字符，最多 200,000 个。`data.chars_used` 包含两者的实际字符数。每条引用各自应用相同的 `offset`、`length` 和 `context_lines`。单条 `length` 默认 8,000，最多 100,000。
+
+| 每项 status | 后续操作 |
+|---|---|
+| `ok` | 使用返回的原文和版本 |
+| `truncated` | 有 `data.next_offset` 时用原引用续读。`context_omitted=true` 表示完整行窗口超出剩余预算，可单独请求 |
+| `budget_exhausted` | 这一项尚未读取，可用原引用另起一批 |
+| `error` | 根据这一项的 `error.code` 处理，保留其他成功项 |
+
+单条引用失败时，其他项仍可返回。Server 在读取期间检测到来源撤回时，整批以 `VIEW_INVALIDATED` 失败，需要重新检索。
+
+### 按关系核对出处
+
+```bash
+./bin/xrag graph path --profile team --from 设备A --to 日志事件 \
+  --direction out --hops 2 --include-evidence --max-chars 4000
+```
+
+在演示库里，这条路径有两跳。它们来自同一个块，因此两个 `edges[].evidence_index` 都是 `0`，共享 `data.evidence.reads[0]` 的原文。用各条边的 `evidence` 核对其中不同的摘录。
+
+`graph_neighbors` 和 `graph_path` 可传 `include_evidence=true`。每页最多回读 32 个不同的范围内支撑块，超出数量见 `data.evidence.omitted`。缺少索引或读取不完整时，检查逐项状态，用 `support_refs` 分批补读。翻页继承原查询的取证选择，每页重新分配索引和字符预算。
+
+工作台的“关系”页选择“附上逐跳原文”后，每条关系会显示对应摘录。点击摘录可在原版本中核对上下文。图中只包含已登记关系，任务需要覆盖未标注的现场记录时，还应在原范围内查正文。
+
+## 让 ask 自动补查一次
+
+`+ask` 默认关闭补查。传 `--schedule`（HTTP/MCP 为 `schedule=true`）后，系统根据问题和首轮候选最多执行一步追加操作。追加步骤不调用模型。首轮语义、重排和外部检索仍按各自的配置执行。
+
+**查编号变体。** 在默认演示库中查询 `E-203`，可核对原文实际写法 `E203`。单个编号优先触发 `code_variant_supplement`。如果业务上连字符会区分不同编号，设置 `schedule_budget.allow_hyphen_variants=false`。需要精确统计时，按确认后的写法重新执行 `search keyword`。
+
+```bash
+./bin/xrag +ask E-203 --profile team --schedule --data '{"semantic":false}'
+```
+
+**补读相邻的原因或处理措施。** 下面直接读取[分段案例](../examples/route-eval/docs/cases/log-gap.md)所在的本地目录。开发版会分别检查问题要求的原因和措施。首条候选落在“现象”段且缺少所需依据时，尝试从同一文件版本的邻近窗口补入一个块。
+
+```bash
+./bin/xrag +ask "为什么设备本身工作正常，但后台看不到新的运行记录？如何处理？" \
+  --local ./examples/route-eval/docs/cases --kb demo --limit 5 --schedule \
+  --data '{"semantic":false,"schedule_budget":{"max_chars":1200,"context_lines":4}}'
+```
+
+查看 `strategy.schedule`。上例的 `follow_up_action` 是 `context_readback`，`stop_reason` 为 `completed`，`added_candidates` 为 1。核对 `log-gap.md` 的“原因”和“处理”两段，避免把其他文件的原因套在本案例上。
+
+将上例的 `schedule_budget.max_chars` 改为 `8`，补读会因 `budget_exhausted` 停止，`fallback_to_baseline=true`。开发版同时检查窗口新增字符和待加入的整块长度，任一超过上限都保留首轮候选。顶层 `max_chars` 只控制本页展示。
+
+| `schedule_budget` 字段 | 默认值 | 可选范围与作用 |
+|---|---|---|
+| `max_steps` | 1 | 0 或 1，允许追加的步骤数 |
+| `max_calls` | 1 | 0–4，追加步骤的底层调用上限 |
+| `max_chars` | 1,200 | 0–20,000，额外字符上限 |
+| `context_lines` | 4 | 1–20，在命中块上下各查多少行 |
+| `max_model_calls` | 0 | 只能为 0 |
+| `allow_hyphen_variants` | 自动 | 省略时仅在检查的首轮候选中未找到原写法才放宽连字符匹配 |
+
+用 `calls_used`、`extra_chars_used` 和 `model_calls_used` 核对实际用量。需要排查时先读 `stop_reason`，再看 `stop_detail` 和可用的 `next_step`。
+
+| 停止原因 | 下一步 |
+|---|---|
+| `completed` | 核对补入或提升的候选，确认原文支持所需结论 |
+| `not_triggered`、`no_new_evidence` | 本次未触发补查或没有新增依据，检查首轮候选 |
+| `budget_exhausted` | 核对触及的预算项，按需单独读取固定引用 |
+| `ambiguous` | 拆分多个编号，或先确认要核对的文件 |
+| `out_of_scope` | 检查 `within` 和可用后端。只含部分块的范围不能向外自动补读 |
+| `model_disabled`、`loop_guard` | 核对禁用的路线或重复操作，避免原样重试 |
 
 ## keyword 与 ask 的词法差异
 
@@ -47,7 +151,9 @@ flowchart TB
     Sem --> Fuse
     Graph --> Fuse
     Fuse --> Rank["可选重排"]
-    Rank --> Page["按页读取候选正文"]
+    Rank --> Limit["应用每文件上限"]
+    Limit --> Schedule["按需补查，最多一步"]
+    Schedule --> Page["按页读取候选正文"]
     Page --> Result["结果、引用、范围、trace"]
 ```
 
@@ -65,7 +171,9 @@ flowchart TB
   --data '{"offset":0,"length":3000}'
 ```
 
-`ref` 固定原文件版；普通更新后可继续读尚保留的旧版。字符区间按规范化文本的 Unicode code point 计算。查看 `content_truncated` 和区间后再继续阅读。明确撤回会使旧引用失效；已被清理的版本可能返回 `REF_GONE`。
+Server 上的原文 `ref` 固定文件版本。普通更新后可继续读仍保留的旧版，明确撤回会使对应引用失效。已清理的版本可能返回 `REF_GONE`。Local 文件发生变化后，旧引用可能返回 `SCOPE_CHANGED`，需要重新检索。
+
+字符区间按规范化文本的 Unicode 码点计算。列表条目带 `content_truncated=true` 时，用该条目的 `ref` 读原文。单条回读如有 `data.next_offset`，继续用同一 `ref` 并把它传给 `offset`，直到返回空值。
 
 `files.grep` 按完整原文执行 RE2 匹配，可跨分块；不把不连续的 `within` 区间拼成一段文本：
 
@@ -106,21 +214,23 @@ sequenceDiagram
   --data '{"result_id":"RESULT_ID","cursor":"NEXT_CURSOR","limit":20}'
 ```
 
-保存窗口默认最多 20,000 项。超出窗口时 `cache_complete=false`；要求完整 handle 会报 `HANDLE_TOO_LARGE`，应收窄范围。分页不会重新搜索或再次调用重排模型。句柄与结果还受身份、到期和撤回检查约束。
+结果缓存有效期为 10 分钟，`handle` 有效期为 24 小时。翻页沿用原查询的身份和知识库范围，不重新搜索或调用重排模型。保存窗口默认最多 20,000 项。超出窗口时 `cache_complete=false`，要求完整保存范围会报 `HANDLE_TOO_LARGE`，应收窄查询。零命中或 `save_scope=none` 时没有句柄。需要限定范围却没有句柄时，先解决范围保存问题，避免退回全库查询。
 
 ## 怎样理解数量与完整性
 
 | 字段 | 需要检查什么 |
 |---|---|
-| `returned` | 本次返回的条目数 |
-| `total.value / unit` | 匹配块、文件、匹配次数或关系；按动作读取单位 |
+| `returned` | 当前页 `items` 的长度。原文回读另看 `data` 或 `data.reads` |
+| `total.value / unit / scope` | 数量、计数单位及适用范围。候选范围内的统计只能用于该范围 |
+| `matched_chunks` | 开发版按文件计数时，裁剪和分页前的命中块数 |
+| `saved_scope` | 开发版签发 `handle` 时，后续可查的成员数、单位和范围属性 |
 | `total.accuracy / calculation_complete` | 是否精确、计算是否完成；Top K 通常没有全集总数 |
 | `coverage.execution_partial` | 是否存在执行失败或未完成路线 |
 | `coverage.display_truncated` | 当前展示是否被条数/字符上限截断 |
 | `coverage.approximate` | 是否涉及近似召回 |
 | `cache_complete` | 可翻页的缓存窗口是否保存了完整结果 |
 
-`keyword` 的 `total` 单位是 chunks，`grep` 是 matches，图邻居是 relations；`support_count` 单独表示支撑数量。业务上的客户数、事件数需要业务字段与统计定义，不能由文本命中数直接推得。`per_file` 限制展示选择，不改变原查询总量。
+`keyword` 的 `total` 默认单位是 chunks，`grep` 是 matches，图邻居是 relations；`support_count` 单独表示支撑数量。业务上的客户数、事件数需要业务字段与统计定义。`per_file` 限制选出成员，原查询总量保持不变。
 
 ## 性能与定位问题
 
