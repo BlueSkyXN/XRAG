@@ -22,13 +22,13 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from '../components/tabs'
 import { FeedbackDialog } from '../features/feedback-dialog'
 import { EmptyKb } from '../features/empty-kb'
 import { Reader, ReaderSheet } from '../features/reader'
-import { canCiteSummary, Completeness, emptyResultCopy, isCandidateHandle, itemRoutes, itemView, pipelineStages, rankingLabels, resultHeading, summaryCiteLabel, totalDuration, translateNote } from '../features/result-meta'
+import { canCiteSummary, Completeness, emptyResultCopy, isCandidateHandle, itemRoutes, itemView, pipelineStages, rankingLabels, resultHeading, savedScopeLabel, summaryCiteLabel, totalDuration, translateNote } from '../features/result-meta'
 
 type SearchAction = '+ask' | 'search.keyword' | 'search.semantic' | 'files.grep' | 'search.external'
 
 const actionLabels: Record<SearchAction, { label: string; hint: string }> = {
   '+ask': { label: '组合检索', hint: '组合关键词、语义与关系结果' },
-  'search.keyword': { label: '关键词', hint: '编号与关键词，完成时给出精确块数' },
+  'search.keyword': { label: '关键词', hint: '按编号或关键词查找，可统计文件数' },
   'search.semantic': { label: '语义', hint: '按语义相似度返回候选结果' },
   'files.grep': { label: '原文正则', hint: '在已发布原文里逐行匹配正则' },
   'search.external': { label: '外部服务', hint: '调用已登记的外部 XRAG 检索' }
@@ -170,6 +170,7 @@ export default function SearchPage() {
   const [text, setText] = useState(location.search.get('q') ?? '')
   const [graph, setGraph] = useState(false)
   const [rerank, setRerank] = useState(false)
+  const [countFiles, setCountFiles] = useState(false)
   const [trace, setTrace] = useState(true)
   const [limit, setLimit] = useState(10)
   const [filters, setFilters] = useState<Filters>({})
@@ -234,6 +235,7 @@ export default function SearchPage() {
     body.limit = limit
     if (trace) body.trace = true
     if (scope) body.within = scope.handle
+    if (action === 'search.keyword' && countFiles) body.count_by = 'files'
     if (action === '+ask' && graph) body.graph = true
     if (action === '+ask' && rerank) body.rerank = true
     const f = Object.entries(filters)
@@ -372,6 +374,11 @@ export default function SearchPage() {
 
         <div className="flex flex-wrap items-center gap-1.5 border-t px-3.5 py-2">
           <span className="mr-0.5 text-xs text-faint">选项</span>
+          {action === 'search.keyword' && (
+            <Chip pressed={countFiles} onClick={() => setCountFiles(v => !v)} title="同一文件只计一次，列表保留各处命中的原文">
+              <code>--count-by files</code> 统计文件数
+            </Chip>
+          )}
           {action === '+ask' && (
             <Chip pressed={graph} onClick={() => setGraph(v => !v)} title="把显式关系涉及的文本块作为补充候选">
               <code>--graph</code> 图关系补充
@@ -483,7 +490,7 @@ export default function SearchPage() {
                       className="inline-flex h-7 items-center gap-2 rounded-md border border-line-strong pl-2.5 pr-1 text-xs"
                       title={candidateHandle ? '仅保存本次候选集合（有效期 24 小时），后续筛选将限定在这些候选中。' : '保存本次检索范围（有效期 24 小时），可在其中继续筛选。'}
                     >
-                      {candidateHandle ? '候选范围' : '范围'} <code className="text-fg">{tail(response.handle, 10)}</code>
+                      {savedScopeLabel(response)} <code className="text-fg">{tail(response.handle, 10)}</code>
                       <Button
                         size="sm"
                         variant="subtle"

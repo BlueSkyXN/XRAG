@@ -204,6 +204,7 @@ func (s *Store) SelectIndex(ctx context.Context, action string, q core.Request, 
 		}
 		sort.Strings(groupKeys)
 
+		matchedFiles := 0
 		for _, k := range groupKeys {
 			editions := groups[k]
 			expression, er := core.DictionaryQuery(q.Q, words[k])
@@ -227,8 +228,8 @@ func (s *Store) SelectIndex(ctx context.Context, action string, q core.Request, 
 			groupTotal := 0
 			groupSelected := 0
 			groupItems := []core.Item{}
+			counts := map[string]int{}
 			if limit > 0 {
-				counts := map[string]int{}
 				stop := errors.New("selected enough")
 				if st != nil {
 					st.FTSQueriesRun++
@@ -286,16 +287,24 @@ func (s *Store) SelectIndex(ctx context.Context, action string, q core.Request, 
 			if !hitLimit {
 				out.Total += groupTotal
 				out.SelectedTotal += groupSelected
+				matchedFiles += len(counts)
 			} else {
 				if st != nil {
 					st.FTSQueriesRun++
 				}
-				rs, er := c.Query(`SELECT COUNT(*) n`+join, args...)
+				aggregate := "SELECT COUNT(*) n"
+				if q.CountBy == "files" {
+					aggregate += ",COUNT(DISTINCT ck.edition) files"
+				}
+				rs, er := c.Query(aggregate+join, args...)
 				if er != nil {
 					return er
 				}
 				n := int(db.Int(rs[0], "n"))
 				out.Total += n
+				if q.CountBy == "files" {
+					matchedFiles += int(db.Int(rs[0], "files"))
+				}
 				if q.PerFile > 0 {
 					if st != nil {
 						st.FTSQueriesRun++
@@ -310,6 +319,11 @@ func (s *Store) SelectIndex(ctx context.Context, action string, q core.Request, 
 				}
 			}
 			out.Items = append(out.Items, groupItems...)
+		}
+		// 每个文件版仅属于一个词典组。Total/SelectedTotal 保持块数，供窗口和裁剪判断。
+		if q.CountBy == "files" {
+			metric := core.Count(matchedFiles, "files", "corpus")
+			out.Metric = &metric
 		}
 		sort.Slice(out.Items, func(i, j int) bool {
 			if out.Items[i].Score == out.Items[j].Score {

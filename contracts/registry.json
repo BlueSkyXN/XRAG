@@ -5,7 +5,7 @@
     "cli": "kb discover",
     "tool": "kb_discover",
     "group": "core",
-    "description": "查看知识库的文件数、块数、可过滤字段（fields）以及语义、图等能力是否可用；先调用它再决定查法。不调用模型。",
+    "description": "查看知识库的文件数、块数、可过滤字段和配置能力。需要确认库、字段或可用能力时调用。已知目标库时可直接用关键词或引用查询。",
     "input": "kb_discover.json"
   },
   {
@@ -14,7 +14,7 @@
     "cli": "search keyword",
     "tool": "search_keyword",
     "group": "core",
-    "description": "严格关键词检索，所有词都须出现，适合编号、型号、专有名词和计数。total 是匹配的文本块数，不是业务实体数；server、local 模式总数精确，direct 模式总数未知。要数文件，用 save_scope=required 检索，再把返回的 handle 作为 files_tree 的 within。",
+    "description": "严格关键词检索，所有词都须出现。默认数匹配块，数文件用 count_by=files、require_complete=true，检查 total 的单位和范围。Server、local 可精确计数，direct 总数未知。要列出命中文件，把完整命中范围的 handle 作为 files_tree 的 within。",
     "input": "search_keyword.json"
   },
   {
@@ -50,7 +50,7 @@
     "cli": "files read",
     "tool": "files_read",
     "group": "core",
-    "description": "阅读原文。ref 读取检索结果签发时的版本：server 模式文件更新后仍可回读，local 模式文件改动后报 SCOPE_CHANGED，direct 模式数据重建后报 REF_GONE；path 读取当前版本。长文用 offset 和返回的 next_offset 分段续读。",
+    "description": "阅读原文。ref 读取签发时的版本，refs 批量回读原文并逐项返回状态，path 读取当前版本。Server 可读保留旧版，local 文件改动后报 SCOPE_CHANGED，direct 原版丢失报 REF_GONE。长文用 offset 和 next_offset 续读。",
     "input": "files_read.json"
   },
   {
@@ -68,7 +68,7 @@
     "cli": "graph neighbors",
     "tool": "graph_neighbors",
     "group": "core",
-    "description": "从一个实体出发沿关系查邻居，返回关系及其出处；within 同时限制关系出处。total 是关系数。",
+    "description": "从实体沿已登记的关系查邻居，within 限制关系出处。total 数关系。include_evidence=true 附每跳依据。需要覆盖未标注记录时，用 search_keyword 再查同一范围的正文。",
     "input": "graph_neighbors.json"
   },
   {
@@ -77,7 +77,7 @@
     "cli": "graph path",
     "tool": "graph_path",
     "group": "graph",
-    "description": "查两个实体之间的路径，只返回层数最少的那些（不超过 max_hops），保留关系的实际方向；更长的关联用 graph_neighbors 展开。连通不是因果。",
+    "description": "查两个实体之间不超过 max_hops 的最短路径，保留实际方向。include_evidence=true 附每跳依据。更长的关联用 graph_neighbors 展开，因果判断需要原文支持。",
     "input": "graph_path.json"
   },
   {

@@ -156,6 +156,18 @@ func PlanQuery(action string, q Request, caps PlanCapabilities, capacity int) (Q
 	if err := ValidateScheduleBudget(q.ScheduleBudget); err != nil {
 		return QueryPlan{}, err
 	}
+	if q.CountBy != "" && (action != "search.keyword" || (q.CountBy != "files" && q.CountBy != "chunks")) {
+		return QueryPlan{}, Err("INVALID_ARGUMENT", "use count_by=files or chunks with search.keyword", 400)
+	}
+	if q.CountBy == "files" && caps.Mode == "direct" {
+		return QueryPlan{}, Err("CAPABILITY_UNAVAILABLE", "direct mode cannot count files; use Server or local", 422)
+	}
+	if q.Refs != nil && (action != "files.read" || len(q.Refs) == 0 || len(q.Refs) > MaxBatchRefs || q.Ref != "" || q.Path != "" || q.Within != "") {
+		return QueryPlan{}, Err("INVALID_ARGUMENT", "provide 1 to 32 source refs without ref, path or within", 400)
+	}
+	if q.IncludeEvidence && action != "graph.path" && action != "graph.neighbors" {
+		return QueryPlan{}, Err("INVALID_ARGUMENT", "include_evidence requires graph.path or graph.neighbors", 400)
+	}
 
 	semSwitch := ResolveSwitch(q.Semantic)
 	graphSwitch := ResolveSwitch(q.Graph)

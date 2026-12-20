@@ -31,41 +31,75 @@ type request struct {
 	Params  json.RawMessage `json:"params"`
 }
 
+// MCP 只用 outputSchema 校验成功响应。错误走 content，工具列表不重复声明错误体。
+func querySchemas(action contracts.Action, chunksOnly bool) (map[string]any, map[string]any) {
+	input, output := contracts.Input(action), contracts.Output()
+	delete(input, "title")
+	delete(output, "title")
+	props := output["properties"].(map[string]any)
+	delete(props, "failure")
+	if (action.Action != "search.keyword" && action.Action != "results.page") || chunksOnly {
+		delete(props, "matched_chunks")
+	}
+	if action.Action == "kb.discover" || action.Action == "handles.describe" || action.Action == "files.read" {
+		delete(props, "handle")
+		delete(props, "saved_scope")
+		delete(props, "summary_ref")
+		delete(output, "dependentRequired")
+	}
+	if chunksOnly && action.Action == "search.keyword" {
+		delete(input["properties"].(map[string]any), "count_by")
+	}
+	return input, output
+}
+
+// 清单与实际调用共用可用性检查。单次调用无需重新组装所有工具的 Schema。
+func (s Server) available(a contracts.Action) bool {
+	groups := s.Toolsets
+	if groups == "" {
+		groups = "core"
+	}
+	if !strings.Contains(","+groups+",", ","+a.Group+",") {
+		return false
+	}
+	switch {
+	case a.Group == "write":
+		return s.AllowWrite
+	case a.Group == "research":
+		return s.AllowTasks
+	case a.Action == "image.describe":
+		return s.AllowImage
+	case a.Action == "search.semantic":
+		return s.Semantic
+	case strings.HasPrefix(a.Action, "graph.") || a.Action == "+context":
+		return s.Graph
+	case a.Action == "files.tree" || a.Action == "files.grep":
+		return !s.ChunksOnly
+	}
+	return true
+}
+
 func (s Server) Tools() []map[string]any {
 	ts := []map[string]any{}
-	groups := "," + s.Toolsets + ","
-	if s.Toolsets == "" {
-		groups = ",core,"
-	}
 	for _, a := range contracts.All {
-		if !strings.Contains(groups, ","+a.Group+",") {
+		if !s.available(a) {
 			continue
 		}
-		if a.Action == "search.semantic" && !s.Semantic {
-			continue
-		}
-		if (strings.HasPrefix(a.Action, "graph.") || a.Action == "+context") && !s.Graph {
-			continue
-		}
-		if s.ChunksOnly && (a.Action == "files.tree" || a.Action == "files.grep") {
-			continue
-		}
-		output := contracts.Output()
+		var input, output map[string]any
 		if a.Action == "image.describe" {
-			if !s.AllowImage {
-				continue
-			}
-			output = contracts.ImageOutput()
+			input, output = contracts.Input(a), contracts.ImageOutput()
+		} else {
+			input, output = querySchemas(a, s.ChunksOnly)
 		}
-		ts = append(ts, map[string]any{"name": a.Tool, "description": a.Description, "inputSchema": contracts.Input(a), "outputSchema": output, "annotations": map[string]any{"readOnlyHint": true, "openWorldHint": true}})
+		ts = append(ts, map[string]any{"name": a.Tool, "description": a.Description, "inputSchema": input, "outputSchema": output, "annotations": map[string]any{"readOnlyHint": true, "openWorldHint": true}})
 	}
-	if s.AllowWrite && strings.Contains(groups, ",write,") {
-		for _, a := range contracts.WriteActions {
+	for _, a := range contracts.WriteActions {
+		if s.available(a) {
 			ts = append(ts, map[string]any{"name": a.Tool, "description": a.Description, "inputSchema": contracts.Input(a), "outputSchema": contracts.WriteOutput(a), "annotations": map[string]any{"readOnlyHint": false, "destructiveHint": false, "openWorldHint": false}})
 		}
 	}
-	if s.AllowTasks && strings.Contains(groups, ",research,") {
-		for _, a := range contracts.TaskActions {
+	for _, a := range contracts.TaskActions {
+		if s.available(a) {
 			ts = append(ts, map[string]any{"name": a.Tool, "description": a.Description, "inputSchema": contracts.Input(a), "outputSchema": contracts.TaskOutput(a), "annotations": map[string]any{"readOnlyHint": a.Action == "task.status", "destructiveHint": false, "openWorldHint": true}})
 		}
 	}
@@ -98,7 +132,7 @@ func (s Server) Handle(ctx context.Context, b []byte) any {
 			caps["resources"] = map[string]any{}
 			caps["prompts"] = map[string]any{}
 		}
-		out["result"] = map[string]any{"protocolVersion": version, "serverInfo": map[string]any{"name": "xrag", "version": core.Version}, "capabilities": caps, "instructions": "Use tools for actions. Start with kb_discover; pass a result's handle as within to narrow later queries, read a result's ref with files_read, and continue with results_page. Research returns a durable XRAG job; disconnecting does not cancel it. Resources and prompts contain usage guidance, not extra privileges."}
+		out["result"] = map[string]any{"protocolVersion": version, "serverInfo": map[string]any{"name": "xrag", "version": core.Version}, "capabilities": caps, "instructions": "Use kb_discover when the KB, fields or capabilities are unclear. For shorter query results request compact=true. Use saved_scope to check a handle before passing it as within. Read pinned sources with files_read, continue with results_page. On Server/local, count files with search_keyword(count_by=files). Research jobs persist after disconnect. Resources and prompts grant no privileges."}
 
 	case "ping":
 		out["result"] = map[string]any{}
@@ -125,13 +159,7 @@ func (s Server) Handle(ctx context.Context, b []byte) any {
 		if !ok {
 			return rpcerr(-32602, "unknown tool")
 		}
-		available := false
-		for _, t := range s.Tools() {
-			if t["name"] == p.Name {
-				available = true
-			}
-		}
-		if !available {
+		if p.Name != a.Tool || !s.available(a) {
 			return rpcerr(-32602, "tool unavailable in selected toolsets")
 		}
 		if len(p.Arguments) == 0 {

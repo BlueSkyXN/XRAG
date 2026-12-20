@@ -95,6 +95,12 @@ func (e *Engine) indexed(ctx context.Context, plan QueryPlan, owner string, resp
 	if sel.Metric != nil {
 		resp.Total = *sel.Metric
 	}
+	if q.CountBy == "files" {
+		if resp.Total.Unit != "files" || !complete {
+			return resp, Err("CAPABILITY_UNAVAILABLE", "the index cannot count distinct files", 422)
+		}
+		resp.MatchedChunks = IntPtr(sel.Total)
+	}
 	if q.RequireComplete && !resp.Total.CalculationComplete {
 		return resp, Err("INCOMPLETE_RESULT", "this action cannot promise a complete corpus result", 422)
 	}
@@ -137,6 +143,7 @@ func (e *Engine) indexed(ctx context.Context, plan QueryPlan, owner string, resp
 			if err = e.Repo.PutCache(ctx, resp.Handle, Cache{Kind: "handle", Owner: owner, Expires: time.Now().Add(24 * time.Hour).Unix(), Epoch: sel.Epoch, Kbs: q.Kbs, Data: json.RawMessage(JSON(h))}); err != nil {
 				return resp, err
 			}
+			resp.SavedScope = describeSavedScope(h, cls.Trimmed)
 		}
 	}
 	epoch, err := e.Repo.Epoch(ctx)

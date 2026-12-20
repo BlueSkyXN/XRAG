@@ -291,6 +291,63 @@ class IsolationEnforcementTest(unittest.TestCase):
         self.assertTrue(r_sched_f['ok'])
 
 
+class QueryHelpersTest(unittest.TestCase):
+    def test_compact_requires_support_and_counts_batch_chars(self):
+        budget = ae.BudgetTracker(ae.BudgetConfig(max_read_chars=7))
+        with self.assertRaisesRegex(ValueError, 'compact'):
+            ae.McpToolSandbox(FakeMCPClient(), None, budget, mcp_profile='phase_a', authorized_kbs=['demo'], compact=True)
+        fake = FakeMCPClient(responses={'files_read': {'data': {'reads': [
+            {'status': 'ok', 'data': {'path': 'a.md', 'ref': 'r1', 'text': '甲乙', 'window': {'text': '另两字'}}},
+            {'status': 'error', 'error': {'code': 'REF_GONE'}},
+            {'status': 'ok', 'data': {'path': 'b.md', 'ref': 'r2', 'text': '第三段落'}},
+            {'status': 'budget_exhausted'},
+        ]}}})
+        for tool in fake.tools:
+            tool['inputSchema']['properties']['compact'] = {'type': 'boolean'}
+        sb = ae.McpToolSandbox(fake, None, budget, mcp_profile='phase_a', authorized_kbs=['demo'], compact=True)
+        result = sb.call('files_read', {'refs': ['r1', 'missing', 'r2', 'r3']})
+        self.assertTrue(fake.calls[0][1]['compact'])
+        self.assertEqual(7, budget.read_chars)
+        self.assertEqual(7, budget.explicit_read_chars)
+        self.assertTrue(budget.budget_exceeded)
+        self.assertEqual(3, sb.trace[0].raw_meta['source_reads'])
+        self.assertEqual('第三', result['data']['data']['reads'][2]['data']['text'])
+        self.assertEqual(['a.md', 'b.md'], [e['path'] for e in sb.trace[0].read_entries])
+
+    def test_count_by_requires_advertised_schema_and_respects_scope(self):
+        fake = FakeMCPClient(responses={'search_keyword': {
+            'total': _exact_total(2, 'files', 'candidate'),
+            'coverage': {'execution_partial': False, 'scope_basis': 'candidate'},
+        }})
+        next(t for t in fake.tools if t['name'] == 'search_keyword')['inputSchema']['properties']['count_by'] = {'type': 'string'}
+        sb = ae.McpToolSandbox(fake, None, ae.BudgetTracker(ae.BudgetConfig()), mcp_profile='phase_a', authorized_kbs=['demo'])
+        executor = ae.DeterministicPolicyExecutor(query_helpers=True)
+        payload = {'task': {'question': '有几份文件提到了 ZX-134？', 'kbs': ['demo']},
+                   'instructions': sb.instructions, 'tools': sb.tool_schemas()}
+        result = executor.run(payload, sb)
+        self.assertEqual(['search_keyword'], [name for name, _ in fake.calls])
+        self.assertEqual('files', fake.calls[0][1]['count_by'])
+        self.assertEqual('candidate', result.count_claim['scope'])
+        self.assertFalse(ae.Grader()._trace_supports_count(sb.trace, ae.CONTROL_GROUPS['E'], {'value': 2, 'unit': 'files'}))
+        payload['task']['kbs'] = ['demo', 'other']
+        executor.run(payload, sb)
+        self.assertEqual('kb_discover', fake.calls[1][0])
+
+    def test_inline_graph_evidence_is_counted_and_read(self):
+        source = {'path': 'manual/network.md', 'text': '节点及其出处', 'ref': 'src1'}
+        fake = FakeMCPClient(responses={'graph_neighbors': {
+            'items': [{'kind': 'relation', 'support_refs': ['src1']}],
+            'data': {'evidence': {'reads': [{'status': 'ok', 'data': source}]}},
+        }})
+        sb = ae.McpToolSandbox(fake, None, ae.BudgetTracker(ae.BudgetConfig()), mcp_profile='phase_a', authorized_kbs=['demo'])
+        sb.call('graph_neighbors', {'name': '测试', 'include_evidence': True})
+        rec = sb.trace[0]
+        self.assertEqual(len(source['text']), rec.read_chars)
+        self.assertEqual(len(source['text']), rec.explicit_read_chars)
+        self.assertEqual('src1', rec.read_entries[0]['ref'])
+        self.assertIn('manual/network.md', rec.retrieved_paths)
+
+
 class FailureAttributionTest(unittest.TestCase):
     def setUp(self):
         self.grader = ae.Grader(path_prefix='manual/')
@@ -608,6 +665,23 @@ class BudgetEnforcementTest(unittest.TestCase):
 
 
 class PluggableAdapterAndReportTest(unittest.TestCase):
+    def test_tool_response_cost_and_missing_usage(self):
+        def sample(usage):
+            tracker = ae.BudgetTracker(ae.BudgetConfig())
+            tracker.record_call(ms=1, response_chars=531, read_chars=47, explicit_read_chars=0)
+            tracker.record_llm_usage(usage)
+            return {'category': 'code', 'comparable': True, 'passed': True, 'cost': tracker.snapshot()}
+
+        first = sample({'input_tokens': 25, 'output_tokens': 15, 'cost_usd': 0.001})
+        second = sample({'prompt_tokens': 40, 'completion_tokens': 10, 'cost_usd': 0.002})
+        cost = ae.summarize_group_runs([first, second])['cost_efficiency']
+        self.assertEqual((531, 1062, 47), (cost['response_chars_avg'], cost['response_chars_total'], cost['read_chars_avg']))
+        self.assertEqual((65, 25, 90), (cost['input_tokens_total'], cost['output_tokens_total'], cost['tokens_total']))
+        self.assertAlmostEqual(0.003, cost['reported_cost_usd'])
+        partial = ae.summarize_group_runs([first, sample(None)])['cost_efficiency']
+        for key in ('tokens_total', 'input_tokens_total', 'output_tokens_total', 'reported_cost_usd'):
+            self.assertIsNone(partial[key])
+
     def test_external_adapter_blocked_without_explicit_opt_in_and_works_when_enabled(self):
         # Must refuse live adapter unless allow_live_model=True
         with self.assertRaises(RuntimeError):
@@ -721,6 +795,9 @@ class PluggableAdapterAndReportTest(unittest.TestCase):
             self.assertTrue(any('Direct' in g['scope'] for g in report['unexecuted_gaps']))
 
             md = ae.format_comparison_markdown(report)
+            self.assertIn('平均响应字符', md)
+            self.assertEqual(sum(r['cost']['response_chars'] for r in group_a['results']),
+                             group_a['summary']['cost_efficiency']['response_chars_total'])
             self.assertIn('## A–F 对照总表', md)
             self.assertIn('查不到', md)
             self.assertIn('找到了没读', md)

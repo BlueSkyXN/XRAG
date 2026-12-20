@@ -1,22 +1,22 @@
 # HTTP、CLI 与 MCP 接入
 
-多数读取动作共享 [contracts/registry.json](../contracts/registry.json) 的名称、路径和输入 Schema。管理、草稿与持久任务有独立处理器。当前版本（`0.11.0`）同时提供图片描述专用 HTTP、CLI 与 MCP 入口，使用方式见 [IMAGE_DESCRIBE.md](IMAGE_DESCRIBE.md)。
+多数读取动作共享 [contracts/registry.json](../contracts/registry.json) 的名称、路径和输入 Schema。管理、草稿与持久任务有独立处理器。当前版本（`0.12.0`）同时提供图片描述专用 HTTP、CLI 与 MCP 入口，使用方式见 [IMAGE_DESCRIBE.md](IMAGE_DESCRIBE.md)。
 
 ## 身份与请求
 
 HTTP API 使用 `Authorization: Bearer API_KEY` 与 `Content-Type: application/json`；工作台通过登录建立会话。MCP HTTP 只接受 Bearer，不能复用工作台 Cookie。API Key 的角色和 KB 范围由 Server 检查，见 [访问管理](PRODUCT_OPERATIONS.md)。
 
-常规读取动作用 POST，示例请求体：
+常规读取动作用 POST。以下请求体发送到 `/v1/search/keyword`，使用[默认演示库](../README.md#第一次查询)：
 
 ```json
 {"kbs":["demo"],"q":"E203","limit":10,"trace":true}
 ```
 
-发送到 `/v1/search/keyword`。CLI 对应：
+第一条 CLI 命令执行相同查询，第二条只预览请求：
 
 ```bash
 ./bin/xrag search keyword E203 --profile team --limit 10 --trace
-./bin/xrag search keyword --profile team --data @request.json --dry-run
+./bin/xrag search keyword --profile team --data '{"kbs":["demo"],"q":"E203","limit":10,"trace":true}' --dry-run
 ```
 
 常规检索响应包含 `items`、`total`、`coverage`、`result_id`、`next_cursor` 等字段，定义见 [响应 Schema](../contracts/response.schema.json) 和 [检索指南](RETRIEVAL.md)。管理路由、任务、图片描述各返回自己的对象，不能统一按检索响应解码。失败读取 `error.code/message/retryable`；检索也应检查 `failure` 与 `coverage.execution_partial`。
@@ -54,7 +54,7 @@ stdio 使用已有 Server profile：
 ./bin/xrag mcp --profile team --toolsets core,graph,files,utility,research
 ```
 
-在 Agent 客户端中把 `command` 设为 xrag 可执行文件的绝对路径，`args` 使用上面的参数。无稳定工作目录时，给 `--config` 传绝对路径。
+在 Agent 客户端中把 `command` 设为 xrag 可执行文件的绝对路径，`args` 从 `mcp` 开始逐项填写。无稳定工作目录时，给 `--config` 传绝对路径。
 
 HTTP 地址与请求头：
 
@@ -83,6 +83,54 @@ sequenceDiagram
     X-->>T: 结果或 job
     T-->>A: JSON-RPC JSON / SSE 响应
 ```
+
+### 查询参数与示例
+
+下面两个 JSON 对象分别作为 MCP `tools/call` 的 `params`。直接调用 HTTP 时，按[动作映射](#读取动作映射)选择 POST 路径，仅发送 `arguments` 中的对象。示例使用默认的 `demo` 库。
+
+**按文件统计**　发送至 `/v1/search/keyword`。
+
+```json
+{
+  "name": "search_keyword",
+  "arguments": {
+    "kbs": ["demo"], "q": "E203", "count_by": "files",
+    "require_complete": true, "limit": 1, "compact": true
+  }
+}
+```
+
+结果的 `total` 为 2 个文件，`matched_chunks` 为 3，`returned` 为 1。核对 `total.scope` 和 `coverage` 后再引用统计。下一页用 `result_id` 和 `next_cursor`，限定新查询用 `handle`。保存的成员和计量单位见 `saved_scope`。
+
+**逐跳回读**　发送至 `/v1/graph/path`。MCP 需要启用 `graph` 工具组。
+
+```json
+{
+  "name": "graph_path",
+  "arguments": {
+    "kbs": ["demo"], "from_id": "设备A", "to_id": "日志事件",
+    "direction": "out", "max_hops": 2, "include_evidence": true, "max_chars": 4000
+  }
+}
+```
+
+| 操作 | 请求字段 | 结果读取方式 |
+|---|---|---|
+| 在当前页取证 | `graph_neighbors` 或 `graph_path` 传 `include_evidence=true` | 用 `items[].edges[].evidence_index` 查 `data.evidence.reads`。索引从 0 开始，多条边可能共用一项 |
+| 另行批量读原文 | `files_read` 的 `refs` 传入 1–32 个原文引用，可取自 `support_refs` | 按 `data.reads[].index` 对应输入，逐项检查 `status`。即使全部读成功，`returned` 也为 0 |
+| 续读截断的原文 | `files_read` 传单个 `ref` 和上次的 `next_offset` 作为 `offset` | 读取 `data.text`，直到 `data.next_offset` 为空 |
+| 有界补查 | `ask` 传 `schedule=true`，按需设置 `schedule_budget` | 检查 `strategy.schedule.stop_reason`、用量及补入的依据 |
+
+`./bin/xrag mcp --profile team --compact` 让本次 stdio 会话默认精简查询响应。单次请求传 `compact=false` 可取完整字段。HTTP 和 MCP 也可逐次传 `compact=true`。支持 `trace` 的动作以 `trace=true` 优先。图片、写入与任务工具沿用各自的契约。完整流程见 [Agent 检索实战](AGENT_WORKFLOWS.md)。
+
+### 兼容旧服务
+
+先用 `tools/list` 核对工具和 `inputSchema.properties`。stdio 连接远端 Server 时，工具定义由本机 Client 提供，还需确认服务端支持相同参数。使用本节的新参数时，建议 Client 与 Server 均升级到 `0.12.0`。混用版本时，可先用上面的只读统计请求检查实际响应。
+
+- **没有 `count_by`**。在 Server 或 Local 上执行 `search_keyword`，设置 `require_complete=true` 和 `save_scope=required`，省略 `per_file`。精确零命中时直接结束。有命中且保存完整范围后，调用 `files_tree(within=handle)` 读取文件数。Direct 不支持这条统计流程。
+- **没有 `saved_scope`**。已有句柄时调用 `handle_describe(id=handle)` 核对成员数和单位。缺少句柄或句柄失效时，重新建立指定范围。
+- **没有 `refs` 或 `include_evidence`**。保留图查询的 `support_refs`，按可用能力批量读取或对每个原文引用单独调用 `files_read`。根据文件版本和支撑块核对每条边。
+- **没有 `compact`**。省略该参数并使用完整响应。若 stdio 启动参数带 `--compact`，请同时移除。
 
 ### 协议范围
 

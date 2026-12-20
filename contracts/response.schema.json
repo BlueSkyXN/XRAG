@@ -46,6 +46,25 @@
       "type": "integer",
       "minimum": 0
     },
+    "handle": {
+      "type": "string"
+    },
+    "saved_scope": {
+      "description": "本次保存的范围，供后续 within 使用。成员单位和数量可与原查询的 total 不同。",
+      "type": "object",
+      "properties": {
+        "members": { "type": "integer", "minimum": 0 },
+        "unit": { "enum": ["files", "chunks"] },
+        "basis": { "type": "string" },
+        "reason": { "type": "string" }
+      },
+      "required": ["members", "unit", "basis"]
+    },
+    "matched_chunks": {
+      "description": "count_by=files 时，裁剪和分页前的匹配块数。文件数见 total。",
+      "type": "integer",
+      "minimum": 0
+    },
     "total": {
       "type": "object",
       "properties": {
@@ -130,6 +149,9 @@
       ],
       "additionalProperties": false
     }
+  },
+  "dependentRequired": {
+    "saved_scope": ["handle"]
   },
   "required": [
     "schema_version",

@@ -93,9 +93,13 @@ func TestLocalQuestionRecallAndKeywordBaseline(t *testing.T) {
 			keyword.Handle = ""
 			keyword.NextCursor = ""
 			keyword.SummaryRef = ""
-			// 排除每次请求生成的结果句柄，保留条目顺序、分数、原文引用、计数及策略。
-			if core.JSON(keyword) != core.JSON(baseline[c.ID]) {
-				t.Errorf("keyword changed for %s\nGOT %s\nWANT %s", c.ID, core.JSON(keyword), core.JSON(baseline[c.ID]))
+			// 旧快照没有 saved_scope。这组查询未设 per_file，保存成员应为原始匹配全集。
+			want := baseline[c.ID]
+			if want.Total.Value != nil && *want.Total.Value > 0 {
+				want.SavedScope = &core.SavedScope{Members: *want.Total.Value, Unit: want.Total.Unit, Basis: want.Total.Scope}
+			}
+			if core.JSON(keyword) != core.JSON(want) {
+				t.Errorf("keyword changed for %s\nGOT %s\nWANT %s", c.ID, core.JSON(keyword), core.JSON(want))
 			}
 		})
 	}

@@ -19,6 +19,9 @@ const positional: Record<string, string> = {
 const flags: Record<string, string> = {
   limit: 'limit',
   max_chars: 'max-chars',
+  count_by: 'count-by',
+  include_evidence: 'include-evidence',
+  compact: 'compact',
   length: 'length',
   offset: 'offset',
   trace: 'trace',

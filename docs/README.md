@@ -1,6 +1,12 @@
 # XRAG 文档总览
 
-本目录面向 `0.11.0`。版本、存储标记、现场验证和已知问题集中在 [STATUS.md](STATUS.md)。首次运行从 [项目 README](../README.md) 开始。
+首次运行从 [项目 README](../README.md) 开始。本文档面向 `0.12.0`。使用旧版 Client 或 Server 时，先核对[兼容说明](API_MCP.md#兼容旧服务)。版本、存储标记和验证范围见[当前状态](STATUS.md)。
+
+## 试用检索与取证
+
+- **在工作台操作**。跟随[工作台检索示例](PRODUCT_OPERATIONS.md#工作台检索)，数出包含 `E203` 的文件，再查看设备与日志事件之间的逐跳原文。
+- **用 CLI 或 MCP 接入**。从 [Agent 检索实战](AGENT_WORKFLOWS.md) 选择任务，按[检索指南](RETRIEVAL.md#查询选项)核对参数、范围和读取状态。
+- **检查实现和开销**。先看[查询与证据的数据流](ARCHITECTURE.md#查询与证据)，再按[评测步骤](DEVELOPMENT.md#agent-工具开销与任务对照)分别比较调用次数和响应大小。
 
 ## 按任务找文档
 
@@ -8,9 +14,9 @@
 |---|---|---|
 | 理解系统怎么组成 | [架构图解](ARCHITECTURE.md) | 组件、构建发布、存储、固定引用 |
 | 导入并持续更新资料 | [来源与构建](OPERATIONS.md) | 目录/Git、触发策略、构建模式、任务与评测 |
-| 找资料并核对出处 | [检索指南](RETRIEVAL.md) | keyword、ask、semantic、图、分页、统计 |
+| 找资料并核对出处 | [检索指南](RETRIEVAL.md) | 关键词、语义、补查预算、文件统计、图关系、分页和原文 |
 | 连接模型或数据库 | [连接与配置](CONNECTIONS.md) | 配置优先级、Embedding/Chat/Rerank、direct |
-| 给脚本或 Agent 接入 | [API 与 MCP](API_MCP.md) | 动作映射、身份、工具组、OAuth、协议边界 |
+| 给脚本或 Agent 接入 | [API 与 MCP](API_MCP.md) · [检索实战](AGENT_WORKFLOWS.md) | 动作映射、工具组、调用示例、结果判断与协议边界 |
 | 执行多步调查 | [Research 与 Recipe](RESEARCH.md) | 任务、预算、固定范围、检查点与续跑 |
 | 描述图片内容 | [图片描述](IMAGE_DESCRIBE.md) | HTTP/CLI/MCP 功能、大小限制与用量 |
 | 整理与发布知识 | [知识生命周期与外部来源](LIFECYCLE_AND_SOURCES.md) | 草稿、Wiki、依据、写回、S3/WeKnora |
@@ -24,7 +30,8 @@
 
 ## 示例和契约
 
-- [examples/](../examples/) 提供配置和请求模板。`examples/docs/` 是合成检索语料；其中的编号、路径、分页样本用于测试。
+- [默认演示库](../examples/docs/) 包含 `E203`、设备A、组件B 和日志事件。用 `demo.sh` 导入后，Server 的文件路径带 `manual/` 前缀。Local 直接读取目录时使用相对路径。
+- [评测语料](../examples/route-eval/docs/) 单独存放了原因与处理分段、编号变体和统计等样本。使用这些资料的命令会明确指定目录。
 - [查询动作注册表](../contracts/registry.json)、[动作 Schema](../contracts/actions/)、[管理契约说明](../contracts/management/README.md) 给出机器可读结构。
 - [Agent 检索技能](../skills/xrag-retrieval/SKILL.md) 说明如何选择和组合工具。
 - [实现阶段索引](COMPLETION.md) 保留 M1–M6 规划与当前模块的对应关系。

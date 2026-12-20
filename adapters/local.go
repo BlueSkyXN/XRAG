@@ -83,18 +83,36 @@ func (l *Local) Snapshot(ctx context.Context, kbs []string) (core.View, error) {
 	return v, e
 }
 func (l *Local) Read(ctx context.Context, r core.Ref) (core.Document, *core.Chunk, string, error) {
-	d := core.Document{}
-	if r.Origin != l.Origin {
-		return d, nil, "", core.Err("REF_ORIGIN_MISMATCH", "choose the original local profile", 409)
+	return l.BatchReader()(ctx, r)
+}
+
+// BatchReader 只在同一批按序回读中共享目录快照，下一次调用重新检查文件变化。
+func (l *Local) BatchReader() core.ReferenceReader {
+	var view *core.View
+	return func(ctx context.Context, r core.Ref) (core.Document, *core.Chunk, string, error) {
+		d := core.Document{}
+		if r.Origin != l.Origin {
+			return d, nil, "", core.Err("REF_ORIGIN_MISMATCH", "choose the original local profile", 409)
+		}
+		if _, e := core.CleanPath(r.Path); e != nil {
+			return d, nil, "", e
+		}
+		if r.KB != l.KB {
+			return d, nil, "", core.Err("PERMISSION_DENIED", "local profile has a different KB namespace", 403)
+		}
+		if view == nil {
+			v, err := l.Snapshot(ctx, []string{r.KB})
+			if err != nil {
+				return d, nil, "", err
+			}
+			view = &v
+		}
+		return localReference(*view, r)
 	}
-	if _, e := core.CleanPath(r.Path); e != nil {
-		return d, nil, "", e
-	}
-	v, e := l.Snapshot(ctx, []string{r.KB})
-	if e != nil {
-		return d, nil, "", e
-	}
-	for _, d := range v.Documents {
+}
+
+func localReference(view core.View, r core.Ref) (core.Document, *core.Chunk, string, error) {
+	for _, d := range view.Documents {
 		if d.Path != r.Path {
 			continue
 		}
@@ -110,7 +128,7 @@ func (l *Local) Read(ctx context.Context, r core.Ref) (core.Document, *core.Chun
 			}
 		}
 	}
-	return d, nil, "", core.Err("REF_GONE", "local file/chunk no longer exists", 410)
+	return core.Document{}, nil, "", core.Err("REF_GONE", "local file/chunk no longer exists", 410)
 }
 func (l *Local) ValidateView(ctx context.Context, old core.View) error {
 	now, e := l.Snapshot(ctx, []string{l.KB})

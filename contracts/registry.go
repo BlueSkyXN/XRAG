@@ -97,6 +97,15 @@ func Validate(s map[string]any, v any) error {
 		}
 	}
 	if o, ok := v.(map[string]any); ok {
+		if deps, ok := s["dependentRequired"].(map[string]any); ok {
+			for key, required := range deps {
+				if _, present := o[key]; present {
+					if err := Validate(map[string]any{"required": required}, o); err != nil {
+						return fmt.Errorf("%s: %w", key, err)
+					}
+				}
+			}
+		}
 		if req, ok := s["required"].([]any); ok {
 			for _, k := range req {
 				if _, ok = o[k.(string)]; !ok {

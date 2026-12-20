@@ -3,6 +3,10 @@
   "title": "handles.describe",
   "type": "object",
   "properties": {
+    "compact": {
+      "description": "省略重复标识和常规诊断，默认关闭。",
+      "type": "boolean"
+    },
     "kbs": {
       "description": "须包含创建该 handle 时用到的知识库；当时没有指定 kbs 时可省略。",
       "type": "array",

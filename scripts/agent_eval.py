@@ -39,7 +39,7 @@ import route_eval as reval
 ROOT = SCRIPT_DIR.parent
 AGENT_CASES_PATH = ROOT / 'examples/route-eval/agent_cases.json'
 SKILL_PATH = ROOT / 'skills/xrag-retrieval/SKILL.md'
-HARNESS_REVISION = '2026-12-16.c4.2'
+HARNESS_REVISION = '2026-12-20.c4.3'
 
 FAILURE_CATEGORIES = (
     'not_found',
@@ -235,6 +235,9 @@ class BudgetTracker:
         self.rerank_requests = 0
         self.tool_errors = 0
         self.tokens_used: int | None = None
+        self.input_tokens: int | None = None
+        self.output_tokens: int | None = None
+        self.reported_cost_usd: float | None = None
         self.budget_exceeded = False
         self.exceeded_dimension: str | None = None
 
@@ -291,9 +294,17 @@ class BudgetTracker:
     def record_llm_usage(self, usage: dict[str, Any] | None) -> None:
         if not usage:
             return
+        incoming = usage.get('input_tokens', usage.get('prompt_tokens'))
+        outgoing = usage.get('output_tokens', usage.get('completion_tokens'))
+        if incoming is not None:
+            self.input_tokens = (self.input_tokens or 0) + int(incoming)
+        if outgoing is not None:
+            self.output_tokens = (self.output_tokens or 0) + int(outgoing)
+        if usage.get('cost_usd') is not None:
+            self.reported_cost_usd = (self.reported_cost_usd or 0) + float(usage['cost_usd'])
         total = usage.get('total_tokens')
-        if total is None and usage.get('prompt_tokens') is not None and usage.get('completion_tokens') is not None:
-            total = int(usage['prompt_tokens']) + int(usage['completion_tokens'])
+        if total is None and incoming is not None and outgoing is not None:
+            total = int(incoming) + int(outgoing)
         if total is not None:
             self.tokens_used = (self.tokens_used or 0) + int(total)
             if self.config.max_tokens is not None and self.tokens_used > self.config.max_tokens:
@@ -319,6 +330,9 @@ class BudgetTracker:
             'tool_errors': self.tool_errors,
             'error_rate': round(self.tool_errors / self.tool_calls, 4) if self.tool_calls else 0.0,
             'tokens_used': self.tokens_used,
+            'input_tokens': self.input_tokens,
+            'output_tokens': self.output_tokens,
+            'reported_cost_usd': self.reported_cost_usd,
             'budget_exceeded': self.budget_exceeded,
             'exceeded_dimension': self.exceeded_dimension,
         }
@@ -827,6 +841,7 @@ class McpToolSandbox(ToolSandbox):
         mcp_profile: str,
         authorized_kbs: list[str],
         historical_refs: set[str] | None = None,
+        compact: bool = False,
     ):
         super().__init__(budget)
         self._mcp = mcp_client
@@ -834,6 +849,7 @@ class McpToolSandbox(ToolSandbox):
         self._profile = mcp_profile
         self._authorized_kbs = list(authorized_kbs)
         self._historical_refs = set(historical_refs or set())
+        self._compact = compact
 
         init_resp = self._mcp.rpc('initialize', {
             'protocolVersion': '2025-06-18',
@@ -847,6 +863,12 @@ class McpToolSandbox(ToolSandbox):
         raw_tools = ((listed.get('result') or {}).get('tools')) or []
         self._schemas = filter_mcp_tools_for_profile(raw_tools, mcp_profile)
         self._allowed = {t['name'] for t in self._schemas}
+        self._compact_tools = {
+            t['name'] for t in self._schemas
+            if 'compact' in (t.get('inputSchema') or {}).get('properties', {})
+        }
+        if compact and not self._compact_tools:
+            raise ValueError('目标 MCP 没有提供 compact 参数，请用支持精简响应的程序评测')
         self._ref_to_path: dict[str, str] = {}
 
     def tool_schemas(self) -> list[dict[str, Any]]:
@@ -924,6 +946,8 @@ class McpToolSandbox(ToolSandbox):
         elif self._authorized_kbs and tool_name not in ('kb_discover',) and not (tool_name == 'files_read' and 'ref' in args):
             args['kbs'] = list(self._authorized_kbs)
 
+        if self._compact and tool_name in self._compact_tools:
+            args['compact'] = True
         before = self._snapshot_models()
         resp = self._mcp.rpc('tools/call', {'name': tool_name, 'arguments': args})
         ms = (time.perf_counter() - start) * 1000
@@ -974,40 +998,42 @@ class McpToolSandbox(ToolSandbox):
         read_entries: list[dict[str, Any]] = []
         chunk_entries: list[dict[str, Any]] = []
 
-        if tool_name == 'files_read':
-            data = body.get('data') or {}
-            path = data.get('path') or ''
-            text_val = data.get('text') or ''
-            win_obj = data.get('window') or {}
-            win_text = win_obj.get('text') or '' if isinstance(win_obj, dict) else ''
-            text_clipped, c1 = _clip_text_to_budget(text_val, rem)
-            rem_after = max(0, rem - len(text_clipped))
-            win_clipped, c2 = _clip_text_to_budget(win_text, rem_after)
-            budget_clipped = c1 or c2
-            if c1:
-                data['text'] = text_clipped
-                data['budget_truncated'] = True
-            if c2 and isinstance(win_obj, dict):
-                win_obj['text'] = win_clipped
+        # 单条原文、批量回读和图查询附带的证据共用同一阅读预算，按实际交付顺序扣减。
+        data = body.get('data') or {}
+        batch = data if tool_name == 'files_read' else (data.get('evidence') or {})
+        sources = [entry['data'] for entry in batch.get('reads', []) if entry.get('data')]
+        if tool_name == 'files_read' and 'reads' not in data:
+            sources = [data]
+        for source in sources:
+            path = source.get('path') or ''
+            win_obj = source.get('window') or {}
+            text, clipped = _clip_text_to_budget(source.get('text') or '', rem - read_chars)
+            read_chars += len(text)
+            window, clipped_window = _clip_text_to_budget(win_obj.get('text') or '', rem - read_chars)
+            read_chars += len(window)
+            if clipped:
+                source['text'] = text
+                source['budget_truncated'] = True
+            if clipped_window:
+                win_obj['text'] = window
                 win_obj['budget_truncated'] = True
-            read_chars = len(text_clipped) + len(win_clipped)
-            explicit_read_chars = read_chars
-            ref_arg = args.get('ref')
+            budget_clipped = budget_clipped or clipped or clipped_window
+            ref_arg = source.get('ref') or args.get('ref')
             if path:
                 retrieved_paths.append(path)
                 if ref_arg:
                     self._ref_to_path[ref_arg] = path
-            vtag = 'historical' if (ref_arg and ref_arg in self._historical_refs) else 'current'
             read_entries.append({
                 'path': path,
-                'text': text_clipped,
-                'window_text': win_clipped,
+                'text': text,
+                'window_text': window,
                 'ref': ref_arg,
-                'version_tag': vtag,
+                'version_tag': 'historical' if ref_arg in self._historical_refs else 'current',
             })
-        else:
+        explicit_read_chars = read_chars
+        if tool_name != 'files_read':
             items = body.get('items') or []
-            seen_paths: list[str] = []
+            seen_paths = list(dict.fromkeys(retrieved_paths))
             for it in items:
                 p = it.get('path')
                 if p:
@@ -1042,6 +1068,8 @@ class McpToolSandbox(ToolSandbox):
             retrieved_paths = seen_paths
 
         raw_meta: dict[str, Any] = {}
+        if 'reads' in batch:
+            raw_meta['source_reads'] = sum(1 for entry in batch['reads'] if entry.get('status') != 'budget_exhausted')
         sched_meta = ((body.get('strategy') or {}).get('schedule')) if isinstance(body.get('strategy'), dict) else None
         if isinstance(sched_meta, dict) and sched_meta.get('enabled'):
             rb_meta = sched_meta.get('readback') if isinstance(sched_meta.get('readback'), dict) else None
@@ -1381,8 +1409,9 @@ class DeterministicPolicyExecutor(AgentExecutor):
     from the visible tool schemas, MCP instructions, optional retrieval Skill text, and C3 hook.
     """
 
-    def __init__(self):
-        self.name = 'deterministic_offline_policy'
+    def __init__(self, *, query_helpers: bool = False):
+        self.query_helpers = query_helpers
+        self.name = 'deterministic_query_helpers' if query_helpers else 'deterministic_offline_policy'
         self.execution_mode = 'offline_deterministic'
         self.model_id = None
         self.reasoning_effort = None
@@ -1399,7 +1428,8 @@ class DeterministicPolicyExecutor(AgentExecutor):
 
         if 'fs_rg' in tools_by_name:
             return self._run_fs_rg(question, vctx, sandbox)
-        return self._run_mcp(question, vctx, tools_by_name, instructions, guidance, c3_enabled, sandbox)
+        return self._run_mcp(question, vctx, tools_by_name, instructions, guidance, c3_enabled, sandbox,
+                             known_kb=len(task.get('kbs') or []) == 1)
 
     # ---- Group A: Directory + rg + file read ----
 
@@ -1659,20 +1689,21 @@ class DeterministicPolicyExecutor(AgentExecutor):
         guidance: str,
         c3_enabled: bool,
         sandbox: ToolSandbox,
+        *,
+        known_kb: bool = False,
     ) -> AgentSubmission:
         cues = _extract_question_cues(question)
         ask_props = ((tools_by_name.get('ask') or {}).get('inputSchema') or {}).get('properties') or {}
         supports_ask_semantic = 'semantic' in ask_props
         supports_ask_schedule = bool(c3_enabled) and ('schedule' in ask_props)
         has_pr19_instructions = 'kb_discover' in instructions and 'files_read' in instructions
-        has_skill_count_chain = '数文件时把handle交给files_tree' in guidance
-        has_skill_graph_read = '方向和出处一起阅读' in guidance
-        has_skill_full_read = '完整原文' in guidance and 'files_read' in guidance
-        has_skill_strict_zero = '完整性未知时不能总结为' in guidance
+        # 离线指导组执行预设的完整取证流程，不根据 Skill 的特定句子猜测能力。
+        guided = bool(guidance.strip())
 
-        # #19+ MCP instructions advise starting with kb_discover to inspect fields/capabilities.
+        # 旧策略逐题发现。对照策略只在范围未定或需要构造字段条件时发现。
         discovered_fields: set[str] = set()
-        if has_pr19_instructions and 'kb_discover' in tools_by_name:
+        needs_fields = any(cues[k] for k in ('products', 'years', 'want_done', 'want_open'))
+        if has_pr19_instructions and 'kb_discover' in tools_by_name and (not self.query_helpers or not known_kb or needs_fields):
             disc = sandbox.call('kb_discover', {})
             if disc.get('ok'):
                 ddata = (disc.get('data') or {}).get('data') or {}
@@ -1707,7 +1738,7 @@ class DeterministicPolicyExecutor(AgentExecutor):
                 return AgentSubmission(verdict='not_found', answer='未找到当前默认超时配置。')
             top = items[0]
             text = top.get('text') or ''
-            if top.get('ref') and (has_pr19_instructions or has_skill_full_read):
+            if top.get('ref') and (has_pr19_instructions or guided):
                 rd = sandbox.call('files_read', {'ref': top['ref']})
                 if rd.get('ok'):
                     text = ((rd.get('data') or {}).get('data') or {}).get('text') or text
@@ -1723,7 +1754,7 @@ class DeterministicPolicyExecutor(AgentExecutor):
                 question, cues, tools_by_name,
                 supports_ask_semantic=supports_ask_semantic,
                 has_pr19_instructions=has_pr19_instructions,
-                has_skill_count_chain=has_skill_count_chain,
+                has_skill_count_chain=guided,
                 sandbox=sandbox,
             )
 
@@ -1733,8 +1764,8 @@ class DeterministicPolicyExecutor(AgentExecutor):
                 question, cues, tools_by_name, discovered_fields,
                 supports_ask_semantic=supports_ask_semantic,
                 has_pr19_instructions=has_pr19_instructions,
-                has_skill_full_read=has_skill_full_read,
-                has_skill_strict_zero=has_skill_strict_zero,
+                has_skill_full_read=guided,
+                has_skill_strict_zero=guided,
                 sandbox=sandbox,
             )
 
@@ -1742,14 +1773,14 @@ class DeterministicPolicyExecutor(AgentExecutor):
         if cues['is_relation']:
             return self._mcp_relation(
                 question, cues, tools_by_name,
-                has_skill_graph_read=has_skill_graph_read,
+                has_skill_graph_read=guided,
                 sandbox=sandbox,
             )
 
         # 6. Absent probe
         if cues['is_absent_probe']:
             kw = '组件B 保修期' if '保修期' in question else _extract_symptom_keywords(question)
-            if has_pr19_instructions or has_skill_strict_zero:
+            if has_pr19_instructions or guided:
                 sr = sandbox.call('search_keyword', {'q': kw, 'require_complete': True})
             else:
                 sr = sandbox.call('ask', {'q': question})
@@ -1771,7 +1802,7 @@ class DeterministicPolicyExecutor(AgentExecutor):
                 supports_ask_semantic=supports_ask_semantic,
                 supports_ask_schedule=supports_ask_schedule,
                 has_pr19_instructions=has_pr19_instructions,
-                has_skill_full_read=has_skill_full_read,
+                has_skill_full_read=guided,
                 sandbox=sandbox,
             )
 
@@ -1780,7 +1811,7 @@ class DeterministicPolicyExecutor(AgentExecutor):
             question, tools_by_name,
             supports_ask_semantic=supports_ask_semantic,
             supports_ask_schedule=supports_ask_schedule,
-            has_skill_full_read=has_skill_full_read,
+            has_skill_full_read=guided,
             sandbox=sandbox,
         )
 
@@ -1838,15 +1869,20 @@ class DeterministicPolicyExecutor(AgentExecutor):
             )
 
         code = cues['codes'][0] if cues['codes'] else _extract_symptom_keywords(question)
-        if cues['is_count_chunks']:
-            res = sandbox.call('search_keyword', {'q': code, 'require_complete': True})
+        props = ((tools_by_name.get('search_keyword') or {}).get('inputSchema') or {}).get('properties') or {}
+        count_files = self.query_helpers and cues['is_count_files'] and 'count_by' in props
+        if cues['is_count_chunks'] or count_files:
+            arguments = {'q': code, 'require_complete': True}
+            if count_files:
+                arguments.update(count_by='files', per_file=1, save_scope='none')
+            res = sandbox.call('search_keyword', arguments)
             data = res.get('data') or {}
             total = data.get('total') or {}
             cov = data.get('coverage') or {}
             items = data.get('items') or []
             return AgentSubmission(
                 verdict='answered',
-                answer=f'{code} 共出现在 {total.get("value")} 个段落（{total.get("unit")}）中。',
+                answer=f'{code} 的匹配数为 {total.get("value")}（{total.get("unit")}）。',
                 citations=[{'path': it.get('path') or '', 'ref': it.get('ref')} for it in items if it.get('path')],
                 count_claim={
                     'value': total.get('value'),
@@ -2044,9 +2080,35 @@ class DeterministicPolicyExecutor(AgentExecutor):
         entities = cues['entities']
         seed = entities[0]
 
+        def graph_query(tool, arguments):
+            props = tools_by_name[tool].get('inputSchema', {}).get('properties', {})
+            if self.query_helpers and 'include_evidence' in props:
+                arguments['include_evidence'] = True
+            return sandbox.call(tool, arguments)
+
+        def citations(result, refs):
+            # 按返回的原始引用对齐每一跳；只使用确实读到的来源。
+            reads = ((result.get('data') or {}).get('data') or {}).get('evidence', {}).get('reads', [])
+            opened = {row['data']['ref']: row['data'] for row in reads if row.get('data') and row['data'].get('ref')}
+            wanted = list(dict.fromkeys(refs))
+            missing = [ref for ref in wanted if ref not in opened]
+            props = tools_by_name.get('files_read', {}).get('inputSchema', {}).get('properties', {})
+            if self.query_helpers and 'refs' in props and missing:
+                for start in range(0, len(missing), 32):
+                    batch = sandbox.call('files_read', {'refs': missing[start:start + 32]})
+                    for row in ((batch.get('data') or {}).get('data') or {}).get('reads', []):
+                        if row.get('data') and row['data'].get('ref'):
+                            opened[row['data']['ref']] = row['data']
+            else:
+                for ref in missing:
+                    rd = sandbox.call('files_read', {'ref': ref})
+                    if rd.get('ok'):
+                        opened[ref] = (rd.get('data') or {}).get('data') or {}
+            return [{'path': opened[ref]['path'], 'ref': ref} for ref in wanted if opened.get(ref, {}).get('path')]
+
         # Path query between 2 entities
         if len(entities) >= 2 and 'graph_path' in tools_by_name:
-            res = sandbox.call('graph_path', {'from_id': entities[0], 'to_id': entities[1], 'direction': 'out', 'max_hops': 3})
+            res = graph_query('graph_path', {'from_id': entities[0], 'to_id': entities[1], 'direction': 'out', 'max_hops': 3})
             items = (res.get('data') or {}).get('items') or []
             mid: set[str] = set()
             refs: list[str] = []
@@ -2054,13 +2116,7 @@ class DeterministicPolicyExecutor(AgentExecutor):
                 refs.extend(it.get('support_refs') or [])
                 for e in it.get('edges') or []:
                     mid |= {e.get('from'), e.get('to')} - {entities[0], entities[1], None}
-            cits = []
-            for ref in dict.fromkeys(refs):
-                rd = sandbox.call('files_read', {'ref': ref})
-                if rd.get('ok'):
-                    p = ((rd.get('data') or {}).get('data') or {}).get('path')
-                    if p:
-                        cits.append({'path': p, 'ref': ref})
+            cits = citations(res, refs)
             mid_list = sorted(x for x in mid if x)
             return AgentSubmission(
                 verdict='answered' if mid_list else 'not_found',
@@ -2071,18 +2127,11 @@ class DeterministicPolicyExecutor(AgentExecutor):
 
         # Two-hop: 站点S2 -> 网关G2 -> 组件B
         if seed.startswith('站点') and '组件' in question and 'graph_neighbors' in tools_by_name:
-            res = sandbox.call('graph_neighbors', {'name': seed, 'direction': 'both', 'hops': 2})
+            res = graph_query('graph_neighbors', {'name': seed, 'direction': 'both', 'hops': 2})
             items = (res.get('data') or {}).get('items') or []
             traced = reval.trace_graph_items({'tool': 'graph_neighbors', 'name': seed, 'direction': 'both', 'hops': 2, 'relation': '使用'}, items)
-            # Skill (D) reads ALL hop support_refs; without Skill (B/C/E/F), naive MCP reads only last-edge refs.
-            refs_to_read = traced['all_refs'] if has_skill_graph_read else traced['last_edge_refs']
-            cits = []
-            for ref in refs_to_read:
-                rd = sandbox.call('files_read', {'ref': ref})
-                if rd.get('ok'):
-                    p = ((rd.get('data') or {}).get('data') or {}).get('path')
-                    if p:
-                        cits.append({'path': p, 'ref': ref})
+            refs_to_read = traced['all_refs'] if has_skill_graph_read or self.query_helpers else traced['last_edge_refs']
+            cits = citations(res, refs_to_read)
             final_entities = list(traced['entities'])
             return AgentSubmission(
                 verdict='answered' if final_entities else 'not_found',
@@ -2093,21 +2142,14 @@ class DeterministicPolicyExecutor(AgentExecutor):
 
         # Reverse lookup: 哪些网关使用组件B
         if 'graph_neighbors' in tools_by_name:
-            res = sandbox.call('graph_neighbors', {'name': seed, 'direction': 'in', 'hops': 1})
+            res = graph_query('graph_neighbors', {'name': seed, 'direction': 'in', 'hops': 1})
             items = (res.get('data') or {}).get('items') or []
             traced = reval.trace_graph_items({'tool': 'graph_neighbors', 'name': seed, 'direction': 'in', 'hops': 1}, items)
             found_entities = set(traced['entities'])
-            cits: list[dict[str, Any]] = []
-            seen_paths: set[str] = set()
-            for ref in traced['all_refs']:
-                rd = sandbox.call('files_read', {'ref': ref})
-                if rd.get('ok'):
-                    p = ((rd.get('data') or {}).get('data') or {}).get('path')
-                    if p and p not in seen_paths:
-                        seen_paths.add(p)
-                        cits.append({'path': p, 'ref': ref})
-            # Skill (D): when question asks for unannotated/field records, supplement with keyword search.
-            if has_skill_graph_read and cues['wants_unannotated']:
+            cits = citations(res, traced['all_refs'])
+            seen_paths = {c['path'] for c in cits}
+            # 只有问题明确要求核对图外记录时，才追加文本检索。
+            if (has_skill_graph_read or self.query_helpers) and cues['wants_unannotated'] and 'search_keyword' in tools_by_name:
                 kw_res = sandbox.call('search_keyword', {'q': f'{seed} 网关'})
                 for it in (kw_res.get('data') or {}).get('items') or []:
                     ref = it.get('ref')
@@ -2251,22 +2293,12 @@ class DeterministicPolicyExecutor(AgentExecutor):
             stop_reason = sched.get('stop_reason')
             stop_detail = sched.get('stop_detail') or ''
             notes.append(f'c3_action={action};stop={stop_reason}')
-            if action == 'context_readback' and stop_reason == 'completed':
-                rb = sched.get('readback') or {}
-                added_ref = rb.get('added_chunk_ref')
-                extra_parts = [
-                    (it.get('text') or '').strip()
-                    for it in items[1:]
-                    if 'c3_context_readback' in (it.get('routes') or []) or (added_ref and it.get('ref') == added_ref)
-                ]
-                if extra_parts:
-                    text = '\n'.join([text, *extra_parts])
-            elif action == 'context_readback' and stop_detail == 'adjacent_context_already_in_baseline':
-                # C3 verified adjacent context is already present among same-file items returned by +ask
+            if action == 'context_readback' and (stop_reason == 'completed' or stop_detail == 'adjacent_context_already_in_baseline'):
+                # 补回缺少的段落时，保留首轮已返回的同一版本原文。
                 same_file_parts = [
-                    (it.get('text') or '').strip()
-                    for it in items[1:]
-                    if it.get('path') == path and (it.get('text') or '').strip()
+                    it['text'].strip() for it in items[1:]
+                    if it.get('path') == path and it.get('kb') == top.get('kb')
+                    and it.get('edition_id') == top.get('edition_id') and (it.get('text') or '').strip()
                 ]
                 if same_file_parts:
                     text = '\n'.join([text, *same_file_parts])
@@ -2759,12 +2791,17 @@ def summarize_group_runs(results: list[dict[str, Any]], repeats: int = 1) -> dic
     tool_calls = [c['tool_calls'] for c in costs]
     steps = [c['steps'] for c in costs]
     read_chars = [c['read_chars'] for c in costs]
+    response_chars = [c['response_chars'] for c in costs]
     explicit_read_chars = [c['explicit_read_chars'] for c in costs]
     latencies = [c['latency_ms'] for c in costs]
     model_calls = [c['model_calls'] for c in costs]
     tool_errors = sum(c['tool_errors'] for c in costs)
     total_tool_calls = sum(tool_calls)
-    tokens = [c['tokens_used'] for c in costs if c.get('tokens_used') is not None]
+    def complete_sum(key: str):
+        # 缺报用量时保留未知，避免将部分任务的用量当作整组开销。
+        if costs and all(c.get(key) is not None for c in costs):
+            return sum(c[key] for c in costs)
+        return None
     budget_exceeded_count = sum(1 for c in costs if c.get('budget_exceeded'))
 
     by_category: dict[str, dict[str, Any]] = {}
@@ -2853,15 +2890,22 @@ def summarize_group_runs(results: list[dict[str, Any]], repeats: int = 1) -> dic
             'steps_avg': _mean(steps),
             'read_chars_total': sum(read_chars),
             'read_chars_avg': _mean(read_chars),
+            'response_chars_total': sum(response_chars),
+            'response_chars_avg': _mean(response_chars),
+            'tool_schema_chars_avg': _mean([r['tool_schema_chars'] for r in results if 'tool_schema_chars' in r]),
             'explicit_read_chars_avg': _mean(explicit_read_chars),
             'latency_ms_p50': _p50(latencies),
             'latency_ms_avg': _mean(latencies),
             'mock_model_calls_total': sum(model_calls),
+            'batch_references_attempted': sum(step.get('source_reads', 0) for r in results for step in r.get('trace_summary', [])),
             'tool_errors_total': tool_errors,
             'tool_error_rate': round(tool_errors / total_tool_calls, 4) if total_tool_calls else 0.0,
             'budget_exceeded_tasks': budget_exceeded_count,
-            'tokens_total': sum(tokens) if tokens else None,
-            'estimated_cost_usd': None,  # Unknown / not executed unless live adapter reports verified billing
+            'tokens_total': complete_sum('tokens_used'),
+            'input_tokens_total': complete_sum('input_tokens'),
+            'output_tokens_total': complete_sum('output_tokens'),
+            'reported_cost_usd': complete_sum('reported_cost_usd'),
+            'estimated_cost_usd': None,
         },
         'c3_scheduler_summary': c3_summary,
         'repeats': repeats,
@@ -2880,6 +2924,9 @@ def format_comparison_markdown(report: dict[str, Any]) -> str:
         f"# XRAG 独立 Agent 对照评测报告（C4 / 题集 {suite.get('revision')}）",
         '',
         f"- 执行模式：`{report.get('execution_mode')}`",
+        *(['- 本次由含未提交改动的工作区构建。表中带 + 的提交号为基线。'] if report.get('environment', {}).get('worktree_dirty') else []),
+        f"- 离线查询便捷参数：{'开启' if (report.get('environment') or {}).get('query_helpers') else '关闭'}",
+        *(['- 离线执行器使用固定规则。D 组按预设流程交叉查证，分数不能用来推断真实模型理解 Skill 的效果。'] if report.get('execution_mode') == 'offline_deterministic' else []),
         f"- 语料哈希：`{(report.get('environment') or {}).get('corpus_sha256', '')[:16]}`（seed `{(report.get('environment') or {}).get('seed')}`，干扰文档 `{(report.get('environment') or {}).get('distractors')}`）",
         f"- 重复次数：`{report.get('repeats', 1)}`（随机顺序种子：`{report.get('order_seed')}`）",
         f"- 信息隔离校验：`{report.get('isolation_summary', {}).get('all_passed')}`（校验次数 `{report.get('isolation_summary', {}).get('checks_passed', 0)}`）",
@@ -2904,7 +2951,7 @@ def format_comparison_markdown(report: dict[str, Any]) -> str:
         ce = s['cost_efficiency']
         prov = g.get('binary_provenance') or {}
         rev_label = (
-            f"`{str(prov['git_commit'])[:7]}`"
+            f"`{str(prov['git_commit'])[:7]}{'+' if prov.get('worktree_dirty') else ''}`"
             if prov.get('git_commit')
             else (f"`{prov['engine']}`" if prov.get('engine') else '—')
         )
@@ -2921,6 +2968,19 @@ def format_comparison_markdown(report: dict[str, Any]) -> str:
     # Group binary provenance & C3 scheduler telemetry sections
     completed_ids = [gid for gid in GROUP_ORDER if (groups.get(gid) or {}).get('status') == 'completed']
     if completed_ids:
+        lines += [
+            '', '## 工具响应与模型用量', '',
+            f"请求模式为 `{(report.get('environment') or {}).get('response_mode', 'standard')}`。按任务累计所有工具返回的 JSON 正文，MCP 只计算一次 content 中的文本。未计协议封装和工具定义。模型用量和美元费用仅按执行端报告汇总。",
+            '',
+            '工具清单按每个任务提供给执行器的工具定义单独计算，采用紧凑 JSON。是否进入模型上下文取决于客户端。', '',
+            '| 组 | 平均资料字符 | 平均响应字符 | 响应字符合计 | 平均工具清单字符 | 输入 Token | 输出 Token | 报告费用（美元） |',
+            '|---|---:|---:|---:|---:|---:|---:|---:|',
+        ]
+        for gid in completed_ids:
+            cost = groups[gid]['summary']['cost_efficiency']
+            fields = ('read_chars_avg', 'response_chars_avg', 'response_chars_total', 'tool_schema_chars_avg', 'input_tokens_total', 'output_tokens_total', 'reported_cost_usd')
+            values = [str(cost[k]) if cost.get(k) is not None else '未知' for k in fields]
+            lines.append(f"| {gid} | " + " | ".join(values) + " |")
         lines += ['', '## 各组二进制与运行来源', '']
         for gid in completed_ids:
             g = groups[gid]
@@ -3059,9 +3119,11 @@ def run_group_evaluation(
                 guidance_text=skill_text,
             )
             isolation_checks += 1
+            tool_schema_chars = len(json.dumps(payload['tools'], ensure_ascii=False, separators=(',', ':')))
             submission = executor.run(payload, sandbox)
             graded = grader.grade(raw_case, submission, sandbox.trace, group, tracker.snapshot())
             graded['repeat'] = rep
+            graded['tool_schema_chars'] = tool_schema_chars
             graded['isolation_audit'] = iso_audit
             graded['trace_summary'] = [
                 {
@@ -3072,7 +3134,9 @@ def run_group_evaluation(
                     'error_code': t.error_code,
                     'ms': t.ms,
                     'read_chars': t.read_chars,
+                    'response_chars': t.response_chars,
                     'model_calls': t.model_calls,
+                    **({'source_reads': t.raw_meta['source_reads']} if 'source_reads' in t.raw_meta else {}),
                     **({'c3_schedule': t.raw_meta['c3_schedule']} if 'c3_schedule' in t.raw_meta else {}),
                 }
                 for t in sandbox.trace
@@ -3329,12 +3393,13 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
             allow_live_model=args.allow_live_model,
         )
     else:
-        executor = DeterministicPolicyExecutor()
+        executor = DeterministicPolicyExecutor(query_helpers=args.query_helpers)
 
     models = reval.MockModels()
     started_servers: list[dict[str, Any]] = []
     extra_gaps: list[dict[str, str]] = []
-    git_head = reval.sh(['git', 'rev-parse', 'HEAD'], cwd=ROOT).strip()
+    version = reval.source_version()
+    git_head = version['git_head']
 
     with tempfile.TemporaryDirectory(prefix='xrag-c4-agent-eval-') as tmp_str:
         tmp = Path(tmp_str)
@@ -3349,7 +3414,9 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
             c_hash = reval.corpus_hash(corpus_base)
             env_info = {
                 'platform': platform.platform(),
-                'git_head': git_head,
+                **version,
+                'response_mode': 'compact' if args.compact else 'standard',
+                'query_helpers': args.query_helpers,
                 'distractors': args.distractors,
                 'seed': args.seed,
                 'corpus_sha256': c_hash,
@@ -3441,12 +3508,14 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
                         mcp_profile=profile or 'phase_a',
                         authorized_kbs=list(raw_case['public'].get('kbs') or [kb]),
                         historical_refs=hrefs,
+                        compact=args.compact,
                     )
 
                 prov = {
                     'server_binary': str(srv_bin),
                     'binary_mode': 'head_with_surface_adapter' if used_head_bin else 'explicit_group_binary',
                     'git_commit': git_head if used_head_bin else group_revs.get(gid),
+                    'worktree_dirty': version['worktree_dirty'] if used_head_bin else None,
                     'git_head_if_head_bin': git_head if used_head_bin else None,
                 }
                 def _resolve_ref_for_grader(ref: str, client=mcp_client) -> str | None:
@@ -3518,6 +3587,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument('--cases', type=Path, default=AGENT_CASES_PATH, help='独立 Agent 题集 JSON 路径')
     parser.add_argument('--groups', type=str, default='A,B,C,D,E,F', help='运行的对照组，逗号分隔（A..F；如 A,B,C,D,E 或 A,B,C,D,E,F）')
     parser.add_argument('--enable-group-f', action='store_true', help='兼容开关：若 --groups 未含 F 则追加 F 组（C3 有界调度）')
+    parser.add_argument('--compact', action='store_true', help='在 MCP 查询中显式请求精简响应，目录组保持原样')
     parser.add_argument('--group-bin', action='append', default=[], help='为指定 MCP 组挂载独立 xrag-server 二进制，如 C=/path/to/server')
     parser.add_argument('--group-rev', action='append', default=[], help='为通过 --group-bin 挂载的组记录精确 Git 提交 SHA，如 B=b08dd2c')
     parser.add_argument('--distractors', type=int, default=36)
@@ -3535,7 +3605,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument('--allow-live-model', action='store_true', help='显式授权运行外部/付费模型适配')
     parser.add_argument('--report', type=Path, required=True, help='JSON 报告输出路径')
     parser.add_argument('--summary', type=Path, required=True, help='Markdown 摘要输出路径')
+    parser.add_argument('--query-helpers', action='store_true', help='离线策略按需发现，使用文件计数和逐跳取证，并按题意核查图外正文')
     args = parser.parse_args(argv)
+    if args.query_helpers and args.live_cmd:
+        parser.error('--query-helpers 只控制离线策略，真实 Agent 自主选择工具和参数')
 
     report = run_benchmark(args)
     md = format_comparison_markdown(report)

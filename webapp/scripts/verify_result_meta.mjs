@@ -76,6 +76,12 @@ const trimmed = makeResponse({
 })
 assert.equal(meta.isCandidateHandle(trimmed), true)
 assert.ok(meta.translateNote(trimmed.notes[0])?.includes('候选集合'))
+const saved = { members: 1, unit: 'chunks', basis: 'candidate', reason: 'per_file' }
+assert.equal(meta.savedScopeLabel({ ...trimmed, notes: [], saved_scope: saved }), '候选范围 · 1 块')
+assert.equal(meta.savedScopeLabel({ ...trimmed, saved_scope: { members: 3, unit: 'files', basis: 'corpus' } }), '范围 · 3 个文件')
+assert.equal(meta.savedScopeLabel({ ...trimmed, saved_scope: { members: 2, unit: 'chunks', basis: 'expanded' } }), '扩展范围 · 2 块')
+assert.equal(meta.resultHeading({ ...trimmed, matched_chunks: 5, total: { ...trimmed.total, value: 3, unit: 'files', scope: 'candidate' } }), '本页 1 块 · 候选内 3 个文件，命中 5 块')
+assert.equal(meta.resultHeading({ ...paginated, returned: 5, matched_chunks: 5, total: { ...paginated.total, value: 3, unit: 'files' } }), '3 个文件，命中 5 块')
 
 // 4. Follow-up count inside candidate handle: preserves candidate restriction in heading, Completeness, and citation label.
 const candCount = makeResponse({

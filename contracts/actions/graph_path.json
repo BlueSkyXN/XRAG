@@ -3,6 +3,14 @@
   "title": "graph.path",
   "type": "object",
   "properties": {
+    "compact": {
+      "description": "省略重复标识和常规诊断，默认关闭。",
+      "type": "boolean"
+    },
+    "include_evidence": {
+      "description": "在 data.evidence 中附本页关系的逐跳原文依据，按 support_refs 去重，最多回读 32 个引用，共用 max_chars。默认关闭。",
+      "type": "boolean"
+    },
     "kbs": {
       "description": "知识库 ID 列表，省略时为默认知识库（kb_discover 返回的 kbs）。",
       "type": "array",
@@ -57,7 +65,7 @@
       "maximum": 100
     },
     "max_chars": {
-      "description": "本页正文总字符上限，默认 8000；被截断的条目标有 content_truncated，用它的 ref 调 files_read 读全文。",
+      "description": "本页附带原文的字符总上限，默认 8000。按 data.evidence.reads 中的 status 检查截断或未读项。",
       "type": "integer",
       "minimum": 1,
       "maximum": 200000

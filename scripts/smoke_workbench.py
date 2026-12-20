@@ -162,6 +162,23 @@ def browser_checks(base, key, op):
         ck('scoped empty search explains the available scope reset', '清除范围' in results.inner_text() and p.get_by_role('button', name='清除范围', exact=True).is_visible(), None, 'browser')
         p.get_by_role('button', name='清除范围', exact=True).click()
 
+        # 同一检索同时展示去重文件数、原始匹配块数与可续查的块范围。
+        go(p, origin, '/search?action=search.keyword')
+        p.get_by_role('button', name='统计文件数').click()
+        p.get_by_label('查询', exact=True).fill('E203')
+        with p.expect_response(lambda r: r.url.endswith('/v1/search/keyword') and r.request.method == 'POST') as response:
+            p.get_by_label('查询', exact=True).press('Enter')
+        counted = response.value.json()
+        files = counted['total']['value']
+        chunks = counted['matched_chunks']
+        results.get_by_role('heading', name=f'{files} 个文件，命中 {chunks} 块').wait_for(timeout=10000)
+        ck('file count keeps a separate chunk scope', counted['total']['unit'] == 'files'
+           and counted['saved_scope']['unit'] == 'chunks' and counted['saved_scope']['members'] == chunks
+           and f'范围 · {chunks} 块' in results.inner_text(), None, 'browser')
+        inspector.get_by_role('tab', name='调用').click()
+        ck('file count can be repeated from the CLI', '--count-by files' in inspector.inner_text(), None, 'browser')
+        p.screenshot(path=str(CHECKS / 'file-count.png'))
+
         # 只查此文件 → 带范围回到检索
         go(p, origin, '/sources')
         p.locator('tr', has_text='manual/02-errors.md').get_by_role('button', name='只查此文件').click()
@@ -173,9 +190,37 @@ def browser_checks(base, key, op):
         p.get_by_role('button', name='查询', exact=True).click()
         p.get_by_role('img', name='关系图', exact=False).wait_for(timeout=10000)
         ck('graph page draws returned relations', '组件B' in (p.get_by_role('img', name='关系图', exact=False).get_attribute('aria-label') or ''), None, 'browser')
+        p.get_by_role('button', name='附上逐跳原文', exact=True).click()
+        with p.expect_response(lambda r: r.url.endswith('/v1/graph/neighbors') and r.request.method == 'POST') as graph:
+            p.get_by_role('button', name='查询', exact=True).click()
+        graph_result = graph.value.json()
+        evidence = graph_result['data']['evidence']['reads']
+        first = graph_result['items'][0]['edges'][0]
+        source = evidence[first['evidence_index']]['data']
+        preview = p.get_by_role('button', name='查看原文 · ' + source['path'])
+        preview.first.wait_for(timeout=10000)
+        ck('graph evidence maps each edge to its pinned source', source['path'] == first['path']
+           and source['edition_id'] == first['edition_id'] and '--include-evidence' in p.inner_text('main'), None, 'browser')
+        edges = [edge for item in graph_result['items'] for edge in item['edges']]
+        ck('shared source shows the matching excerpt for each edge', len(edges) == 2 and len(evidence) == 1
+           and all(edge['evidence'] in preview.nth(i).inner_text() for i, edge in enumerate(edges)), None, 'browser')
+        p.screenshot(path=str(CHECKS / 'graph-evidence.png'))
+        with p.expect_response(lambda r: r.url.endswith('/v1/files/read') and r.request.method == 'POST') as read:
+            preview.first.click()
+        reader = p.get_by_role('dialog', name='原文')
+        reader.locator('mark').first.wait_for(timeout=10000)
+        ck('opening a graph excerpt highlights the same edition and quote', read.value.json()['data']['ref'] == source['ref']
+           and reader.locator('mark').first.inner_text() == first['evidence'], None, 'browser')
+        p.keyboard.press('Escape')
+        reader.wait_for(state='hidden')
+        p.set_viewport_size({'width': 390, 'height': 844})
+        ck('graph evidence fits a 390px viewport', p.evaluate('document.documentElement.scrollWidth <= innerWidth'), None, 'browser')
+        p.set_viewport_size({'width': 1440, 'height': 1050})
 
         p.get_by_role('button', name='实体', exact=True).click()
         p.get_by_label('实体名', exact=True).fill('COPY_REVIEW_NO_ENTITY')
+        ck('graph call example stays with the submitted result after editing', 'tools/call · graph_neighbors' in p.inner_text('main')
+           and '--include-evidence' in p.inner_text('main'), None, 'browser')
         p.get_by_role('button', name='查询', exact=True).click()
         p.get_by_text('未找到匹配结果', exact=True).wait_for(timeout=10000)
         ck('entity empty state does not suggest unavailable graph controls', p.get_by_label('方向', exact=True).count() == 0 and '调整方向' not in p.inner_text('main') and '展开层数后再查' not in p.inner_text('main'), None, 'browser')
