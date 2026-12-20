@@ -2,7 +2,7 @@
 
 XRAG 把 Markdown/TXT 资料组织成可持续更新的知识库，提供关键词、语义和关系检索，保留可回读的文件版本，并支持知识草稿、Wiki、反馈评测与有界调查。工作台、CLI、HTTP 和 MCP 共用检索与任务能力；不配模型也能从文本检索开始使用。
 
-已发行版本为 [0.11.0](https://github.com/BlueSkyXN/XRAG/releases/tag/v0.11.0)。当前源码还提供按文件统计、精简响应、批量回读和逐跳取证。使用开发版连接 Server 时，请从同一份源码构建 Client 和 Server。项目处于实验阶段，验证范围见[当前状态](docs/STATUS.md)。
+[0.12.0](https://github.com/BlueSkyXN/XRAG/releases/tag/v0.12.0) 新增按文件统计、精简响应、批量回读和逐跳取证。通过 Server 使用新参数时，建议同时升级 Client 和 Server，旧版接入见[兼容说明](docs/API_MCP.md#兼容旧服务)。项目处于实验阶段，验证范围见[当前状态](docs/STATUS.md)。
 
 第一次使用可以先跑[演示库](#快速开始)。给 Agent 接入时，按[检索实战](docs/AGENT_WORKFLOWS.md)从一个问题走到可核对的原文和统计结果。
 
@@ -47,7 +47,7 @@ bash demo.sh
 
 ```bash
 docker run -d --name xrag -p 8765:8765 \
-  -v xrag-data:/data ghcr.io/blueskyxn/xrag:0.11.0
+  -v xrag-data:/data ghcr.io/blueskyxn/xrag:0.12.0
 docker exec xrag cat /data/xrag/admin.key
 ```
 
@@ -75,14 +75,14 @@ docker exec xrag cat /data/xrag/admin.key
 ./bin/xrag +ask "日志丢失怎么排查" --local ./examples/docs --kb demo
 ```
 
-用开发版 Client 可以在同一批资料上统计文件数。
+用 Client 直接统计同一批资料中的命中文件数。
 
 ```bash
 ./bin/xrag search keyword E203 --local ./examples/docs --kb demo \
   --count-by files --limit 1 --compact --data '{"require_complete":true}'
 ```
 
-原始示例中，2 个文件共命中 3 个文本块。本页只展示 1 块，仍可在全部 3 个命中块内继续检索。各字段含义见[开发版的查询选项](docs/RETRIEVAL.md#开发版的查询选项)。
+原始示例中，2 个文件共命中 3 个文本块。本页只展示 1 块，仍可在全部 3 个命中块内继续检索。各字段含义见[查询选项](docs/RETRIEVAL.md#查询选项)。
 
 ## 选择接入方式
 

@@ -6,7 +6,7 @@
 
 | 目的 | 动作 | 返回含义 |
 |---|---|---|
-| 找编号、关键词并统计 | `search.keyword` | 严格匹配。Server/local 默认统计块数，开发版也可按文件计数 |
+| 找编号、关键词并统计 | `search.keyword` | 严格匹配。Server/local 默认统计块数，也可按文件计数 |
 | 用自然语言找资料 | `+ask` | 宽松词法候选，可组合语义、图、重排与外部检索 |
 | 按含义找相近内容 | `search.semantic` | 需要 Embedding；Top K 候选 |
 | 核对原文或正则匹配 | `files.read` / `files.grep` | 固定版本阅读 / RE2 文本匹配 |
@@ -24,9 +24,9 @@
 
 `+ask` 返回检索候选。传 `semantic=false` 可跳过本次查询向量生成。关系、重排和外部检索由各自的选项控制。只有在 `kb discover` 确认已配置 Embedding 后，才使用独立的 `search semantic`。实际采用的路线、候选数与回退原因见 `strategy`、`notes` 和 `trace`。
 
-## 开发版的查询选项
+## 查询选项
 
-本节使用当前源码。MCP 客户端先检查 `tools/list` 中对应工具的 `inputSchema`。使用 Server profile 时，Client 与 Server 都需支持这些参数。旧版的文件统计方法见[兼容旧服务](API_MCP.md#兼容旧服务)。
+本节使用 `0.12.0`。MCP 客户端先检查 `tools/list` 中对应工具的 `inputSchema`。使用 Server profile 时，Client 与 Server 都需支持这些参数。旧版的文件统计方法见[兼容旧服务](API_MCP.md#兼容旧服务)。
 
 ### 数文件并保留匹配原文
 
@@ -97,7 +97,7 @@
 ./bin/xrag +ask E-203 --profile team --schedule --data '{"semantic":false}'
 ```
 
-**补读相邻的原因或处理措施。** 下面直接读取[分段案例](../examples/route-eval/docs/cases/log-gap.md)所在的本地目录。开发版会分别检查问题要求的原因和措施。首条候选落在“现象”段且缺少所需依据时，尝试从同一文件版本的邻近窗口补入一个块。
+**补读相邻的原因或处理措施。** 下面直接读取[分段案例](../examples/route-eval/docs/cases/log-gap.md)所在的本地目录。系统会分别检查问题要求的原因和措施。首条候选落在“现象”段且缺少所需依据时，尝试从同一文件版本的邻近窗口补入一个块。
 
 ```bash
 ./bin/xrag +ask "为什么设备本身工作正常，但后台看不到新的运行记录？如何处理？" \
@@ -107,7 +107,7 @@
 
 查看 `strategy.schedule`。上例的 `follow_up_action` 是 `context_readback`，`stop_reason` 为 `completed`，`added_candidates` 为 1。核对 `log-gap.md` 的“原因”和“处理”两段，避免把其他文件的原因套在本案例上。
 
-将上例的 `schedule_budget.max_chars` 改为 `8`，补读会因 `budget_exhausted` 停止，`fallback_to_baseline=true`。开发版同时检查窗口新增字符和待加入的整块长度，任一超过上限都保留首轮候选。顶层 `max_chars` 只控制本页展示。
+将上例的 `schedule_budget.max_chars` 改为 `8`，补读会因 `budget_exhausted` 停止，`fallback_to_baseline=true`。补读同时检查窗口新增字符和待加入的整块长度，任一超过上限都保留首轮候选。顶层 `max_chars` 只控制本页展示。
 
 | `schedule_budget` 字段 | 默认值 | 可选范围与作用 |
 |---|---|---|
@@ -139,7 +139,7 @@
 
 问句词处理最多使用 48 个查询词元。Server/direct 的组合路线保留有界候选；重排前最多装配 200 个候选正文。direct 稀疏词法使用固定平均块长度常数，效果需用自己的语料评估。旧集合回退到文本过滤，并返回“集合缺少稀疏词法索引，需要重建”，升级步骤见 [连接说明](CONNECTIONS.md)。
 
-Server `+ask`（`0.11.0` 核对）保留问句中的孤立单字词，如“泵的噪声如何排查”中的“泵”，与 local/direct 一致。连续中文仍使用双字词元；问句中的有效词按 OR 召回，未知编号与常见内容词组合时可能返回匹配内容词的资料。需要严格匹配与精确计数时使用 `search.keyword`。
+Server `+ask`保留问句中的孤立单字词，如“泵的噪声如何排查”中的“泵”，与 local/direct 一致。连续中文仍使用双字词元；问句中的有效词按 OR 召回，未知编号与常见内容词组合时可能返回匹配内容词的资料。需要严格匹配与精确计数时使用 `search.keyword`。
 
 ```mermaid
 flowchart TB
@@ -222,8 +222,8 @@ sequenceDiagram
 |---|---|
 | `returned` | 当前页 `items` 的长度。原文回读另看 `data` 或 `data.reads` |
 | `total.value / unit / scope` | 数量、计数单位及适用范围。候选范围内的统计只能用于该范围 |
-| `matched_chunks` | 开发版按文件计数时，裁剪和分页前的命中块数 |
-| `saved_scope` | 开发版签发 `handle` 时，后续可查的成员数、单位和范围属性 |
+| `matched_chunks` | 按文件计数时，裁剪和分页前的命中块数 |
+| `saved_scope` | 签发 `handle` 时，后续可查的成员数、单位和范围属性 |
 | `total.accuracy / calculation_complete` | 是否精确、计算是否完成；Top K 通常没有全集总数 |
 | `coverage.execution_partial` | 是否存在执行失败或未完成路线 |
 | `coverage.display_truncated` | 当前展示是否被条数/字符上限截断 |

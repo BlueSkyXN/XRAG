@@ -1,6 +1,6 @@
 # HTTP、CLI 与 MCP 接入
 
-多数读取动作共享 [contracts/registry.json](../contracts/registry.json) 的名称、路径和输入 Schema。管理、草稿与持久任务有独立处理器。当前版本（`0.11.0`）同时提供图片描述专用 HTTP、CLI 与 MCP 入口，使用方式见 [IMAGE_DESCRIBE.md](IMAGE_DESCRIBE.md)。
+多数读取动作共享 [contracts/registry.json](../contracts/registry.json) 的名称、路径和输入 Schema。管理、草稿与持久任务有独立处理器。当前版本（`0.12.0`）同时提供图片描述专用 HTTP、CLI 与 MCP 入口，使用方式见 [IMAGE_DESCRIBE.md](IMAGE_DESCRIBE.md)。
 
 ## 身份与请求
 
@@ -84,7 +84,7 @@ sequenceDiagram
     T-->>A: JSON-RPC JSON / SSE 响应
 ```
 
-### 开发版查询参数
+### 查询参数与示例
 
 下面两个 JSON 对象分别作为 MCP `tools/call` 的 `params`。直接调用 HTTP 时，按[动作映射](#读取动作映射)选择 POST 路径，仅发送 `arguments` 中的对象。示例使用默认的 `demo` 库。
 
@@ -121,11 +121,11 @@ sequenceDiagram
 | 续读截断的原文 | `files_read` 传单个 `ref` 和上次的 `next_offset` 作为 `offset` | 读取 `data.text`，直到 `data.next_offset` 为空 |
 | 有界补查 | `ask` 传 `schedule=true`，按需设置 `schedule_budget` | 检查 `strategy.schedule.stop_reason`、用量及补入的依据 |
 
-开发版的 `./bin/xrag mcp --profile team --compact` 让本次 stdio 会话默认精简查询响应。单次请求传 `compact=false` 可取完整字段。HTTP 和 MCP 也可逐次传 `compact=true`。支持 `trace` 的动作以 `trace=true` 优先。图片、写入与任务工具沿用各自的契约。完整流程见 [Agent 检索实战](AGENT_WORKFLOWS.md)。
+`./bin/xrag mcp --profile team --compact` 让本次 stdio 会话默认精简查询响应。单次请求传 `compact=false` 可取完整字段。HTTP 和 MCP 也可逐次传 `compact=true`。支持 `trace` 的动作以 `trace=true` 优先。图片、写入与任务工具沿用各自的契约。完整流程见 [Agent 检索实战](AGENT_WORKFLOWS.md)。
 
 ### 兼容旧服务
 
-先用 `tools/list` 核对工具和 `inputSchema.properties`。stdio 连接远端 Server 时，工具定义由本机 Client 提供，还需确认服务端支持相同参数。开发版与已发行程序可能显示相同版本号，混用时可先用上面的只读统计请求检查实际响应。
+先用 `tools/list` 核对工具和 `inputSchema.properties`。stdio 连接远端 Server 时，工具定义由本机 Client 提供，还需确认服务端支持相同参数。使用本节的新参数时，建议 Client 与 Server 均升级到 `0.12.0`。混用版本时，可先用上面的只读统计请求检查实际响应。
 
 - **没有 `count_by`**。在 Server 或 Local 上执行 `search_keyword`，设置 `require_complete=true` 和 `save_scope=required`，省略 `per_file`。精确零命中时直接结束。有命中且保存完整范围后，调用 `files_tree(within=handle)` 读取文件数。Direct 不支持这条统计流程。
 - **没有 `saved_scope`**。已有句柄时调用 `handle_describe(id=handle)` 核对成员数和单位。缺少句柄或句柄失效时，重新建立指定范围。

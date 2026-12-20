@@ -1,10 +1,10 @@
 # 当前版本、验证范围与已知问题
 
-2026-12-20 核对。发行版 [0.11.0](https://github.com/BlueSkyXN/XRAG/releases/tag/v0.11.0) 已支持范围内词法召回、跨库重排预检、SQLite 过滤下推、`+ask` 语义开关、可选的有界调度和离线评测。下表区分已发行的使用方式与尚未发布的源码改动。
+2026-12-20 核对。`0.12.0` 新增按文件计数、精简输出、批量回读与图关系逐跳取证。默认查询仍按块计数，有界调度仍需显式开启。
 
-## 发行版与开发版
+## 从 0.11.0 升级
 
-| 任务 | 发行版 0.11.0 | 开发版新增或调整 |
+| 任务 | 0.11.0 | 0.12.0 新增或调整 |
 |---|---|---|
 | 数出命中文件 | 保存完整的关键词命中范围，再用 `files_tree` 统计 | Server 和 Local 可用 `count_by=files` 一次取得文件数和匹配块数 |
 | 核对后续检索范围 | 用 `handle_describe` 查看句柄 | 返回句柄时同时给出 `saved_scope` |
@@ -12,14 +12,14 @@
 | 控制响应大小 | 用 `limit` 和 `max_chars` 控制本页内容 | 可用 `compact` 省略冗余字段，默认仍返回完整字段 |
 | 自动补查 | `schedule` 默认关闭，开启后最多追加一步 | 分别核对原因与处理措施，按邻近窗口和追加整块检查预算 |
 
-开发版沿用当前的版本常量、存储标记和原文引用编码。判断新参数是否可用时，请核对实际构建和工具输入 Schema。接入旧服务见[兼容说明](API_MCP.md#兼容旧服务)，完整例子见 [Agent 检索实战](AGENT_WORKFLOWS.md)。
+`0.12.0` 沿用 `0.11.0` 的存储标记、响应格式标记和原文引用编码。判断新参数是否可用时，请核对实际构建和工具输入 Schema。接入旧服务见[兼容说明](API_MCP.md#兼容旧服务)，完整例子见 [Agent 检索实战](AGENT_WORKFLOWS.md)。
 
 ## 版本与兼容范围
 
 | 项目 | 当前值 / 含义 |
 |---|---|
-| 发行版本 | [v0.11.0](https://github.com/BlueSkyXN/XRAG/releases/tag/v0.11.0)，发布日期与 7 个附件以 Release 为准 |
-| 源码版本常量 | `core.Version=0.11.0`；构建提交另由 `core.Commit` 标识 |
+| 发行版本 | [v0.12.0](https://github.com/BlueSkyXN/XRAG/releases/tag/v0.12.0)，发布日期与 7 个附件以 Release 为准 |
+| 源码版本常量 | `core.Version=0.12.0`；构建提交另由 `core.Commit` 标识 |
 | 本版图片功能 | HTTP/CLI/MCP 路径与预算用量，见 [IMAGE_DESCRIBE.md](IMAGE_DESCRIBE.md) |
 | SQLite 存储标记 | `store_schema=demo9`；更早 Demo 存储无自动迁移 |
 | 常规检索响应 | `schema_version=0.7-demo`，用于识别响应格式 |
@@ -43,8 +43,8 @@
 
 | 对象 | 可核验依据 | 覆盖边界 |
 |---|---|---|
-| 开发版查询与取证（2026-12-20） | 本地 Go 竞态测试通过 498 项，跳过 3 项。Python 通过 75 项。工作台通过 7 项 HTTP 与 55 项 Chromium 检查。可复查[范围与补查](../tests/agent_query_test.go)、[原文取证](../tests/source_reads_test.go)、[输出契约](../tests/agent_output_test.go)和[工作台检查](../scripts/smoke_workbench.py) | macOS arm64，基于 `c064a0a` 的本地开发版。跳过 Linux 原生文件监听与两个可选资源实验。Direct 使用受控后端 |
-| 开发版检索对照（2026-12-20） | [路线评测](../scripts/route_eval.py)与发行版逐项比较，610 条记录的判分一致。[Agent 对照](DEVELOPMENT.md#agent-工具开销与任务对照)另外使用 20 道合成题，每题重复两次 | 使用固定策略和本机模拟模型。真实 Agent 自主选工具、商业模型效果与费用、生产语料表现及真实 Neo4j / Qdrant 联调仍需单独验证 |
+| 0.12.0 查询与取证（2026-12-20） | 本地 Go 竞态测试通过 498 项，跳过 3 项。Python 通过 75 项。工作台通过 7 项 HTTP 与 55 项 Chromium 检查。可复查[范围与补查](../tests/agent_query_test.go)、[原文取证](../tests/source_reads_test.go)、[输出契约](../tests/agent_output_test.go)和[工作台检查](../scripts/smoke_workbench.py) | macOS arm64，基于 `c064a0a` 的本地候选构建。跳过 Linux 原生文件监听与两个可选资源实验。Direct 使用受控后端 |
+| 0.12.0 检索对照（2026-12-20） | [路线评测](../scripts/route_eval.py)与 `0.11.0` 逐项比较，610 条记录的判分一致。[Agent 对照](DEVELOPMENT.md#agent-工具开销与任务对照)另外使用 20 道合成题，每题重复两次 | 使用固定策略和本机模拟模型。真实 Agent 自主选工具、商业模型效果与费用、生产语料表现及真实 Neo4j / Qdrant 联调仍需单独验证 |
 | 查询内核与 Agent 契约合并前基线（2026-12-16） | [ci，45399bd](https://github.com/BlueSkyXN/XRAG/actions/runs/49778685141)、[image，45399bd](https://github.com/BlueSkyXN/XRAG/actions/runs/49778685104)、[direct-recall，45399bd](https://github.com/BlueSkyXN/XRAG/actions/runs/49778685084) 均核查为成功 | CI Linux（Go `-race`/vet、71 项 Python、Chromium 工作台、源码/Linux 打包解包、容器冒烟、Qdrant 1.13.6 + 固定 hash 向量基线）；未覆盖真实商业模型与真实 Neo4j |
 | 工作台可用性修复基线（2026-11-13） | [ci，557bf3f](https://github.com/BlueSkyXN/XRAG/actions/runs/43382353873) 核查为成功；本机 Chromium 实测输入法组词按键被忽略、通知可关闭 | macOS arm64 本机 + CI Linux；合成 `isComposing` 事件与真实通知操作，未接物理输入法逐一测试 |
 | 工程改进本地基线（2026-10-24） | `17e1530` 的 Go race/vet、20 项 Python、55 项工作台 HTTP/Chromium、48 份 Schema/39 份示例检查通过；可重跑入口见 [开发指南](DEVELOPMENT.md) | macOS arm64，Go 1.27.2；404 个顶层 Go 测试通过，Linux 原生监听和两个 opt-in 资源实验跳过；使用合成语料和受控端点 |
