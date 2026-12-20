@@ -540,28 +540,17 @@ var (
 	causeOrActionCues = append(append([]string{}, causeSectionCues...), actionSectionCues...)
 )
 
-func queryTargetSectionCues(q string) (isCausalOrAction bool, wantCues []string) {
+// 同时询问原因和措施时，必须分别核对两类依据。已找到其中一类只能消除对应的补读需求。
+func queryTargetSections(q string) [][]string {
 	lower := strings.ToLower(strings.TrimSpace(q))
-	if lower == "" {
-		return false, nil
+	var targets [][]string
+	if containsAnyCue(lower, causeQueryCues) {
+		targets = append(targets, causeSectionCues)
 	}
-	wantCause := containsAnyCue(lower, causeQueryCues)
-	wantAction := containsAnyCue(lower, actionQueryCues)
-	switch {
-	case wantCause && wantAction:
-		return true, causeOrActionCues
-	case wantCause:
-		return true, causeSectionCues
-	case wantAction:
-		return true, actionSectionCues
-	default:
-		return false, nil
+	if containsAnyCue(lower, actionQueryCues) {
+		targets = append(targets, actionSectionCues)
 	}
-}
-
-func isCausalOrActionQuery(q string) bool {
-	ok, _ := queryTargetSectionCues(q)
-	return ok
+	return targets
 }
 
 func containsAnyCue(s string, cues []string) bool {
@@ -1074,7 +1063,7 @@ func (e *Engine) runBoundedSchedule(ctx context.Context, in scheduleInput) ([]It
 
 	// Priority 2: Bounded same-version contextual readback when asking cause/action
 	// and the top hit lands on a phenomenon section (SPEC §6.2, C2/T11).
-	if wantReadback, targetCues := queryTargetSectionCues(in.Request.Q); wantReadback && len(baseline) > 0 && baseline[0].External == nil && baseline[0].Kind == "chunk" && baseline[0].ChunkID != "" && baseline[0].Ref != "" {
+	if targets := queryTargetSections(in.Request.Q); len(targets) > 0 && len(baseline) > 0 && baseline[0].External == nil && baseline[0].Kind == "chunk" && baseline[0].ChunkID != "" && baseline[0].Ref != "" {
 		topHit := baseline[0]
 		topChunk, ok := in.Chunks[topHit.ChunkID]
 		topText := topHit.Text
@@ -1089,8 +1078,13 @@ func (e *Engine) runBoundedSchedule(ctx context.Context, in scheduleInput) ([]It
 			report.FollowUpAction = ScheduleActionContextReadback
 			report.Trigger = "causal_query_on_phenomenon_hit"
 
-			// Check if adjacent target section (cause for "why", action for "how to fix") in the ±contextLines window is already returned.
-			if adjacentCauseAlreadyReturned(baseline, in.Request.Limit, topChunk, in.Chunks, budget.ContextLines, targetCues) {
+			var targetCues []string
+			for _, cues := range targets {
+				if !adjacentSectionReturned(baseline, in.Request.Limit, topChunk, in.Chunks, budget.ContextLines, cues) {
+					targetCues = append(targetCues, cues...)
+				}
+			}
+			if len(targetCues) == 0 {
 				return finish(
 					baseline,
 					ScheduleStopNotTriggered,
@@ -1275,21 +1269,24 @@ func (e *Engine) runBoundedSchedule(ctx context.Context, in scheduleInput) ([]It
 					time.Since(stepStart),
 				)
 			}
+			// 行窗口可能只触及相邻块的标题；结果和后续翻页会交付整个块。
+			// 窗口与新增整块分别受同一上限约束，不能仅用交叠的几行估计成本。
+			adjChunk := selectAdjacentWindowChunk(doc.Chunks, *ch, *win, in.Chunks, baseline, targetCues)
+			if adjChunk != nil {
+				extraChars = max(extraChars, utf8.RuneCountInString(adjChunk.Text))
+			}
 			if extraChars > budget.MaxChars {
-				report.ExtraCharsUsed = extraChars
 				return finish(
 					baseline,
 					ScheduleStopBudgetExhausted,
-					fmt.Sprintf("max_chars_exhausted: window requires %d extra chars > budget %d", extraChars, budget.MaxChars),
+					fmt.Sprintf("max_chars_exhausted: readback requires %d extra chars > budget %d", extraChars, budget.MaxChars),
 					"Increase schedule_budget.max_chars or call files_read explicitly on the top hit ref.",
 					true,
-					ScheduleStep{Step: 1, Action: ScheduleActionContextReadback, Decision: "stopped", Trigger: report.Trigger, Signature: sig, CallsUsed: report.CallsUsed, CharsUsed: extraChars, BaselineHits: len(baseline), TargetRefs: []string{topHit.Ref}},
+					ScheduleStep{Step: 1, Action: ScheduleActionContextReadback, Decision: "stopped", Trigger: report.Trigger, Signature: sig, CallsUsed: report.CallsUsed, BaselineHits: len(baseline), TargetRefs: []string{topHit.Ref}},
 					time.Since(stepStart),
 				)
 			}
 
-			// Select the best adjacent allowed chunk overlapping the verified ±N line window.
-			adjChunk := selectAdjacentWindowChunk(doc.Chunks, *ch, *win, in.Chunks, baseline, targetCues)
 			if adjChunk == nil {
 				return finish(
 					baseline,
@@ -1620,7 +1617,7 @@ func mergeCodeVariantItems(baseline, variantItems []Item, exactMatchedKeys map[s
 	return merged, added, promoted, extraChars, targetRefs, budgetClipped
 }
 
-func adjacentCauseAlreadyReturned(baseline []Item, limit int, topChunk Chunk, allowed map[string]Chunk, ctxLines int, targetCues []string) bool {
+func adjacentSectionReturned(baseline []Item, limit int, topChunk Chunk, allowed map[string]Chunk, ctxLines int, targetCues []string) bool {
 	if limit <= 0 {
 		limit = DefaultLimit
 	}

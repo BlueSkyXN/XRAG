@@ -1,5 +1,21 @@
 package core
 
+// SavedScope 描述当前响应签发的 handle。Total 仍指裁剪前的度量。
+type SavedScope struct {
+	Members int    `json:"members"`
+	Unit    string `json:"unit"`
+	Basis   string `json:"basis"`
+	Reason  string `json:"reason,omitempty"`
+}
+
+func describeSavedScope(h scopeData, trimmed bool) *SavedScope {
+	info := &SavedScope{Members: scopeMembers(h), Unit: scopeUnit(h), Basis: h.Basis}
+	if trimmed {
+		info.Reason = "per_file"
+	}
+	return info
+}
+
 // scopeClassification separates the scope basis of the current query's metric
 // from the scope basis inherited by a saved downstream handle.
 type scopeClassification struct {

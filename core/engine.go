@@ -145,6 +145,9 @@ func (e *Engine) Run(ctx context.Context, action string, q Request, owner string
 		return resp, nil
 	}
 	if action == "files.read" {
+		if q.Refs != nil {
+			return e.readBatch(ctx, q, resp)
+		}
 		return e.read(ctx, q, owner, resp)
 	}
 	if action == "kb.discover" && plan.ExecutionPath == ExecutionDirectOp {
@@ -816,6 +819,14 @@ func (e *Engine) Run(ctx context.Context, action string, q Request, owner string
 		return resp, Err("MODE_UNSUPPORTED", "unknown or unimplemented action: "+action, 422)
 	}
 	trimmed := false
+	if q.CountBy == "files" {
+		// 统计全部匹配的文件版，保留原始块作为翻页和续查的单位。
+		for _, it := range items {
+			matchedFileKeys[refFileIdentityKey(Ref{KB: it.KB, Path: it.Path, Edition: it.Edition, FileHash: it.FileHash})] = true
+		}
+		resp.MatchedChunks = IntPtr(len(items))
+		unit = "files"
+	}
 	if action == "search.keyword" && plan.PerFile > 0 {
 		uncappedTotal = len(items)
 		kept, removed := ApplyPerFile(items, plan.PerFile)
@@ -851,6 +862,9 @@ func (e *Engine) Run(ctx context.Context, action string, q Request, owner string
 		rawTotal := len(items)
 		if uncappedTotal >= 0 {
 			rawTotal = uncappedTotal
+		}
+		if q.CountBy == "files" {
+			rawTotal = len(matchedFileKeys)
 		}
 		resp.Total = Count(rawTotal, unit, cls.MetricBasis)
 	} else {
@@ -906,6 +920,7 @@ func (e *Engine) Run(ctx context.Context, action string, q Request, owner string
 			if er := e.Repo.PutCache(ctx, resp.Handle, c); er != nil {
 				return resp, er
 			}
+			resp.SavedScope = describeSavedScope(h, cls.Trimmed)
 		}
 	}
 	epoch, er := e.Repo.Epoch(ctx)
@@ -949,10 +964,7 @@ func (e *Engine) Run(ctx context.Context, action string, q Request, owner string
 	if er = e.Repo.PutCache(ctx, resultID, Cache{Kind: "result", Owner: owner, Expires: time.Now().Add(10 * time.Minute).Unix(), Epoch: view.Epoch, Kbs: q.Kbs, Data: json.RawMessage(JSON(frozen))}); er != nil {
 		return resp, er
 	}
-	if frozen.Lazy {
-		return e.lazyPage(ctx, frozen, 0, q.Limit, q.MaxChars)
-	}
-	return page(frozen, 0, q.Limit, q.MaxChars), nil
+	return e.resultPage(ctx, frozen, 0, q.Limit, q.MaxChars)
 }
 func consistency(mode string) string {
 	if mode == "local" {
@@ -1155,11 +1167,8 @@ func (e *Engine) Page(ctx context.Context, q Request, owner string) (Response, e
 	if q.MaxChars == 0 {
 		q.MaxChars = DefaultMaxChars
 	}
-	if d.Lazy {
-		d.ViewEpoch = c.Epoch
-		return e.lazyPage(ctx, d, cur.Offset, q.Limit, q.MaxChars)
-	}
-	return page(d, cur.Offset, q.Limit, q.MaxChars), nil
+	d.ViewEpoch = c.Epoch
+	return e.resultPage(ctx, d, cur.Offset, q.Limit, q.MaxChars)
 }
 func (e *Engine) read(ctx context.Context, q Request, owner string, resp Response) (Response, error) {
 	var ref Ref
@@ -1257,12 +1266,23 @@ func (e *Engine) read(ctx context.Context, q Request, owner string, resp Respons
 			return resp, Err("REF_GONE", "file is not published", 410)
 		}
 	}
-	if !Subset([]string{ref.KB}, q.Kbs) {
-		return resp, Err("PERMISSION_DENIED", "reference outside selected knowledge bases", 403)
+	data, err := readSource(ctx, e.Repo.Read, ref, q)
+	if err != nil {
+		return resp, err
 	}
-	d, ch, fresh, er := e.Repo.Read(ctx, ref)
+	resp.Data = data
+	resp.Total = Count(1, "files", "reference")
+	resp.Coverage = Coverage{DisplayTruncated: data.NextOffset != nil, Consistency: consistency(e.Mode), ScopeBasis: "enumerated"}
+	return resp, nil
+}
+
+func readSource(ctx context.Context, read ReferenceReader, ref Ref, q Request) (ReadData, error) {
+	if !Subset([]string{ref.KB}, q.Kbs) {
+		return ReadData{}, Err("PERMISSION_DENIED", "reference outside selected knowledge bases", 403)
+	}
+	d, ch, fresh, er := read(ctx, ref)
 	if er != nil {
-		return resp, er
+		return ReadData{}, er
 	}
 	text := d.Body
 	kind := "document"
@@ -1271,13 +1291,13 @@ func (e *Engine) read(ctx context.Context, q Request, owner string, resp Respons
 		kind = "chunk"
 	}
 	if ch != nil && ch.TextMissing {
-		return resp, Err("TEXT_UNAVAILABLE", "graph provenance exists but no text backend is configured for it", 422)
+		return ReadData{}, Err("TEXT_UNAVAILABLE", "graph provenance exists but no text backend is configured for it", 422)
 	}
 	if ref.RangeStart != nil && ref.RangeEnd != nil {
 		rr := []rune(text)
 		lo, hi := *ref.RangeStart, *ref.RangeEnd
 		if lo < 0 || hi < lo || hi > len(rr) {
-			return resp, Err("REF_GONE", "invalid saved content range", 410)
+			return ReadData{}, Err("REF_GONE", "invalid saved content range", 410)
 		}
 		text = string(rr[lo:hi])
 		kind = "document_range"
@@ -1287,7 +1307,7 @@ func (e *Engine) read(ctx context.Context, q Request, owner string, resp Respons
 		q.Length = 8000
 	}
 	if q.Offset > len(rs) || q.Length > 100000 {
-		return resp, Err("INVALID_ARGUMENT", "invalid read range", 400)
+		return ReadData{}, Err("INVALID_ARGUMENT", "invalid read range", 400)
 	}
 	end := q.Offset + q.Length
 	if end > len(rs) {
@@ -1299,7 +1319,7 @@ func (e *Engine) read(ctx context.Context, q Request, owner string, resp Respons
 		next = &n
 	}
 	if q.ContextLines < 0 || q.ContextLines > 500 {
-		return resp, Err("INVALID_ARGUMENT", "context_lines must be between 0 and 500", 400)
+		return ReadData{}, Err("INVALID_ARGUMENT", "context_lines must be between 0 and 500", 400)
 	}
 	data := ReadData{Ref: EncodeRef(ref), KB: ref.KB, Path: ref.Path, Edition: ref.Edition, Text: string(rs[q.Offset:end]), Offset: q.Offset, Length: end - q.Offset, TotalChars: len(rs), NextOffset: next, Freshness: fresh, Availability: "available", FileHash: ref.FileHash, Kind: kind}
 	if q.ContextLines > 0 {
@@ -1310,10 +1330,7 @@ func (e *Engine) read(ctx context.Context, q Request, owner string, resp Respons
 			data.Window = lineWindow(d.Body, start, end, q.ContextLines)
 		}
 	}
-	resp.Data = data
-	resp.Total = Count(1, "files", "reference")
-	resp.Coverage = Coverage{DisplayTruncated: next != nil, Consistency: consistency(e.Mode), ScopeBasis: "enumerated"}
-	return resp, nil
+	return data, nil
 }
 
 // lineWindow cuts whole lines around a cited range from the edition body. It returns nil

@@ -48,7 +48,7 @@ type Config struct {
 
 func reorder(args []string) ([]string, []string) {
 	flags, rest := []string{}, []string{}
-	bools := map[string]bool{"--wait": true, "--trace": true, "--graph": true, "--rerank": true, "--schedule": true, "--dry-run": true, "--confirm": true}
+	bools := map[string]bool{"--wait": true, "--trace": true, "--graph": true, "--rerank": true, "--schedule": true, "--compact": true, "--include-evidence": true, "--dry-run": true, "--confirm": true}
 	for i := 0; i < len(args); i++ {
 		a := args[i]
 		if strings.HasPrefix(a, "--") {
@@ -253,6 +253,9 @@ func Main(args []string, out, errout io.Writer) error {
 	cursor := f.String("cursor", "", "result cursor")
 	resultID := f.String("result", "", "result id")
 	saveScope := f.String("save-scope", "auto", "auto|required|none")
+	countBy := f.String("count-by", "", "keyword total unit: chunks (default) or files")
+	compact := f.Bool("compact", false, "omit redundant identifiers and routine diagnostics in query responses")
+	includeEvidence := f.Bool("include-evidence", false, "read this page's graph supports within the text budget")
 	wait := f.Bool("wait", false, "wait for server job")
 	trace := f.Bool("trace", false, "actual trace")
 	graph := f.Bool("graph", false, "include graph in ask")
@@ -418,6 +421,20 @@ func Main(args []string, out, errout io.Writer) error {
 		if e != nil {
 			return nil, e
 		}
+		if rest[0] == "mcp" && *compact {
+			var arguments map[string]json.RawMessage
+			if err := json.Unmarshal(b, &arguments); err != nil {
+				return nil, err
+			}
+			if _, explicit := arguments["compact"]; !explicit {
+				req.Compact = true
+				arguments["compact"] = json.RawMessage("true")
+				b, e = json.Marshal(arguments)
+				if e != nil {
+					return nil, e
+				}
+			}
+		}
 		if req.Kbs == nil {
 			req.Kbs = p.KBs
 		}
@@ -438,7 +455,8 @@ func Main(args []string, out, errout io.Writer) error {
 		if p.Type == "direct" && (action == "files.tree" || action == "files.grep") {
 			return nil, core.Err("MODE_UNSUPPORTED", "direct mode has chunks only; this operation needs the Server", 422)
 		}
-		return engine.Run(ctx, action, req, p.ID)
+		result, err := engine.Run(ctx, action, req, p.ID)
+		return result.ForOutput(req.Compact && !req.Trace), err
 	}
 	if rest[0] == "mcp" {
 		if *dry {
@@ -520,6 +538,9 @@ func Main(args []string, out, errout io.Writer) error {
 		set("graph", *graph, "graph")
 		set("rerank", *rerank, "rerank")
 		set("schedule", *schedule, "schedule")
+		set("compact", *compact, "compact")
+		set("count_by", *countBy, "count-by")
+		set("include_evidence", *includeEvidence, "include-evidence")
 		set("save_scope", *saveScope, "save-scope")
 		set("within", *within, "within")
 		set("path", *path, "path")
@@ -547,7 +568,11 @@ func Main(args []string, out, errout io.Writer) error {
 			case "handles.describe":
 				opts["id"] = args[0]
 			case "files.read":
-				opts["ref"] = args[0]
+				if len(args) == 1 {
+					opts["ref"] = args[0]
+				} else {
+					opts["refs"] = args
+				}
 			}
 		}
 		if *dry {
@@ -1058,13 +1083,24 @@ func table(out io.Writer, v any) error {
 	if r.Coverage.DisplayTruncated || !r.CacheComplete {
 		status = append(status, "truncated")
 	}
+	data, _ := r.Data.(map[string]any)
 	header := fmt.Sprintf("%s / %s | returned %d | total %s %s (%s, scope=%s)", r.Action, r.Mode, r.Returned, total, r.Total.Unit, r.Total.Accuracy, scope)
+	if r.Action == "files.read" && data["reads"] != nil {
+		// 批量原文放在 data.reads。returned 只统计 items，此处直接展示请求数。
+		header = fmt.Sprintf("%s / %s | requested %s references", r.Action, r.Mode, total)
+	}
 	if len(status) > 0 {
 		header += " | " + strings.Join(status, ",")
 	}
 	fmt.Fprintln(out, header)
 	if r.Handle != "" {
 		fmt.Fprintf(out, "handle: %s\n", r.Handle)
+		if h := r.SavedScope; h != nil {
+			fmt.Fprintf(out, "saved scope: %d %s (%s)\n", h.Members, h.Unit, h.Basis)
+		}
+	}
+	if r.MatchedChunks != nil {
+		fmt.Fprintf(out, "matched chunks: %d\n", *r.MatchedChunks)
 	}
 	if r.NextCursor != "" {
 		fmt.Fprintf(out, "next_cursor: %s\n", r.NextCursor)
@@ -1118,15 +1154,60 @@ func table(out io.Writer, v any) error {
 		}
 	}
 	if r.Action == "files.read" {
-		if data, ok := r.Data.(map[string]any); ok {
-			if text, ok := data["text"].(string); ok {
-				fmt.Fprintf(out, "%s (%s, %s)\n%s\n", data["path"], data["edition_id"], data["freshness"], text)
-				return nil
-			}
+		if data["reads"] != nil {
+			return tableReads(out, data)
+		}
+		if text, ok := data["text"].(string); ok {
+			fmt.Fprintf(out, "%s (%s, %s)\n%s\n", data["path"], data["edition_id"], data["freshness"], text)
+			return nil
 		}
 	}
+	hasEvidence := data["evidence"] != nil && (r.Action == "graph.path" || r.Action == "graph.neighbors")
 	for i, it := range r.Items {
 		fmt.Fprintf(out, "%d. %s %s\n   %s\n", i+1, it.Path, it.Name, it.Ref)
+		for _, edge := range it.Edges {
+			if edge.EvidenceIndex != nil {
+				fmt.Fprintf(out, "   %s --%s--> %s [%d]\n", edge.From, edge.Relation, edge.To, *edge.EvidenceIndex+1)
+			} else if hasEvidence {
+				fmt.Fprintf(out, "   %s --%s--> %s [source omitted]\n", edge.From, edge.Relation, edge.To)
+			}
+		}
+		if hasEvidence && r.Coverage.ExecutionPartial && len(it.Refs) > 0 {
+			fmt.Fprintf(out, "   support_refs: %s\n", strings.Join(it.Refs, " "))
+		}
+	}
+	if hasEvidence {
+		return tableReads(out, data["evidence"])
+	}
+	return nil
+}
+
+func tableReads(out io.Writer, v any) error {
+	var batch core.ReadBatch
+	if err := json.Unmarshal([]byte(core.JSON(v)), &batch); err != nil {
+		return err
+	}
+	fmt.Fprintf(out, "source characters: %d\n", batch.CharsUsed)
+	if batch.Omitted > 0 {
+		fmt.Fprintf(out, "additional sources omitted: %d\n", batch.Omitted)
+	}
+	for _, entry := range batch.Reads {
+		fmt.Fprintf(out, "[%d] %s", entry.Index+1, entry.Status)
+		if entry.Error != nil {
+			fmt.Fprintf(out, " %s", entry.Error)
+		}
+		if d := entry.Data; d != nil {
+			fmt.Fprintf(out, " %s (%s, %s)\n%s\n%s", d.Path, d.Edition, d.Freshness, d.Ref, d.Text)
+			if d.NextOffset != nil {
+				fmt.Fprintf(out, "\nnext_offset: %d", *d.NextOffset)
+			}
+			if entry.ContextOmitted {
+				fmt.Fprint(out, "\ncontext omitted: character budget exhausted")
+			} else if d.Window != nil {
+				fmt.Fprintf(out, "\nL%d–%d: %s", d.Window.LineStart, d.Window.LineEnd, d.Window.Text)
+			}
+		}
+		fmt.Fprintln(out)
 	}
 	return nil
 }

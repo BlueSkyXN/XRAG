@@ -2106,8 +2106,8 @@ def diff_reports(baseline: dict, candidate: dict, suite: dict | None = None) -> 
         'comparable_for_code_gain': comparable,
         'checks': checks,
         'warnings': warnings,
-        'baseline_meta': {'git_head': b_env.get('git_head'), 'suite_revision': b_suite, 'scorer_revision': b_scorer},
-        'candidate_meta': {'git_head': c_env.get('git_head'), 'suite_revision': c_suite, 'scorer_revision': c_scorer},
+        'baseline_meta': {'git_head': b_env.get('git_head'), 'worktree_dirty': b_env.get('worktree_dirty'), 'suite_revision': b_suite, 'scorer_revision': b_scorer},
+        'candidate_meta': {'git_head': c_env.get('git_head'), 'worktree_dirty': c_env.get('worktree_dirty'), 'suite_revision': c_suite, 'scorer_revision': c_scorer},
         'unchanged_records': unchanged,
         'changed_records': len(rows),
         'rows': rows,
@@ -2120,8 +2120,8 @@ def format_diff_markdown(diff: dict) -> str:
     lines = [
         '# 逐题差异表',
         '',
-        f"- 基线：`{b.get('git_head')}` · suite `{b.get('suite_revision')}` · scorer `{b.get('scorer_revision')}`",
-        f"- 候选：`{c.get('git_head')}` · suite `{c.get('suite_revision')}` · scorer `{c.get('scorer_revision')}`",
+        f"- 基线：`{b.get('git_head')}`{' + 工作区改动' if b.get('worktree_dirty') else ''} · suite `{b.get('suite_revision')}` · scorer `{b.get('scorer_revision')}`",
+        f"- 候选：`{c.get('git_head')}`{' + 工作区改动' if c.get('worktree_dirty') else ''} · suite `{c.get('suite_revision')}` · scorer `{c.get('scorer_revision')}`",
         f"- 可直接用于评价代码收益：`{diff['comparable_for_code_gain']}`（未变记录 {diff['unchanged_records']}，差异记录 {diff['changed_records']}）",
     ]
     for w in diff.get('warnings', []):
@@ -2176,6 +2176,13 @@ def sh(argv: list, **kw) -> str:
     return subprocess.run([str(a) for a in argv], check=True, capture_output=True, text=True, **kw).stdout
 
 
+def source_version() -> dict:
+    return {
+        'git_head': sh(['git', 'rev-parse', 'HEAD'], cwd=ROOT).strip(),
+        'worktree_dirty': bool(sh(['git', '--no-optional-locks', 'status', '--porcelain'], cwd=ROOT).strip()),
+    }
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--distractors', type=int, default=36, help='干扰文档数；构建时每块一次 embedding，单个任务上限 200 次调用')
@@ -2224,7 +2231,7 @@ def main() -> int:
                 'suite': {'name': suite['name'], 'revision': suite['revision'], 'cases': len(suite['cases'])},
                 'scorer': scorer_metadata(suite['revision']),
                 'execution_params': {'k': K, 'search_limit': 10, 'per_file': 'default', 'max_chars': 'default', 'distractors': args.distractors, 'seed': args.seed, **({'experiments': exp_meta} if exp_meta else {})},
-                'environment': {'platform': platform.platform(), 'git_head': sh(['git', 'rev-parse', 'HEAD'], cwd=ROOT).strip(), 'distractors': args.distractors, 'seed': args.seed, 'corpus_sha256': corpus_hash(corpus)},
+                'environment': {'platform': platform.platform(), **source_version(), 'distractors': args.distractors, 'seed': args.seed, 'corpus_sha256': corpus_hash(corpus)},
                 'model_note': '语义与重排为本机模拟（字符二元组哈希向量、二元组重合度），数值只说明流程与调用次数，不代表真实语义质量。',
                 'modes': {},
             }

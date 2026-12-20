@@ -12,11 +12,11 @@ import (
 // Guide is shared by MCP resources and prompt templates. No backend call or model
 // inference is performed to list or read this static resource.
 const Guide = `XRAG retrieval guide
-1. Discover the caller-visible knowledge bases and actual capabilities.
+1. Use kb_discover to check unknown fields, KBs or capabilities. For a known KB you can search directly. Request compact=true to omit routine diagnostics.
 2. Search returns candidates; read a reference for the relevant original context.
 3. Results carry a ref (files_read reads that fixed version), a handle (valid 24 hours; pass it as within to keep later queries inside the same scope; only scope_expand reaches beyond it, to chunks that mark the same entities) and result_id/next_cursor (valid 10 minutes; results_page continues without searching again).
-4. search_keyword requires every term: pass keywords taken from the question, not the whole question; zero hits only means those terms never occur together. Keyword counts describe matches/chunks, not customers or real-world events.
-5. Graph paths describe recorded directed relationships and their supporting sources, not causation.
+4. search_keyword requires every term. Pass keywords extracted from the question. It counts chunks by default. To count files on Server/local use count_by=files and require_complete=true. Check total.scope and saved_scope separately.
+5. Graph paths describe recorded directed relationships. Request include_evidence=true for per-edge sources, or pass support_refs to files_read as refs. Check each read status. Search the original text too if unmarked records are required.
 6. Keep within/filter restrictions. A partial candidate set cannot prove absence or an exhaustive list.
 7. Preserve exact references, scope, version, completeness and uncertainty.
 8. Research and recipes are opt-in durable jobs: submit, check status, explicitly cancel when appropriate. A network disconnect does not cancel a job.

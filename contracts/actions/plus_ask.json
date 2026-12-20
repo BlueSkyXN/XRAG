@@ -3,6 +3,10 @@
   "title": "+ask",
   "type": "object",
   "properties": {
+    "compact": {
+      "description": "省略重复标识和常规诊断，默认关闭。",
+      "type": "boolean"
+    },
     "kbs": {
       "description": "知识库 ID 列表，省略时为默认知识库（kb_discover 返回的 kbs）。",
       "type": "array",
@@ -86,7 +90,7 @@
       "maxLength": 1000
     },
     "semantic": {
-      "description": "为 false 时不做语义检索、不调用 embedding 模型，只用关键词召回；默认开启，知识库未配置语义模型时自动只用关键词。",
+      "description": "设为 false 可关闭本次语义检索，跳过查询向量生成。默认使用已配置的语义模型。关系、重排和外部检索由各自的选项控制。",
       "type": "boolean"
     },
     "graph": {

@@ -1,6 +1,6 @@
 import { SyntheticEvent, useEffect, useMemo, useState } from 'react'
 import { X } from 'lucide-react'
-import { api, ApiError, Item, QueryResponse } from '../lib/api'
+import { api, ApiError, Item, QueryResponse, ReadBatch, SourceRead } from '../lib/api'
 import { errorText, useRun } from '../lib/feedback'
 import { invocation } from '../lib/invocation'
 import { useLocation } from '../lib/router'
@@ -8,7 +8,7 @@ import { useSession } from '../lib/session'
 import { lineRange, tail } from '../lib/utils'
 import { Badge } from '../components/badge'
 import { Button } from '../components/button'
-import { Segmented } from '../components/chip'
+import { Chip, Segmented } from '../components/chip'
 import { CodeBlock } from '../components/code'
 import { Field, Input, Select } from '../components/input'
 import { Page, PageHeader } from '../components/page'
@@ -16,7 +16,7 @@ import { Empty, ErrorLine, Note, Panel, PanelBody, PanelHeader } from '../compon
 import { Pipeline } from '../components/pipeline'
 import { GraphDiagram, GraphEdge } from '../features/graph-diagram'
 import { ReaderSheet, ReadTarget } from '../features/reader'
-import { Completeness, itemView, pipelineStages } from '../features/result-meta'
+import { Completeness, itemView, pipelineStages, savedScopeLabel } from '../features/result-meta'
 
 type GraphAction = 'graph.neighbors' | 'graph.path' | 'graph.entity' | 'graph.chunks' | '+context'
 
@@ -29,6 +29,27 @@ const actionInfo: Record<GraphAction, string> = {
 }
 
 const originLabels: Record<string, string> = { explicit: '显式标注', llm: '模型抽取', plugin: '抽取插件' }
+
+type GraphReadTarget = ReadTarget & { quote?: string }
+
+function EvidencePreview({ entry, quote, open }: { entry?: SourceRead; quote?: string; open: (target: GraphReadTarget) => void }) {
+  const data = entry?.data
+  if (!data) {
+    const reason = entry?.error?.code ?? (entry?.status === 'budget_exhausted' ? '本页字符预算已用完' : '本页未附这条原文')
+    return <span className="w-full text-xs text-dim">{reason}，可单独读取出处。</span>
+  }
+  // 同一块可以支撑多条关系。只展示在回读版本中能逐字匹配的摘录。
+  const matched = quote && data.text.includes(quote)
+  return (
+    <button type="button" className="w-full rounded-md border-l-2 border-line-strong bg-raised px-3 py-2 text-left hover:bg-hover"
+      onClick={() => open({ ref: data.ref, kb: data.kb, path: data.path, quote })}>
+      <span className="text-xs text-dim">查看原文 · {data.path}{data.freshness === 'historical' ? ' · 历史版本' : ''}{entry.status === 'truncated' ? ' · 部分内容' : ''}</span>
+      <span className="mt-1 line-clamp-3 whitespace-pre-wrap break-words text-fg-soft">
+        {matched ? quote : quote ? '已读取的片段未包含这条关系的摘录，点击核对原文。' : data.text}
+      </span>
+    </button>
+  )
+}
 
 function edgesOf(items: Item[]): GraphEdge[] {
   const out: GraphEdge[] = []
@@ -56,11 +77,12 @@ export default function GraphPage() {
   const [to, setTo] = useState(kb === 'demo' ? '日志事件' : '')
   const [direction, setDirection] = useState('out')
   const [hops, setHops] = useState(2)
-  const [response, setResponse] = useState<QueryResponse | null>(null)
+  const [includeEvidence, setIncludeEvidence] = useState(false)
+  const [response, setResponse] = useState<QueryResponse<{ evidence?: ReadBatch }> | null>(null)
   const [body, setBody] = useState<Record<string, unknown> | null>(null)
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
-  const [reading, setReading] = useState<ReadTarget | null>(null)
+  const [reading, setReading] = useState<GraphReadTarget | null>(null)
 
   useEffect(() => {
     if (initial && initial in actionInfo) setAction(initial)
@@ -72,27 +94,33 @@ export default function GraphPage() {
 
   const spec = actions.find(a => a.action === action)
 
-  async function submit(event: SyntheticEvent) {
-    event.preventDefault()
-    if (!spec) return
+  function queryBody() {
     const b: Record<string, unknown> = { kbs: [kb], limit: 20, trace: true }
     if (action === 'graph.path') {
-      b.from_id = name
-      b.to_id = to
+      b.from_id = name || '起点'
+      b.to_id = to || '终点'
       b.direction = direction
       b.max_hops = hops
     } else {
-      b.name = name
+      b.name = name || '实体'
       if (action === 'graph.neighbors') {
         b.direction = direction
         b.hops = hops
       }
     }
     if (scope) b.within = scope.handle
+    if (includeEvidence && (action === 'graph.neighbors' || action === 'graph.path')) b.include_evidence = true
+    return b
+  }
+
+  async function submit(event: SyntheticEvent) {
+    event.preventDefault()
+    if (!spec || !name.trim() || (action === 'graph.path' && !to.trim())) return
+    const b = queryBody()
     setBusy(true)
     setError('')
     try {
-      setResponse(await api.query(spec.path, b))
+      setResponse(await api.query<{ evidence?: ReadBatch }>(spec.path, b))
       setBody(b)
     } catch (err) {
       setResponse(null)
@@ -107,14 +135,18 @@ export default function GraphPage() {
   const edges = useMemo(() => edgesOf(items), [items])
   const entities = items.filter(i => i.kind === 'entity')
   const chunks = items.filter(i => i.kind === 'chunk')
-  const calls = body && spec ? invocation(spec, body, profile) : null
+  const resultSpec = actions.find(a => a.action === response?.action)
+  const calls = body && resultSpec ? invocation(resultSpec, body, profile) : null
+  const evidence = response?.data?.evidence
+  const resultName = String(body?.from_id ?? body?.name ?? '')
+  const resultAction = response?.action as GraphAction
 
   return (
     <Page>
       <PageHeader
         title="关系"
         desc="查询实体关系，查看原文出处。"
-        cli={spec ? invocation(spec, action === 'graph.path' ? { kbs: [kb], from_id: name || '起点', to_id: to || '终点', direction, max_hops: hops } : { kbs: [kb], name: name || '实体', ...(action === 'graph.neighbors' ? { direction, hops } : {}) }, profile).cli : undefined}
+        cli={spec ? invocation(spec, queryBody(), profile).cli : undefined}
       />
 
       <form onSubmit={submit} className="rounded-[10px] border border-line-strong bg-panel" aria-label="关系查询">
@@ -144,11 +176,16 @@ export default function GraphPage() {
               </Field>
             </>
           )}
-          <Button type="submit" variant="primary" size="lg" disabled={busy || !name.trim()}>
+          <Button type="submit" variant="primary" size="lg" disabled={busy || !name.trim() || (action === 'graph.path' && !to.trim())}>
             {busy ? '查询中…' : '查询'}
           </Button>
         </div>
         <div className="flex flex-wrap items-center gap-x-4 gap-y-1 border-t px-4 py-1.5 text-xs text-faint">
+          {(action === 'graph.neighbors' || action === 'graph.path') && (
+            <Chip pressed={includeEvidence} onClick={() => setIncludeEvidence(v => !v)} title="查询时一并读取当前页的支撑块，最多 32 个出处">
+              附上逐跳原文
+            </Chip>
+          )}
           <span>
             关系后端 <b className="font-medium text-dim">{caps.graph_backend || system.graph_backend}</b>
           </span>
@@ -175,17 +212,17 @@ export default function GraphPage() {
               <Panel>
                 <PanelHeader title="关系图" meta={<span>本次返回 {edges.length} 条关系</span>} />
                 <PanelBody>
-                  <GraphDiagram edges={edges} start={action === 'graph.path' ? name : name} />
+                  <GraphDiagram edges={edges} start={resultName} />
                 </PanelBody>
               </Panel>
             )}
             <Panel>
-              <PanelHeader title={`${response.returned} 项`} meta={<span>{actionInfo[action]}</span>} />
+              <PanelHeader title={`${response.returned} 项`} meta={<span>{actionInfo[resultAction]}</span>} />
               {items.length === 0 && (
                 <Empty title="未找到匹配结果">
-                  {scope
+                  {body?.within
                     ? '调整实体名称，或清除范围后再查。'
-                    : action === 'graph.neighbors' || action === 'graph.path'
+                    : resultAction === 'graph.neighbors' || resultAction === 'graph.path'
                       ? '调整实体名称、方向或展开层数后再查。'
                       : '换一个实体名再查。'}
                 </Empty>
@@ -209,6 +246,7 @@ export default function GraphPage() {
                             <span className="rounded-md border border-line-strong bg-raised px-2 py-0.5">{e.to}</span>
                             <span className="font-mono text-xs text-dim">{e.path}</span>
                             {e.origin && <Badge>{originLabels[e.origin] ?? e.origin}</Badge>}
+                            {evidence && <EvidencePreview entry={e.evidence_index == null ? undefined : evidence.reads[e.evidence_index]} quote={e.evidence} open={setReading} />}
                           </div>
                         ))}
                         <div className="flex flex-wrap items-center gap-1.5">
@@ -248,14 +286,14 @@ export default function GraphPage() {
               {calls && (
                 <>
                   <CodeBlock label="CLI" meta={`profile ${profile}`} code={calls.cli} />
-                  <CodeBlock label="HTTP" meta={spec?.path} code={calls.http} />
-                  <CodeBlock label="MCP" meta={`tools/call · ${spec?.tool}`} code={calls.mcp} />
+                  <CodeBlock label="HTTP" meta={resultSpec?.path} code={calls.http} />
+                  <CodeBlock label="MCP" meta={`tools/call · ${resultSpec?.tool}`} code={calls.mcp} />
                 </>
               )}
               {response.handle && (
                 <div className="flex items-center gap-2 rounded-lg border border-line p-3 text-xs text-dim">
-                  范围 <code className="text-fg">{tail(response.handle, 10)}</code>
-                  <Button size="sm" variant="subtle" className="ml-auto" onClick={() => setScope({ handle: response.handle!, label: `${actionInfo[action]}“${name}”的结果` })}>
+                  {savedScopeLabel(response)} <code className="text-fg">{tail(response.handle, 10)}</code>
+                  <Button size="sm" variant="subtle" className="ml-auto" onClick={() => setScope({ handle: response.handle!, label: `${actionInfo[resultAction]}“${resultName}”的结果` })}>
                     在此范围内继续查
                   </Button>
                 </div>
@@ -270,7 +308,7 @@ export default function GraphPage() {
           <Empty mark title="输入一个实体名开始" />
         </Panel>
       )}
-      <ReaderSheet target={reading} onClose={() => setReading(null)} />
+      <ReaderSheet target={reading} terms={reading?.quote ? [reading.quote] : undefined} onClose={() => setReading(null)} />
     </Page>
   )
 }

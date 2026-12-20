@@ -142,6 +142,10 @@ export function resultHeading(response: QueryResponse) {
     return `0 条匹配（${scopeLabel(response.total.scope)}共 0 ${unitLabels[response.total.unit] ?? response.total.unit}）`
   }
   const total = totalText(response.total)
+  if (response.total.unit === 'files' && response.matched_chunks != null) {
+    const page = response.returned === response.matched_chunks ? '' : `本页 ${response.returned} 块 · `
+    return `${page}${total}，命中 ${response.matched_chunks} 块`
+  }
   if (response.total.scope === 'candidate' || response.total.scope === 'expanded') {
     return `${shown} · ${total}`
   }
@@ -170,11 +174,19 @@ export function summaryCiteLabel(response: QueryResponse, query: string): string
 }
 
 export function isCandidateHandle(response: QueryResponse): boolean {
+  if (response.saved_scope) return response.saved_scope.basis === 'candidate'
+  // 兼容旧版缓存页。新响应由内核直接给出范围属性。
   if (response.coverage.scope_basis === 'candidate') return true
   if (response.action === '+ask' || response.action === 'search.semantic' || response.action === 'search.external') return true
   if (response.total.value == null || !response.total.calculation_complete) return true
   if (response.notes.some(n => n.includes('per_file limits selected results'))) return true
   return false
+}
+
+export function savedScopeLabel(response: QueryResponse): string {
+  const scope = response.saved_scope
+  const label = isCandidateHandle(response) ? '候选范围' : scope?.basis === 'expanded' ? '扩展范围' : '范围'
+  return scope ? `${label} · ${scope.members} ${unitLabels[scope.unit] ?? scope.unit}` : label
 }
 
 export function emptyResultCopy(response: QueryResponse, hasScope: boolean, hasFilters: boolean): { title: string; detail: string } {

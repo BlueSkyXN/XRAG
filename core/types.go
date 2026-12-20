@@ -76,6 +76,9 @@ type Request struct {
 	Limit           int      `json:"limit,omitempty"`
 	MaxChars        int      `json:"max_chars,omitempty"`
 	PerFile         int      `json:"per_file,omitempty"`
+	CountBy         string   `json:"count_by,omitempty"`
+	Compact         bool     `json:"compact,omitempty"`
+	IncludeEvidence bool     `json:"include_evidence,omitempty"`
 	Filters         []Filter `json:"filters,omitempty"`
 	SaveScope       string   `json:"save_scope,omitempty"`
 	Trace           bool     `json:"trace,omitempty"`
@@ -89,6 +92,7 @@ type Request struct {
 	Snippet         bool     `json:"snippet,omitempty"`
 	Path            string   `json:"path,omitempty"`
 	Ref             string   `json:"ref,omitempty"`
+	Refs            []string `json:"refs,omitempty"`
 	Offset          int      `json:"offset,omitempty"`
 	Length          int      `json:"length,omitempty"`
 	ContextLines    int      `json:"context_lines,omitempty"`
@@ -403,6 +407,8 @@ type Response struct {
 	Total         Metric         `json:"total"`
 	Coverage      Coverage       `json:"coverage"`
 	Handle        string         `json:"handle,omitempty"`
+	SavedScope    *SavedScope    `json:"saved_scope,omitempty"`
+	MatchedChunks *int           `json:"matched_chunks,omitempty"`
 	ResultID      string         `json:"result_id,omitempty"`
 	NextCursor    string         `json:"next_cursor,omitempty"`
 	CacheComplete bool           `json:"cache_complete"`
@@ -465,6 +471,8 @@ type Support struct {
 	Relation string `json:"relation"`
 	Evidence string `json:"evidence,omitempty"`
 	Origin   string `json:"origin"`
+
+	EvidenceIndex *int `json:"evidence_index,omitempty"`
 }
 type View struct {
 	Compact   bool       `json:"compact,omitempty"`

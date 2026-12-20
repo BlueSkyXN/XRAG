@@ -238,7 +238,7 @@ func (a *App) Execute(ctx context.Context, p store.Principal, action string, b [
 	if !wantTrace {
 		result.Trace = nil
 	}
-	return result, e
+	return result.ForOutput(req.Compact && !wantTrace), e
 }
 func (a *App) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if a.mcpMetadata(w, r) {

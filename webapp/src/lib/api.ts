@@ -104,6 +104,7 @@ export type Edge = {
   to: string
   relation: string
   evidence?: string
+  evidence_index?: number
   origin?: string
 }
 
@@ -146,6 +147,8 @@ export type QueryResponse<D = unknown> = {
   total: Metric
   coverage: Coverage
   handle?: string
+  saved_scope?: { members: number; unit: string; basis: string; reason?: string }
+  matched_chunks?: number
   result_id?: string
   next_cursor?: string
   cache_complete: boolean
@@ -180,6 +183,16 @@ export type ReadData = {
   kind: string
   window?: ReadWindow
 }
+
+export type SourceRead = {
+  index: number
+  status: 'ok' | 'truncated' | 'error' | 'budget_exhausted'
+  data?: ReadData
+  error?: { code: string; message: string }
+  context_omitted?: boolean
+}
+
+export type ReadBatch = { reads: SourceRead[]; chars_used: number; omitted?: number }
 
 export type JobState = 'queued' | 'running' | 'succeeded' | 'failed' | 'partial' | 'cancelled'
 

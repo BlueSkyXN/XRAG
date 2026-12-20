@@ -3,6 +3,18 @@
   "title": "search.keyword",
   "type": "object",
   "properties": {
+    "compact": {
+      "description": "省略重复标识和常规诊断，默认关闭。",
+      "type": "boolean"
+    },
+    "count_by": {
+      "description": "total 的计数单位。chunks（默认）统计匹配块，files 按文件版去重，另报 matched_chunks。列表和保存范围仍按块返回。files 仅支持 Server 和 local。",
+      "type": "string",
+      "enum": [
+        "chunks",
+        "files"
+      ]
+    },
     "kbs": {
       "description": "知识库 ID 列表，省略时为默认知识库（kb_discover 返回的 kbs）。",
       "type": "array",
@@ -86,7 +98,7 @@
       "maxLength": 1000
     },
     "per_file": {
-      "description": "每个文件最多保留几条，默认不限；total 仍是全部匹配块数。",
+      "description": "每个文件最多保留几块，默认不限。total 与 matched_chunks 均在裁剪前统计。",
       "type": "integer",
       "minimum": 1,
       "maximum": 100
