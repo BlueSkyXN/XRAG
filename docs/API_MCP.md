@@ -1,6 +1,6 @@
 # HTTP、CLI 与 MCP 接入
 
-多数读取动作共享 [contracts/registry.json](../contracts/registry.json) 的名称、路径和输入 Schema。管理、草稿与持久任务有独立处理器。当前版本（`0.12.0`）同时提供图片描述专用 HTTP、CLI 与 MCP 入口，使用方式见 [IMAGE_DESCRIBE.md](IMAGE_DESCRIBE.md)。
+多数读取动作共享 [contracts/registry.json](../contracts/registry.json) 的名称、路径和输入 Schema。管理、草稿与持久任务有独立处理器。当前版本（`0.12.1`）同时提供图片描述专用 HTTP、CLI 与 MCP 入口，使用方式见 [IMAGE_DESCRIBE.md](IMAGE_DESCRIBE.md)。
 
 ## 身份与请求
 
@@ -48,13 +48,39 @@ HTTP API 使用 `Authorization: Bearer API_KEY` 与 `Content-Type: application/j
 
 ## MCP 连接
 
-stdio 使用已有 Server profile：
+### 让 Agent 直接查本地文档
+
+在 XRAG 源码根目录[准备 Client](../README.md#直接查本地目录)，再按所用客户端选一条命令。命令会把 `xrag-docs` 写入相应客户端的 MCP 配置。`"$PWD"` 展开为当前仓库的绝对路径。示例仅开放 `core,files`，读取整个 `docs/` 目录，包括未提交的修改和历史文档。
+
+**[Codex CLI](https://learn.chatgpt.com/docs/extend/mcp?surface=cli)**
+
+```bash
+codex mcp add xrag-docs -- "$PWD/bin/xrag" mcp \
+  --local "$PWD/docs" --kb project-docs --toolsets core,files --compact
+```
+
+**[Claude Code](https://code.claude.com/docs/en/mcp)**　`--scope local` 将这条连接限定在当前项目，供添加它的用户使用。
+
+```bash
+claude mcp add --transport stdio --scope local xrag-docs -- "$PWD/bin/xrag" mcp \
+  --local "$PWD/docs" --kb project-docs --toolsets core,files --compact
+```
+
+重新连接后，先在 `tools/list` 找到 `kb_discover`、`search_keyword` 和 `files_read`，再让 Agent 完成一次核对。
+
+> 用 xrag-docs 查 project-docs 库，在 RETRIEVAL.md 里找 saved_scope，读原文后说明文件数和后续查询范围的区别。列出引用的文件和行号。
+
+预期能定位到[数文件并保留匹配原文](RETRIEVAL.md#数文件并保留匹配原文)，并说明按文件计数时，下一次查询的范围仍可按块保存。需要只读已发布版本时，改用下面的 Server 连接。
+
+### 连接 Server 知识库
+
+stdio 使用已有 Server profile。以下 `team` 是[本机演示连接](../README.md#第一次查询)。长期使用时给 Agent 创建独立的 Reader Key 和 profile，并限定可访问的知识库。
 
 ```bash
 ./bin/xrag mcp --profile team --toolsets core,graph,files,utility,research
 ```
 
-在 Agent 客户端中把 `command` 设为 xrag 可执行文件的绝对路径，`args` 从 `mcp` 开始逐项填写。无稳定工作目录时，给 `--config` 传绝对路径。
+在 Agent 客户端中把 `command` 设为 xrag 可执行文件的绝对路径，`args` 从 `mcp` 开始逐项填写。用上面的客户端命令注册时，保留 `-- "$PWD/bin/xrag" mcp`，把后面的 Local 参数整体替换为 `--profile`、连接名和所需工具组。无稳定工作目录时，给 `--config` 传绝对路径。
 
 HTTP 地址与请求头：
 
@@ -125,7 +151,7 @@ sequenceDiagram
 
 ### 兼容旧服务
 
-先用 `tools/list` 核对工具和 `inputSchema.properties`。stdio 连接远端 Server 时，工具定义由本机 Client 提供，还需确认服务端支持相同参数。使用本节的新参数时，建议 Client 与 Server 均升级到 `0.12.0`。混用版本时，可先用上面的只读统计请求检查实际响应。
+先用 `tools/list` 核对工具和 `inputSchema.properties`。stdio 连接远端 Server 时，工具定义由本机 Client 提供，还需确认服务端支持相同参数。使用本节的新参数时，建议 Client 与 Server 均使用 `0.12.0` 或更高版本。混用版本时，可先用上面的只读统计请求检查实际响应。
 
 - **没有 `count_by`**。在 Server 或 Local 上执行 `search_keyword`，设置 `require_complete=true` 和 `save_scope=required`，省略 `per_file`。精确零命中时直接结束。有命中且保存完整范围后，调用 `files_tree(within=handle)` 读取文件数。Direct 不支持这条统计流程。
 - **没有 `saved_scope`**。已有句柄时调用 `handle_describe(id=handle)` 核对成员数和单位。缺少句柄或句柄失效时，重新建立指定范围。

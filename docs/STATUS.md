@@ -1,8 +1,10 @@
 # 当前版本、验证范围与已知问题
 
-2026-12-20 核对。`0.12.0` 新增按文件计数、精简输出、批量回读与图关系逐跳取证。默认查询仍按块计数，有界调度仍需显式开启。
+2026-12-20 核对。`0.12.1` 更新了[文档中心](README.md)、[项目文档接入教程](PROJECT_DOCS.md)、[工作台图解](PRODUCT_OPERATIONS.md#工作台检索)和[常见问题](FAQ.md)。从 `0.12.0` 升级无需迁移数据或修改配置。检索行为、HTTP 与 MCP 接口保持不变。
 
 ## 从 0.11.0 升级
+
+以下功能从 `0.12.0` 开始提供。默认查询仍按块计数，有界调度仍需显式开启。
 
 | 任务 | 0.11.0 | 0.12.0 新增或调整 |
 |---|---|---|
@@ -18,8 +20,8 @@
 
 | 项目 | 当前值 / 含义 |
 |---|---|
-| 发行版本 | [v0.12.0](https://github.com/BlueSkyXN/XRAG/releases/tag/v0.12.0)，发布日期与 7 个附件以 Release 为准 |
-| 源码版本常量 | `core.Version=0.12.0`；构建提交另由 `core.Commit` 标识 |
+| 发行版本 | [v0.12.1](https://github.com/BlueSkyXN/XRAG/releases/tag/v0.12.1)，发布日期与 7 个附件以 Release 为准 |
+| 源码版本常量 | `core.Version=0.12.1`；构建提交另由 `core.Commit` 标识 |
 | 本版图片功能 | HTTP/CLI/MCP 路径与预算用量，见 [IMAGE_DESCRIBE.md](IMAGE_DESCRIBE.md) |
 | SQLite 存储标记 | `store_schema=demo9`；更早 Demo 存储无自动迁移 |
 | 常规检索响应 | `schema_version=0.7-demo`，用于识别响应格式 |

@@ -2,6 +2,8 @@
 
 本指南使用当前 Server 与 `team` profile。首次启动见 [README](../README.md)，模型和后端见 [连接配置](CONNECTIONS.md)。操作来源、构建、评测需 Maintainer 或 Admin。
 
+要先跑一个完整例子，可按[项目文档接入教程](PROJECT_DOCS.md)把根 README 和 `docs/` 收进独立知识库，筛除归档并核对发布的提交。
+
 ## 准备资料
 
 工作台“资料与来源”可上传 MD/Markdown/TXT、登记来源并查看已发布文件。远程上传传文件内容；登记 `root` 则指 Server/Worker 所在机器能读取的位置。
@@ -16,7 +18,7 @@
 ./bin/xrag build run demo --profile team --mode incremental --wait
 ```
 
-示例默认操作 `demo`。创建独立库可用 `./bin/xrag kb create handbook --name 使用手册 --profile team`；随后为来源命令加 `--kb handbook`，构建使用 `build run handbook`，或另建默认库为 handbook 的 profile。
+示例默认操作 `demo`。Admin 可用 `./bin/xrag kb create handbook --name 使用手册 --profile team` 创建独立库。随后为来源命令加 `--kb handbook`，构建使用 `build run handbook`，或另建默认库为 handbook 的 profile。
 
 来源的 kind/root/mount 是固定绑定；编辑可调整 include/exclude/disabled，改变地址或挂载需新 ID。停用停止扫描和 Hook，保留已发布内容；移除来源退出当前查询视图，允许保留的旧引用仍可阅读。
 
