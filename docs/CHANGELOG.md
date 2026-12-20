@@ -1,3 +1,18 @@
+# 0.12.1（2026-12-20）
+
+本次补丁更新了项目首页和使用指南。第一次使用 XRAG，可以从[本地目录检索](https://github.com/BlueSkyXN/XRAG/blob/v0.12.1/README.md#直接查本地目录)开始，也可以打开[文档中心](https://github.com/BlueSkyXN/XRAG/blob/v0.12.1/docs/README.md)按任务和角色查找操作步骤。
+
+## 新增教程与图解
+
+- [项目文档接入](https://github.com/BlueSkyXN/XRAG/blob/v0.12.1/docs/PROJECT_DOCS.md)演示如何在提交前搜索本地文档，再把根 README 和 docs 目录按 Git 提交建成团队知识库，排除归档并核对更新。
+- [工作台图解](https://github.com/BlueSkyXN/XRAG/blob/v0.12.1/docs/PRODUCT_OPERATIONS.md#工作台检索)用 5 张实机截图演示文件统计、逐跳核对关系、运行固定配方、保存知识草稿和比较检索策略。
+- [MCP 接入](https://github.com/BlueSkyXN/XRAG/blob/v0.12.1/docs/API_MCP.md#mcp-连接)补充 Codex CLI 与 Claude Code 的本地目录配置和原文核对示例。
+- [常见问题](https://github.com/BlueSkyXN/XRAG/blob/v0.12.1/docs/FAQ.md)涵盖工作台启动、资料更新、统计口径、引用失效和工具权限。
+
+## 升级说明
+
+与 `0.12.0` 相比，运行时仅更新版本号。检索行为、HTTP 与 MCP 接口、存储格式和配置保持不变。已有用户可直接阅读新版文档，无需迁移数据。
+
 # 0.12.0（2026-12-20）
 
 ## 查询与原文

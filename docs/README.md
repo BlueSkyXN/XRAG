@@ -1,50 +1,71 @@
-# XRAG 文档总览
+# XRAG 文档中心
 
-首次运行从 [项目 README](../README.md) 开始。本文档面向 `0.12.0`。使用旧版 Client 或 Server 时，先核对[兼容说明](API_MCP.md#兼容旧服务)。版本、存储标记和验证范围见[当前状态](STATUS.md)。
+[项目首页](../README.md) · [快速开始](../README.md#快速开始) · [工作台图解](PRODUCT_OPERATIONS.md#工作台检索) · [常见问题](FAQ.md) · [功能索引](FEATURE_MATRIX.md) · [版本与限制](STATUS.md)
+
+这里是 XRAG `0.12.1` 的使用指南。第一次接触 XRAG，可以从下面任意一个任务开始。三个例子都能在没有模型和外部数据库的环境中完成。
 
 ## 试用检索与取证
 
-- **在工作台操作**。跟随[工作台检索示例](PRODUCT_OPERATIONS.md#工作台检索)，数出包含 `E203` 的文件，再查看设备与日志事件之间的逐跳原文。
-- **用 CLI 或 MCP 接入**。从 [Agent 检索实战](AGENT_WORKFLOWS.md) 选择任务，按[检索指南](RETRIEVAL.md#查询选项)核对参数、范围和读取状态。
-- **检查实现和开销**。先看[查询与证据的数据流](ARCHITECTURE.md#查询与证据)，再按[评测步骤](DEVELOPMENT.md#agent-工具开销与任务对照)分别比较调用次数和响应大小。
+| 从一个问题开始 | 跟着做 | 完成后可以核对 |
+|---|---|---|
+| 哪些手册提到了 `E203`？ | [启动演示库](../README.md#从源码运行) → [统计文件](PRODUCT_OPERATIONS.md#统计提到-e203-的文件) → [查看原文](RETRIEVAL.md#阅读原文) | 2 个文件、3 个命中块，以及错误码的具体含义 |
+| 设备A通过哪个组件记录日志？ | [工作台查看路径](PRODUCT_OPERATIONS.md#核对设备到日志事件的路径)或[用 Agent 逐跳取证](AGENT_WORKFLOWS.md#逐跳核对关系) | “设备A 使用 组件B”和“组件B 记录 日志事件”的两段出处 |
+| 怎么让团队查到同一版项目手册？ | [先查本地文档](PROJECT_DOCS.md#在提交前搜索本地文档) → [接入 Git](PROJECT_DOCS.md#把已提交的项目文档建成知识库) → [检查后续更新](OPERATIONS.md#持续更新) | Git 提交、已发布文件树，以及指南在库内的实际路径 |
 
 ## 按任务找文档
 
-| 你要做什么 | 阅读入口 | 主要内容 |
-|---|---|---|
-| 理解系统怎么组成 | [架构图解](ARCHITECTURE.md) | 组件、构建发布、存储、固定引用 |
-| 导入并持续更新资料 | [来源与构建](OPERATIONS.md) | 目录/Git、触发策略、构建模式、任务与评测 |
-| 找资料并核对出处 | [检索指南](RETRIEVAL.md) | 关键词、语义、补查预算、文件统计、图关系、分页和原文 |
-| 连接模型或数据库 | [连接与配置](CONNECTIONS.md) | 配置优先级、Embedding/Chat/Rerank、direct |
-| 给脚本或 Agent 接入 | [API 与 MCP](API_MCP.md) · [检索实战](AGENT_WORKFLOWS.md) | 动作映射、工具组、调用示例、结果判断与协议边界 |
-| 执行多步调查 | [Research 与 Recipe](RESEARCH.md) | 任务、预算、固定范围、检查点与续跑 |
-| 描述图片内容 | [图片描述](IMAGE_DESCRIBE.md) | HTTP/CLI/MCP 功能、大小限制与用量 |
-| 整理与发布知识 | [知识生命周期与外部来源](LIFECYCLE_AND_SOURCES.md) | 草稿、Wiki、依据、写回、S3/WeKnora |
-| 管理服务 | [日常管理](PRODUCT_OPERATIONS.md) | 工作台、登录、角色、Key、配置、容器 |
-| 备份和恢复 | [数据恢复](DATA_RECOVERY.md) | 导出、SQLite 快照、新目录恢复、外部投影 |
-| 控制历史占用 | [历史维护](HISTORY_MAINTENANCE.md) | 缓存、记录、在线内容批次、离线集合回收 |
-| 编译、检查与发版 | [开发指南](DEVELOPMENT.md) | 目录、构建、测试、语料评测、Release/镜像 |
-| 部署到 Hugging Face | [部署说明](../deploy/hf/README.md) · [staging](../deploy/hf/STAGING.md) | 固定 digest、持久卷、平台入口、验收与回退 |
-| 联调专业后端 | [真实联调](LIVE_INTEGRATION.md) | 专用测试实例、脚本、副作用、结果记录 |
-| 查能力与版本差异 | [功能表](FEATURE_MATRIX.md) · [状态](STATUS.md) · [更新记录](CHANGELOG.md) | 功能索引、验证依据、版本变化 |
+### 查资料和接入 Agent
+
+| 任务 | 阅读入口 |
+|---|---|
+| 选择关键词、自然语言或语义查询 | [按问题选择动作](RETRIEVAL.md#按问题选择动作) · [让 ask 自动补查一次](RETRIEVAL.md#让-ask-自动补查一次) |
+| 筛选范围、统计、翻页、批量回读和引用 | [检索指南](RETRIEVAL.md) · [Agent 检索实战](AGENT_WORKFLOWS.md) |
+| 把资料交给脚本或 Agent | [三种 Client 模式](CONNECTIONS.md#serverlocaldirect) · [HTTP、CLI 与 MCP](API_MCP.md) · [Agent 检索技能](../skills/xrag-retrieval/SKILL.md) |
+| 重复执行固定步骤或让模型调查 | [工作台运行配方](PRODUCT_OPERATIONS.md#用固定配方重复检索和阅读) · [Research、Recipe 与检查点](RESEARCH.md) |
+| 让视觉模型描述一张或多张图片 | [图片描述的输入、限制与用量](IMAGE_DESCRIBE.md) |
+
+### 建库、发布与评测
+
+| 任务 | 阅读入口 |
+|---|---|
+| 把笔记、项目 README 和 docs 变成检索资料 | [项目文档接入教程](PROJECT_DOCS.md) · [上传、目录和 Git 来源](OPERATIONS.md) |
+| 接入其他资料系统或调整解析 | [S3 兼容来源](LIFECYCLE_AND_SOURCES.md#s3-兼容来源) · [WeKnora](LIFECYCLE_AND_SOURCES.md#weknora-解析文本来源) · [文档处理与图抽取](LIFECYCLE_AND_SOURCES.md#文档处理与图抽取) |
+| 把检索依据整理成团队知识 | [手工保存案例](PRODUCT_OPERATIONS.md#把排查步骤保存为草稿) · [生成 Wiki 草稿](LIFECYCLE_AND_SOURCES.md#wiki-生成与再生成) · [审核、发布和写回](LIFECYCLE_AND_SOURCES.md) |
+| 判断调整后的结果有没有变好 | [工作台比较策略](PRODUCT_OPERATIONS.md#用同一组问题比较检索效果) · [处理反馈](PRODUCT_OPERATIONS.md#反馈处理) · [整理成评测题集](OPERATIONS.md#同题比较与反馈) |
+
+### 部署、运行和开发
+
+| 任务 | 阅读入口 |
+|---|---|
+| 管理用户能访问的库和操作 | [页面与角色](PRODUCT_OPERATIONS.md#页面与角色) · [登录与 Key](PRODUCT_OPERATIONS.md#登录与-key) |
+| 配置模型、调用预算、Qdrant 或 Neo4j | [连接与配置](CONNECTIONS.md) · [配置与预算](PRODUCT_OPERATIONS.md#配置与预算) · [真实后端联调](LIVE_INTEGRATION.md) |
+| 运行 Server、Worker 或容器 | [日常管理](PRODUCT_OPERATIONS.md) · [Hugging Face Space](../deploy/hf/README.md) · [预发布验证与回退](../deploy/hf/STAGING.md) |
+| 保护资料、恢复数据或控制存储占用 | [备份与恢复](DATA_RECOVERY.md) · [缓存、历史版本与集合维护](HISTORY_MAINTENANCE.md) |
+| 理解组件，编译、测试和打包 | [架构图解](ARCHITECTURE.md) · [开发与发布](DEVELOPMENT.md) · [Agent 工具开销与任务对照](DEVELOPMENT.md#agent-工具开销与任务对照) |
+| 查询能力、升级变化与已知限制 | [F01–F67 功能索引](FEATURE_MATRIX.md) · [当前状态](STATUS.md) · [更新记录](CHANGELOG.md) · [兼容旧服务](API_MCP.md#兼容旧服务) |
+
+### 按工作台角色开始
+
+- **Reader**　[查手册](PRODUCT_OPERATIONS.md#工作台检索)、[核对引用版本](AGENT_WORKFLOWS.md#核对引用版本)，或在可见库[提交调查](RESEARCH.md#提交与查看)。
+- **Contributor**　[收集依据并提交草稿](PRODUCT_OPERATIONS.md#把排查步骤保存为草稿)，遇到错误或过时内容时提交反馈。
+- **Maintainer**　[更新资料](OPERATIONS.md#构建模式)、[审核发布](LIFECYCLE_AND_SOURCES.md#从依据到发布)，用题集跟踪检索效果。
+- **Admin**　[管理访问凭据](PRODUCT_OPERATIONS.md#登录与-key)、配置模型，制定[备份](DATA_RECOVERY.md#选择备份范围)与[维护计划](HISTORY_MAINTENANCE.md#自动计划与记录轮转)。
 
 ## 示例和契约
 
-- [默认演示库](../examples/docs/) 包含 `E203`、设备A、组件B 和日志事件。用 `demo.sh` 导入后，Server 的文件路径带 `manual/` 前缀。Local 直接读取目录时使用相对路径。
-- [评测语料](../examples/route-eval/docs/) 单独存放了原因与处理分段、编号变体和统计等样本。使用这些资料的命令会明确指定目录。
-- [查询动作注册表](../contracts/registry.json)、[动作 Schema](../contracts/actions/)、[管理契约说明](../contracts/management/README.md) 给出机器可读结构。
-- [Agent 检索技能](../skills/xrag-retrieval/SKILL.md) 说明如何选择和组合工具。
-- [实现阶段索引](COMPLETION.md) 保留 M1–M6 规划与当前模块的对应关系。
+- [默认演示库](../examples/docs/) 包含错误码、设备、组件和日志事件。`demo.sh` 导入后，Server 的文件路径带 `manual/` 前缀。Local 使用相对于读取目录的路径。
+- [检索评测语料](../examples/route-eval/docs/) 单独存放原因与处理分段、编号变体和统计等样本。复现实验时按示例指定目录。
+- [动作注册表](../contracts/registry.json) 对应 CLI 命令、HTTP 路径与 MCP 工具名。请求结构见[动作 Schema](../contracts/actions/)，其他管理操作见[管理契约说明](../contracts/management/README.md)。
 
-JSON 模板中的 revision、ID、路径和服务地址必须替换成实际值。密钥使用执行端可解析的 `env:` / `file:` 引用。请求 Schema 和 Go 处理器共同决定实际约束。
+使用 JSON 模板时，按实际环境替换修订号、ID、路径和服务地址。模型等服务的凭据使用执行端可解析的 `env:` 或 `file:` 引用。参数约束以请求 Schema 和 Go 处理器为准。
 
 ## 图解阅读
 
-图以 `mermaid` 代码块保存在 Markdown 中，不依赖单独图片。架构、检索、知识发布、调查检查点、备份恢复、维护和发布流程各有对应图解；每幅图附近均有操作或边界说明。
+[五个工作台操作示例](PRODUCT_OPERATIONS.md#工作台检索)配有截图。要了解操作背后的流程，可查看[构建发布](ARCHITECTURE.md#从来源到已发布版本)、[查询与证据](ARCHITECTURE.md#查询与证据)、[调查任务](RESEARCH.md#任务状态流)或[恢复到新目录](DATA_RECOVERY.md#恢复到新目录)。流程图采用 Markdown 的 Mermaid 代码块，图旁保留文字说明。
 
 ## 历史材料
 
-以下文件保留对应批次的设计背景、增量和当时结果；执行当前操作时使用上面的专题指南。历史文档中的版本号、路径和未实现项按当时语境阅读。
+[实现阶段索引](COMPLETION.md)保留 M1–M6 与当前模块的对应关系。以下记录按当时版本阅读，现行操作请使用上面的专题指南。
 
 | 材料 | 历史主题 |
 |---|---|

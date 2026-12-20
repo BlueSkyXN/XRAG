@@ -1,121 +1,126 @@
 # XRAG
 
-XRAG 把 Markdown/TXT 资料组织成可持续更新的知识库，提供关键词、语义和关系检索，保留可回读的文件版本，并支持知识草稿、Wiki、反馈评测与有界调查。工作台、CLI、HTTP 和 MCP 共用检索与任务能力；不配模型也能从文本检索开始使用。
+XRAG 是一个可自托管的知识库和检索工具。它支持关键词、语义和关系检索，让人和 Agent 都能从结果回到具体文件和原文。你可以直接查本地 Markdown 和 TXT，也可以把团队手册按版本发布，再将核实过的内容整理成知识条目或 Wiki。
 
-[0.12.0](https://github.com/BlueSkyXN/XRAG/releases/tag/v0.12.0) 新增按文件统计、精简响应、批量回读和逐跳取证。通过 Server 使用新参数时，建议同时升级 Client 和 Server，旧版接入见[兼容说明](docs/API_MCP.md#兼容旧服务)。项目处于实验阶段，验证范围见[当前状态](docs/STATUS.md)。
+[快速开始](#快速开始) · [接入项目文档](docs/PROJECT_DOCS.md) · [工作台图解](docs/PRODUCT_OPERATIONS.md#工作台检索) · [接入 Agent](docs/API_MCP.md#mcp-连接) · [文档中心](docs/README.md) · [下载 v0.12.1](https://github.com/BlueSkyXN/XRAG/releases/tag/v0.12.1)
 
-第一次使用可以先跑[演示库](#快速开始)。给 Agent 接入时，按[检索实战](docs/AGENT_WORKFLOWS.md)从一个问题走到可核对的原文和统计结果。
+**哪些文件提到了 `E203`，应该先查什么？** 演示库里有 2 个文件、3 个命中块。打开[错误码手册第 8–10 行](examples/docs/02-errors.md#e203)，可以看到应先检查日志目录的剩余空间和写入频率。相邻的 `E2030` 则是远程采集服务握手失败。
 
-```mermaid
-flowchart LR
-    A["Markdown / TXT 资料"] --> B["来源扫描与构建"]
-    B --> C["已发布文件版本"]
-    C --> D["关键词 / 语义 / 关系检索"]
-    D --> E["原文与固定引用"]
-    E --> F["知识草稿 / Wiki"]
-    F --> G["审核后发布"]
-    G --> C
-    D --> H["反馈与评测"]
-    H --> I["调整资料或配置"]
-    I --> B
-```
+![工作台搜索 E203，左侧列出两个文件的三个命中块，右侧高亮错误码手册原文](docs/assets/workbench/search.png)
+
+| 你想做什么 | 从哪里开始 |
+|---|---|
+| 在提交前查自己的笔记或项目文档 | [直接搜索本地目录](#直接查本地目录)，无需启动服务或配置模型 |
+| 让团队查同一版手册 | [接入 Git 仓库](docs/PROJECT_DOCS.md#把已提交的项目文档建成知识库)，筛选文件、构建并核对提交版本 |
+| 资料已放在其他系统 | 接入 [S3 兼容存储](docs/LIFECYCLE_AND_SOURCES.md#s3-兼容来源)或 [WeKnora 解析文本](docs/LIFECYCLE_AND_SOURCES.md#weknora-解析文本来源) |
+| 查设备通过哪个组件记录日志 | [查关系路径](docs/PRODUCT_OPERATIONS.md#核对设备到日志事件的路径)，逐条核对关系和出处 |
+| 让 Agent 找资料、统计和引用 | [按任务选择工具](docs/AGENT_WORKFLOWS.md)，通过 CLI、HTTP 或 MCP 取回证据 |
+| 把排查经验留给下一位读者 | [保存有依据的草稿](docs/PRODUCT_OPERATIONS.md#把排查步骤保存为草稿)，复核后发布，再用[同一组问题比较检索效果](docs/PRODUCT_OPERATIONS.md#用同一组问题比较检索效果) |
 
 ## 快速开始
 
-### 从源码运行
+### 直接查本地目录
 
-需要 Go 1.23+、C 编译器、带 FTS5 的 SQLite 开发库、make，以及构建工作台所需的 Node.js 22 和 npm。在项目根目录执行：
-
-```bash
-make web
-bash demo.sh
-```
-
-浏览器打开 `http://127.0.0.1:8765`，输入终端显示的 API Key。等 `demo` 库构建完成后搜索 `E203`。按 Ctrl+C 停止，资料保留。
-
-`demo.sh` 编译两个 Go 程序。首次初始化时，Server 把 `examples/docs/` 复制到默认数据目录下的 `.xrag/sources/demo/`，以后构建读取这份副本。Local 模式直接读取命令中指定的目录。两边内容不一致时，先核对实际读取的文件。
-
-`make web` 安装前端锁定依赖并生成内嵌资源，前端有改动后需重新执行。只运行 `make build` 或 `demo.sh` 不会构建前端；缺少产物时 `/` 返回 503，API 与 MCP 仍可运行。默认启动不下载模型或外部数据库。
-
-### 使用发行包
-
-从 [Releases](https://github.com/BlueSkyXN/XRAG/releases) 下载 Linux amd64 完整包，解压后执行 `bash run-linux.sh`。需要带 FTS5 的 libsqlite3；Git 来源需要 git。Linux 二进制的 GLIBC 下限以所下载附件及其构建检查为准，见 [开发与发布](docs/DEVELOPMENT.md)。
-
-纯 Client 包提供 macOS arm64/amd64、Windows amd64、Linux arm64，不含 Server，也不需要 C/SQLite。附件可用同一 Release 的 `SHA256SUMS` 校验。
-
-### 使用 Docker
+在源码根目录用 Go 1.23+ 编译 Client。已有[发行包](#使用发行包)中的 Client 时，可跳过编译，把下文的 `./bin/xrag` 换成可执行文件路径。
 
 ```bash
-docker run -d --name xrag -p 8765:8765 \
-  -v xrag-data:/data ghcr.io/blueskyxn/xrag:0.12.0
-docker exec xrag cat /data/xrag/admin.key
+CGO_ENABLED=0 go build -o ./bin/xrag ./cmd/xrag
 ```
 
-打开 `http://127.0.0.1:8765`，用取得的 Key 登录。首次初始化会导入并构建示例，数据保存在卷的 `/data/xrag`。使用宿主目录挂载时，目录须对容器 UID 1000 可写。
-
-镜像提供版本、`sha-<短SHA>` 与 `main` 标签，不发布 `latest`。部署需固定版本或 digest。密码登录、环境变量与维护见 [日常管理](docs/PRODUCT_OPERATIONS.md)；Hugging Face 见 [Space 部署说明](deploy/hf/README.md)。
-
-## 第一次查询
-
-另开终端，在项目根目录保存连接并检索：
-
-```bash
-./bin/xrag profile add team --server http://127.0.0.1:8765 \
-  --key-file "$PWD/.xrag/admin.key" --kb demo
-./bin/xrag search keyword E203 --profile team
-./bin/xrag +ask "日志丢失怎么排查" --profile team --trace
-./bin/xrag files read --path manual/02-errors.md --kb demo --profile team
-```
-
-`search.keyword` 适合编号、关键词和完整计数；`+ask` 使用宽松词法召回，并按配置组合语义、图与重排，返回资料候选。需要多步调查与结论时使用 Research；固定步骤使用 Recipe。详见 [检索指南](docs/RETRIEVAL.md) 和 [调查与配方](docs/RESEARCH.md)。
-
-直接读取本地目录可以跳过 Server。以下命令在仓库根目录执行。
-
-```bash
-./bin/xrag +ask "日志丢失怎么排查" --local ./examples/docs --kb demo
-```
-
-用 Client 直接统计同一批资料中的命中文件数。
+下面查询仓库自带的示例。查自己的文件时，把 `./examples/docs` 换成本机的资料目录，把 `E203` 换成想找的词。
 
 ```bash
 ./bin/xrag search keyword E203 --local ./examples/docs --kb demo \
   --count-by files --limit 1 --compact --data '{"require_complete":true}'
 ```
 
-原始示例中，2 个文件共命中 3 个文本块。本页只展示 1 块，仍可在全部 3 个命中块内继续检索。各字段含义见[查询选项](docs/RETRIEVAL.md#查询选项)。
+对仓库中的[原始示例](examples/docs/)，预期 `total.value=2`、`matched_chunks=3`、`returned=1`。`--limit 1` 只控制这一页展示几个块。也可以[用自然语言提问](#第一次查询)。
+
+### 从源码运行
+
+要使用截图里的工作台，还需要 C 编译器、带 FTS5 的 SQLite 开发库、make、Node.js 22 和 npm。在项目根目录执行以下命令。
+
+```bash
+make web
+bash demo.sh
+```
+
+打开[本地工作台](http://127.0.0.1:8765)，用终端显示的 API Key 登录。等 `demo` 库构建完成，在“检索”里选“关键词”，打开“统计文件数”，搜索 `E203`。按 Ctrl+C 停止服务，资料保留。
+
+`make web` 依据锁文件安装前端依赖并生成工作台资源。`demo.sh` 编译两个 Go 程序，首次初始化时将 `examples/docs/` 复制到 `.xrag/sources/demo/`，以后构建读取这份副本。前端改动后要重新运行 `make web` 再编译 Server。遇到首页 503 或示例内容不同，见[常见问题](docs/FAQ.md)。
+
+### 使用发行包
+
+从 [Releases](https://github.com/BlueSkyXN/XRAG/releases) 下载 Linux amd64 完整包，解压后执行 `bash run-linux.sh`。需要带 FTS5 的 libsqlite3，Git 来源还需要 git。GLIBC 要求见[开发与发布](docs/DEVELOPMENT.md)。
+
+纯 Client 包提供 macOS arm64/amd64、Windows amd64、Linux arm64，适合搜索本地目录或连接现有 Server，无需 C 或 SQLite。附件可用同一 Release 的 `SHA256SUMS` 校验。
+
+### 使用 Docker
+
+```bash
+docker run -d --name xrag -p 127.0.0.1:8765:8765 \
+  -v xrag-data:/data ghcr.io/blueskyxn/xrag:0.12.1
+docker exec xrag cat /data/xrag/admin.key
+```
+
+上例只向本机开放端口。打开[本地工作台](http://127.0.0.1:8765)，用取得的 Key 登录。首次初始化会导入并构建示例，数据保存在卷的 `/data/xrag`。使用宿主目录挂载时，目录须对容器 UID 1000 可写。
+
+镜像提供版本、`sha-<短SHA>` 与 `main` 标签，没有 `latest`。部署时固定版本或 digest。另见[容器配置](docs/PRODUCT_OPERATIONS.md#启动参数与容器变量)和 [Hugging Face Space 部署](deploy/hf/README.md)。
+
+## 第一次查询
+
+**本地目录**可以直接用自然语言找候选段落。Local 每次读取指定目录中的文件，能看到未提交的修改。
+
+```bash
+./bin/xrag +ask "日志丢失怎么排查" --local ./examples/docs --kb demo
+```
+
+**连接工作台使用的 Server** 时，在源码演示服务运行期间另开终端，从项目根目录执行。下例把本机演示库的管理员连接保存为 `team`，供后续教程使用。接入团队或 Agent 时，按[角色与知识库范围](docs/PRODUCT_OPERATIONS.md#页面与角色)单独创建 Key。
+
+```bash
+./bin/xrag profile add team --server http://127.0.0.1:8765 \
+  --key-file "$PWD/.xrag/admin.key" --kb demo
+./bin/xrag search keyword E203 --profile team --count-by files --compact
+./bin/xrag +ask "日志丢失怎么排查" --profile team --trace
+./bin/xrag files read --path manual/02-errors.md --kb demo --profile team
+```
+
+`search keyword` 适合查编号和统计，`+ask` 返回候选资料，`files read` 按路径读取当前发布版。要引用检索时看到的版本，保存结果里的 `ref` 并[按引用回读](docs/RETRIEVAL.md#阅读原文)。
 
 ## 选择接入方式
 
-| 方式 | 适用场景 | 数据与权限 |
+| 入口 | 读取什么 | 适用场景 |
 |---|---|---|
-| 工作台 | 查资料、管理来源、发布知识、评测与运维 | Server 的角色与知识库权限 |
-| Client `server` | CLI、脚本与远程应用 | 通过 API Key 访问已发布资料 |
-| Client `local` | 只读检索当前机器上的 MD/TXT 目录 | 本地文件权限；无服务端任务 |
-| Client `direct` | 直接读取 XRAG 写入的 Qdrant/Neo4j | 使用后端身份与物理集合；见 [连接说明](docs/CONNECTIONS.md) |
-| MCP | 给 Agent 提供检索、阅读与可选任务工具 | HTTP Bearer 或 stdio profile；见 [API 与 MCP](docs/API_MCP.md) |
+| 工作台 | Server 里有权访问的知识库 | 检索、管理来源、审核草稿、评测与运维 |
+| Client `local` | 本机 Markdown/TXT 目录 | 只读查阅、检查未提交的改动 |
+| Client `server` / HTTP | API Key 有权访问的已发布资料 | 脚本集成、共享知识库与后台任务 |
+| Client `direct` | XRAG 写入的 Qdrant/Neo4j 集合 | 已有后端身份，能直接管理[连接与集合权限](docs/CONNECTIONS.md#设置-direct) |
+| MCP | stdio 使用 Client，HTTP 连接 Server | [配置 Agent 工具](docs/API_MCP.md#mcp-连接)，按需开放调查或提交草稿 |
 
-```bash
-./bin/xrag mcp --profile team --toolsets core,graph,files,utility,research
-```
+**默认无需模型或外部数据库。** Server 可以做关键词检索、原文回读、显式关系查询、固定配方和手工草稿。需要按含义查找时配置 Embedding，调整候选排序时配置 Rerank。生成 Wiki 草稿或委托 Research 调查需要 Chat，[图片描述](docs/IMAGE_DESCRIBE.md)还需要视觉能力。详见[连接与配置](docs/CONNECTIONS.md)。
 
 ## 阅读文档
 
-[文档总览](docs/README.md) 按使用场景组织全部指南：
+[文档中心](docs/README.md) 按任务、角色和运行方式组织指南。下面是资料进入共享知识库后，读者和维护者最常走的两条路径。
 
-| 目标 | 文档 |
-|---|---|
-| 理解组件、存储和发布流程 | [架构图解](docs/ARCHITECTURE.md) |
-| 导入资料、持续更新、比较效果 | [来源与构建](docs/OPERATIONS.md) |
-| 检索、范围、分页、统计和固定引用 | [检索指南](docs/RETRIEVAL.md) |
-| 让 Agent 检索、筛选、核实关系和引用 | [检索实战](docs/AGENT_WORKFLOWS.md) · [API 与 MCP](docs/API_MCP.md) |
-| 模型、专业后端与三种 Client | [连接与配置](docs/CONNECTIONS.md) |
-| 草稿、Wiki、外部来源与写回 | [知识生命周期](docs/LIFECYCLE_AND_SOURCES.md) |
-| 角色、登录、配置与维护 | [日常管理](docs/PRODUCT_OPERATIONS.md) |
-| 备份、恢复和历史清理 | [数据恢复](docs/DATA_RECOVERY.md) · [历史维护](docs/HISTORY_MAINTENANCE.md) |
-| 开发、检查、打包与发布 | [开发指南](docs/DEVELOPMENT.md) |
-| 发布差异与当前限制 | [更新记录](docs/CHANGELOG.md) · [功能表](docs/FEATURE_MATRIX.md) · [当前状态](docs/STATUS.md) |
+```mermaid
+flowchart LR
+    A["目录或 Git"] --> B["构建并发布文件版本"]
+    B --> C["检索与原文核对"]
+    C --> D["草稿或 Wiki"]
+    D --> E["审核发布"]
+    E --> C
+    C --> F["提交反馈"]
+    F --> G["同题评测"]
+    G --> H["调整资料或配置"]
+    H --> B
+```
 
-文档图使用 Markdown 中的 Mermaid 代码块。GitHub 等支持 Mermaid 的阅读器可直接呈现，其他阅读器可查看图的源码与配套文字。
+- **资料维护**　[来源与构建](docs/OPERATIONS.md) · [知识生命周期与写回](docs/LIFECYCLE_AND_SOURCES.md) · [调查与配方](docs/RESEARCH.md)
+- **部署运维**　[日常管理](docs/PRODUCT_OPERATIONS.md) · [备份恢复](docs/DATA_RECOVERY.md) · [历史维护](docs/HISTORY_MAINTENANCE.md)
+- **开发与升级**　[架构图解](docs/ARCHITECTURE.md) · [开发指南](docs/DEVELOPMENT.md) · [功能索引](docs/FEATURE_MATRIX.md) · [更新记录](docs/CHANGELOG.md)
+
+项目处于实验阶段。[当前状态](docs/STATUS.md)列出了验证范围和已知限制。使用 `0.12.0` 起支持的按文件计数、精简响应、批量回读和逐跳取证时，建议同步升级 Client、Server 与工作台。旧服务接入见[兼容说明](docs/API_MCP.md#兼容旧服务)。
 
 ## 许可
 
