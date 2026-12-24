@@ -135,22 +135,31 @@ func searchScopedSemantic(ctx context.Context, st *store.Store, resolve kbResolv
 		for g, ch := range byGen {
 			hasVectors[d.KB] = true
 			key := d.KB + ":" + g
-			cfg, e := st.Generation(ctx, d.KB, g)
-			if e != nil {
-				qcfg, er := resolve(ctx, d.KB)
-				if er != nil {
-					if obs != nil {
-						obs.RecordRoute(d.KB, core.RouteExecution{Route: "semantic", Status: core.ExecStatusFailed, Reason: failureReasonFromError(er), Code: core.AsError(er).Code})
+			// 同一查询内，每个库的同一模型代际只读取一次配置。物理集合仍逐文件版核对。
+			cfg, found := cfgs[key]
+			if !found {
+				var e error
+				cfg, e = st.Generation(ctx, d.KB, g)
+				if e != nil {
+					qcfg, er := resolve(ctx, d.KB)
+					if er != nil {
+						if obs != nil {
+							obs.RecordRoute(d.KB, core.RouteExecution{Route: "semantic", Status: core.ExecStatusFailed, Reason: failureReasonFromError(er), Code: core.AsError(er).Code})
+						}
+						return nil, er
 					}
-					return nil, er
+					cfg = qcfg.AsAdapterConfig()
 				}
-				cfg = qcfg.AsAdapterConfig()
 				if cfg.Embedding == nil || cfg.Embedding.SemanticID() != g {
+					if e == nil {
+						e = core.Err("MODEL_MISMATCH", "stored embedding descriptor does not match the active generation", 409)
+					}
 					if obs != nil {
 						obs.RecordRoute(d.KB, core.RouteExecution{Route: "semantic", Status: core.ExecStatusFailed, Reason: failureReasonFromError(e), Code: core.AsError(e).Code})
 					}
 					return nil, e
 				}
+				cfgs[key] = cfg
 			}
 			if cfg.Qdrant != nil {
 				physical, err := st.VectorCollection(ctx, d.Edition, cfg)
@@ -165,7 +174,6 @@ func searchScopedSemantic(ctx context.Context, st *store.Store, resolve kbResolv
 				}
 				collections[key][d.Edition] = physical
 			}
-			cfgs[key] = cfg
 			vv := groups[key]
 			vv.Origin = v.Origin
 			vv.Compact = v.Compact

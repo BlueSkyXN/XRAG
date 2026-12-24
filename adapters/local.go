@@ -3,85 +3,21 @@ package adapters
 import (
 	"context"
 	"encoding/json"
-	"github.com/BlueSkyXN/XRAG/core"
-	"io/fs"
 	"math"
 	"os"
 	"path/filepath"
 	"sort"
-	"strings"
-	"time"
+	"sync/atomic"
+
+	"github.com/BlueSkyXN/XRAG/core"
 )
 
-type Local struct{ Root, Origin, KB, CacheDir string }
+type Local struct {
+	Root, Origin, KB, CacheDir string
+	index                      atomic.Pointer[localIndex]
+}
 
 func (l *Local) Epoch(ctx context.Context) (int64, error) { return 0, ctx.Err() }
-func (l *Local) Snapshot(ctx context.Context, kbs []string) (core.View, error) {
-	v := core.View{Origin: l.Origin, Mode: "local", At: time.Now(), Documents: []core.Document{}}
-	if !core.Subset(kbs, []string{l.KB}) {
-		return v, core.Err("PERMISSION_DENIED", "local profile has a different KB namespace", 403)
-	}
-	count := 0
-	totalBytes := int64(0)
-	e := filepath.WalkDir(l.Root, func(p string, d fs.DirEntry, e error) error {
-		if e != nil {
-			return e
-		}
-		if e = ctx.Err(); e != nil {
-			return e
-		}
-		if d.Type()&os.ModeSymlink != 0 {
-			return nil
-		}
-		if d.IsDir() {
-			if p != l.Root && (strings.HasPrefix(d.Name(), ".") || d.Name() == "node_modules") {
-				return filepath.SkipDir
-			}
-			return nil
-		}
-		ext := strings.ToLower(filepath.Ext(p))
-		if ext != ".md" && ext != ".markdown" && ext != ".txt" {
-			return nil
-		}
-		info, e := d.Info()
-		if e != nil {
-			return e
-		}
-		count++
-		totalBytes += info.Size()
-		if count > 20000 || info.Size() > 5<<20 || totalBytes > 50<<20 {
-			return core.Err("SOURCE_LIMIT", "local scan exceeds 20000 files, 5 MiB per file, or 50 MiB total", 422)
-		}
-		b, e := os.ReadFile(p)
-		if e != nil {
-			return e
-		}
-		after, e := os.Stat(p)
-		if e != nil {
-			return e
-		}
-		if after.Size() != info.Size() || !after.ModTime().Equal(info.ModTime()) {
-			return core.Err("SOURCE_CHANGED", "local file changed during scan", 409)
-		}
-		body, e := core.Normalize(b)
-		if e != nil {
-			return e
-		}
-		rel, e := filepath.Rel(l.Root, p)
-		if e != nil {
-			return e
-		}
-		rel = filepath.ToSlash(rel)
-		ed := "local_" + core.Hash([]string{l.Origin, rel, body})[:32]
-		doc, e := core.Parse(l.KB, rel, body, ed, "local")
-		if e != nil {
-			return e
-		}
-		v.Documents = append(v.Documents, doc)
-		return nil
-	})
-	return v, e
-}
 func (l *Local) Read(ctx context.Context, r core.Ref) (core.Document, *core.Chunk, string, error) {
 	return l.BatchReader()(ctx, r)
 }
@@ -152,12 +88,13 @@ func (l *Local) Lexical(ctx context.Context, v core.View, q string) ([]core.Rank
 		return nil, core.Err("INVALID_ARGUMENT", "empty query", 400)
 	}
 	out := []core.Ranked{}
+	index := l.index.Load()
 	for _, d := range v.Documents {
 		for _, c := range d.Chunks {
-			have := map[string]int{}
-			for _, t := range core.Terms(c.Title+" "+c.Text, false) {
-				have[t]++
+			if err := ctx.Err(); err != nil {
+				return nil, err
 			}
+			have := index.frequencies(c).counts
 			ok := true
 			score := 0.
 			for _, t := range terms {
@@ -201,27 +138,24 @@ func (l *Local) RelaxedLexical(ctx context.Context, v core.View, q string) ([]co
 	candidates := []candidate{}
 	df := map[string]int{}
 	totalLength, count := 0, 0
+	index := l.index.Load()
 	for _, d := range v.Documents {
 		for _, c := range d.Chunks {
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
-			tokens := core.Terms(c.Title+" "+c.Text, false)
-			have := map[string]int{}
-			for _, token := range tokens {
-				have[token]++
-			}
+			words := index.frequencies(c)
 			count++
-			totalLength += len(tokens)
+			totalLength += words.length
 			matches := map[string]int{}
 			for _, term := range terms {
-				if have[term] > 0 {
-					matches[term] = have[term]
+				if n := words.counts[term]; n > 0 {
+					matches[term] = n
 					df[term]++
 				}
 			}
 			if len(matches) > 0 {
-				candidates = append(candidates, candidate{c.ID, len(tokens), matches})
+				candidates = append(candidates, candidate{c.ID, words.length, matches})
 			}
 		}
 	}

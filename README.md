@@ -2,7 +2,7 @@
 
 XRAG 是一个可自托管的知识库和检索工具。它支持关键词、语义和关系检索，让人和 Agent 都能从结果回到具体文件和原文。你可以直接查本地 Markdown 和 TXT，也可以把团队手册按版本发布，再将核实过的内容整理成知识条目或 Wiki。
 
-[快速开始](#快速开始) · [接入项目文档](docs/PROJECT_DOCS.md) · [工作台图解](docs/PRODUCT_OPERATIONS.md#工作台检索) · [接入 Agent](docs/API_MCP.md#mcp-连接) · [文档中心](docs/README.md) · [下载 v0.12.1](https://github.com/BlueSkyXN/XRAG/releases/tag/v0.12.1)
+[快速开始](#快速开始) · [接入项目文档](docs/PROJECT_DOCS.md) · [工作台图解](docs/PRODUCT_OPERATIONS.md#工作台检索) · [接入 Agent](docs/API_MCP.md#mcp-连接) · [文档中心](docs/README.md) · [下载 v0.12.2](https://github.com/BlueSkyXN/XRAG/releases/tag/v0.12.2)
 
 **哪些文件提到了 `E203`，应该先查什么？** 演示库里有 2 个文件、3 个命中块。打开[错误码手册第 8–10 行](examples/docs/02-errors.md#e203)，可以看到应先检查日志目录的剩余空间和写入频率。相邻的 `E2030` 则是远程采集服务握手失败。
 
@@ -59,7 +59,7 @@ bash demo.sh
 
 ```bash
 docker run -d --name xrag -p 127.0.0.1:8765:8765 \
-  -v xrag-data:/data ghcr.io/blueskyxn/xrag:0.12.1
+  -v xrag-data:/data ghcr.io/blueskyxn/xrag:0.12.2
 docker exec xrag cat /data/xrag/admin.key
 ```
 
@@ -69,7 +69,7 @@ docker exec xrag cat /data/xrag/admin.key
 
 ## 第一次查询
 
-**本地目录**可以直接用自然语言找候选段落。Local 每次读取指定目录中的文件，能看到未提交的修改。
+**本地目录**可以直接用自然语言找候选段落。Local 每次检索都会检查目录，能看到已保存但还没提交的修改。通过 MCP 连续查询时，保持同一个 Client 进程可以复用未变化文件的[解析和分词结果](docs/CONNECTIONS.md#serverlocaldirect)。
 
 ```bash
 ./bin/xrag +ask "日志丢失怎么排查" --local ./examples/docs --kb demo

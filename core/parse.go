@@ -126,7 +126,8 @@ func ParseWithLimit(kb, p, body, edition, source string, maxChars int) (Document
 				idx := dup[keybase]
 				dup[keybase]++
 				key := "k" + Hash([]any{2, kb, p, heading, text, idx})[:32]
-				ls := strings.Count(string(runes[:lo]), "\n") + 1
+				// starts 已记录每一行的字符偏移。长文档切块时避免反复转换和扫描之前的正文。
+				ls := sort.Search(len(starts), func(i int) bool { return starts[i] > lo })
 				le := ls + strings.Count(strings.TrimSuffix(text, "\n"), "\n")
 				d.Chunks = append(d.Chunks, Chunk{ID: UUID([]any{edition, key}), Key: key, KB: kb, Path: p, Edition: edition, FileHash: d.FileHash, Title: d.Title, Heading: append([]string{}, heading...), Text: text, Start: lo, End: end, LineStart: ls, LineEnd: le, Fields: d.Fields})
 			}

@@ -44,6 +44,10 @@ Git 不 checkout，不读取未提交修改，不执行仓库 hooks，不展开�
 | `vectors_only` | 已发布原文与块 | 更换向量配置或生成新的词法/向量集合；不扫描来源 |
 | `graph_only` | 已发布内容 | 更新图范围/抽取器；复用已有向量 |
 
+从 `0.12.2` 开始，使用 SQLite 进行语义检索的知识库会在构建新文件版时，为每个向量额外保存一份二进制数据。每个维度占 8 字节，另有索引和数据库页开销。规划磁盘和备份空间时也要计入仍保留的历史版本。
+
+升级后可以继续查询旧向量。增量构建跳过的旧文件版仍使用原来的 JSON 向量。需要刷新全部已发布向量时，可按下面的 `vectors_only` 示例执行。请先检查模型配置和预算，模型缓存未命中时会调用 Embedding 服务。
+
 ```bash
 ./bin/xrag build run demo --profile team --mode vectors_only --wait
 ./bin/xrag build run demo --profile team --mode graph_only --wait

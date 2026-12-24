@@ -60,3 +60,24 @@ func TestRelaxedDictionaryQueryTermLimit(t *testing.T) {
 		t.Fatal("empty lexical query must still fail")
 	}
 }
+
+func TestParseChunkLineOffsets(t *testing.T) {
+	for _, body := range []string{
+		"---\nkey: 3\n---\n\n# 甲\n" + strings.Repeat("多行🙂内容\n", 400) + "## 乙\n结束",
+		strings.Repeat("x", 99) + "\n" + strings.Repeat("行", 100) + "\n下一行\n",
+		"# Header\n" + strings.Repeat("y", 4000) + "\n## End\n\n",
+	} {
+		d, err := ParseWithLimit("demo", "a.md", body, "version", "local", 100)
+		if err != nil || len(d.Chunks) < 2 {
+			t.Fatalf("parse: %v, chunks=%d", err, len(d.Chunks))
+		}
+		runes := []rune(body)
+		for _, c := range d.Chunks {
+			start := strings.Count(string(runes[:c.Start]), "\n") + 1
+			end := start + strings.Count(strings.TrimSuffix(c.Text, "\n"), "\n")
+			if c.LineStart != start || c.LineEnd != end || c.Text != string(runes[c.Start:c.End]) {
+				t.Fatalf("offset %d: got lines %d–%d, want %d–%d", c.Start, c.LineStart, c.LineEnd, start, end)
+			}
+		}
+	}
+}

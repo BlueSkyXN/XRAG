@@ -488,6 +488,16 @@ func (s *Store) Stage(ctx context.Context, d core.Document) error {
 			if e := c.Exec("INSERT INTO chunk(id,edition,kb,path,data) VALUES(?,?,?,?,?)", ch.ID, d.Edition, d.KB, d.Path, core.JSON(ch)); e != nil {
 				return e
 			}
+			if len(ch.Vector) > 0 && ch.Generation != "" {
+				// 已绑定外部集合的模型代际不使用 SQLite 排名，不为它再存一份向量。
+				if e := c.Exec(`INSERT INTO chunk_vector_f64(id,generation,data)
+					SELECT ?,?,? WHERE NOT EXISTS (
+						SELECT 1 FROM generation_config WHERE kb=? AND generation=?
+						AND json_type(data,'$.qdrant')='object')`,
+					ch.ID, ch.Generation, encodeVector(ch.Vector), d.KB, ch.Generation); e != nil {
+					return e
+				}
+			}
 			if e := c.Exec("INSERT INTO fts(chunk_id,tokens) VALUES(?,?)", ch.ID, strings.Join(core.DictionaryTerms(ch.Title+" "+ch.Text, d.Dictionary, false), " ")); e != nil {
 				return e
 			}

@@ -1,6 +1,6 @@
 # 当前功能索引
 
-沿用 F01–F67 编号。表格描述 `0.12.1` 的功能和使用边界。版本、测试环境与已知问题见[当前状态](STATUS.md)。
+沿用 F01–F67 编号。表格描述 `0.12.2` 的功能和使用边界。版本、测试环境与已知问题见[当前状态](STATUS.md)。
 
 ## 资料与构建
 
@@ -48,7 +48,7 @@
 | F33 | 外部搜索 | 具名 XRAG peer 的实时检索和引用阅读 |
 | F34 | Discover | 当前配置与资料能力说明；无模型健康探测调用 |
 | F35 | Trace/资源 | 实际路线与候选摘要；索引/compact/原生 direct 读取路径 |
-| F36 | Embedding | OpenAI 兼容 embeddings；SQLite 精确余弦或 Qdrant |
+| F36 | Embedding | OpenAI 兼容 embeddings；SQLite 精确余弦或 Qdrant。SQLite 可在同一查询中读取新建的二进制向量和旧版 JSON 向量 |
 | F37 | Rerank | 显式 rerank 接口和已配置模型 |
 | F38 | Qdrant | 向量/词法稀疏索引、过滤、物理集合及 descriptor |
 | F39 | Neo4j | Query API v2 写入和按图前沿读取关系支撑 |
@@ -59,7 +59,7 @@
 | F44 | 按库模型配置 | 每库完整 providers、字段、词典、图与解析配置 |
 | F45 | 向量代际与 GC | 登记模型身份/物理集合，保留期与持有者检查后离线回收空集合 |
 | F46 | server Client | XRAG Key、发布视图、读取与持久任务 |
-| F47 | local Client | MD/TXT 只读扫描；ask OR/BM25；最多 20,000 文件/50 MiB |
+| F47 | local Client | MD/TXT 只读扫描，支持 OR/BM25。同一进程可复用解析结果和词频。最多 20,000 文件/50 MiB |
 | F48 | direct Client | 后端 binding、稀疏词法/语义候选、按点取正文，旧集合可回退并提示重建。关键词检索按块返回，无法精确统计文件 |
 | F49 | Profile 与输出 | JSON/table、dry-run、配置隔离、输出文件拒绝覆盖。支持 `--compact` 精简查询响应 |
 | F50 | HTTP/MCP | JSON/SSE/stdio、取消、资源/提示、可选外部 OAuth 资源验证。支持单次 `compact` 和 stdio 会话默认精简 |

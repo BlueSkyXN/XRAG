@@ -7,6 +7,7 @@ package sqlite
 #include <sqlite3.h>
 #include <stdlib.h>
 static int bind_string(sqlite3_stmt *s, int i, const char *v, int n) {return sqlite3_bind_text(s,i,v,n,SQLITE_TRANSIENT);}
+static int bind_blob(sqlite3_stmt *s, int i, const void *v, int n) {return sqlite3_bind_blob(s,i,v,n,SQLITE_TRANSIENT);}
 */
 import "C"
 import (
@@ -163,6 +164,13 @@ func (c *Conn) Each(q string, args []any, fn func(Row) error) error {
 			p := C.CString(v)
 			rc = C.bind_string(s, idx, p, C.int(len(v)))
 			C.free(unsafe.Pointer(p))
+		case []byte:
+			if len(v) == 0 {
+				rc = C.sqlite3_bind_zeroblob(s, idx, 0)
+			} else {
+				// SQLITE_TRANSIENT 在返回前复制数据，SQLite 不保留 Go 指针。
+				rc = C.bind_blob(s, idx, unsafe.Pointer(&v[0]), C.int(len(v)))
+			}
 		default:
 			return fmt.Errorf("sqlite unsupported argument %T", a)
 		}
@@ -191,6 +199,9 @@ func (c *Conn) Each(q string, args []any, fn func(Row) error) error {
 				r[name] = float64(C.sqlite3_column_double(s, j))
 			case C.SQLITE_NULL:
 				r[name] = nil
+			case C.SQLITE_BLOB:
+				p := C.sqlite3_column_blob(s, j)
+				r[name] = C.GoBytes(p, C.sqlite3_column_bytes(s, j))
 			default:
 				p := C.sqlite3_column_text(s, j)
 				r[name] = C.GoStringN((*C.char)(unsafe.Pointer(p)), C.sqlite3_column_bytes(s, j))

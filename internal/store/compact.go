@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"math"
@@ -17,6 +18,11 @@ var iteration7Schema = []string{
 	`CREATE TABLE IF NOT EXISTS query_document(id TEXT PRIMARY KEY NOT NULL,kb TEXT NOT NULL,path TEXT NOT NULL,data TEXT NOT NULL)`,
 	`CREATE INDEX IF NOT EXISTS query_document_kb ON query_document(kb,path)`,
 	`CREATE TRIGGER IF NOT EXISTS query_document_delete AFTER DELETE ON edition BEGIN DELETE FROM query_document WHERE id=old.id; END`,
+	`CREATE TABLE IF NOT EXISTS chunk_vector_f64(
+		id TEXT PRIMARY KEY NOT NULL REFERENCES chunk(id) ON DELETE CASCADE,
+		generation TEXT NOT NULL, data BLOB NOT NULL)`,
+	`CREATE TRIGGER IF NOT EXISTS chunk_vector_invalidate AFTER UPDATE OF data ON chunk
+		BEGIN DELETE FROM chunk_vector_f64 WHERE id=old.id; END`,
 }
 
 // QueryStats records optional read-path counters when attached via WithQueryStats.
@@ -766,6 +772,15 @@ func scanQueryDocs(c *db.Conn, query string, args []any, targets map[string]core
 	return nil
 }
 
+// 与块 JSON 一起写入。保留 float64 精度，旧库没有副本时仍按原值参与同一次排序。
+func encodeVector(values []float64) []byte {
+	b := make([]byte, len(values)*8)
+	for i, v := range values {
+		binary.LittleEndian.PutUint64(b[i*8:], math.Float64bits(v))
+	}
+	return b
+}
+
 // VectorTop performs exact cosine on one vector at a time. Model calls happen
 // before this function, outside SQLite transactions. A query may be O(N) CPU,
 // but no full corpus of text/vector arrays is retained by the Go process.
@@ -792,7 +807,15 @@ func (s *Store) VectorTop(ctx context.Context, v core.View, vector []float64, li
 			return nil
 		}
 		idClause, idArgs := buildInClause("ch.id", ids)
-		return c.Each(`SELECT ch.id,json_extract(ch.data,'$.vector') vector,json_extract(ch.data,'$.generation') generation FROM chunk ch JOIN edition e ON e.id=ch.edition JOIN file f ON f.kb=ch.kb AND f.path=ch.path WHERE `+idClause+` AND f.withdrawn=0 AND e.state IN('active','retired') ORDER BY ch.id`, idArgs, func(row db.Row) error {
+		// COALESCE 按行短路。已有投影的块不解析 JSON，旧块无需在查询时写库。
+		scratch := make([]float64, len(vector))
+		return c.Each(`SELECT ch.id,
+			COALESCE(cv.data,json_extract(ch.data,'$.vector')) vector,
+			COALESCE(cv.generation,json_extract(ch.data,'$.generation')) generation
+			FROM chunk ch JOIN edition e ON e.id=ch.edition
+			JOIN file f ON f.kb=ch.kb AND f.path=ch.path
+			LEFT JOIN chunk_vector_f64 cv ON cv.id=ch.id
+			WHERE `+idClause+` AND f.withdrawn=0 AND e.state IN('active','retired') ORDER BY ch.id`, idArgs, func(row db.Row) error {
 			if err := ctx.Err(); err != nil {
 				return err
 			}
@@ -801,7 +824,15 @@ func (s *Store) VectorTop(ctx context.Context, v core.View, vector []float64, li
 				return core.Err("MODEL_MISMATCH", "stored vector generation changed", 409)
 			}
 			var value []float64
-			if err := json.Unmarshal([]byte(db.String(row, "vector")), &value); err != nil {
+			if data, ok := row["vector"].([]byte); ok {
+				if len(data) != 8*len(vector) {
+					return core.Err("MODEL_MISMATCH", "stored vector dimensions differ", 409)
+				}
+				value = scratch
+				for i := range value {
+					value[i] = math.Float64frombits(binary.LittleEndian.Uint64(data[i*8:]))
+				}
+			} else if err := json.Unmarshal([]byte(db.String(row, "vector")), &value); err != nil {
 				return core.Err("MODEL_MISMATCH", "vector projection missing or invalid", 409)
 			}
 			score, err := core.Cosine(vector, value)

@@ -1,6 +1,8 @@
 # 当前版本、验证范围与已知问题
 
-2026-12-20 核对。`0.12.1` 更新了[文档中心](README.md)、[项目文档接入教程](PROJECT_DOCS.md)、[工作台图解](PRODUCT_OPERATIONS.md#工作台检索)和[常见问题](FAQ.md)。从 `0.12.0` 升级无需迁移数据或修改配置。检索行为、HTTP 与 MCP 接口保持不变。
+## 从 0.12.1 升级
+
+`0.12.2` 优化了[本地目录连续查询](CONNECTIONS.md#serverlocaldirect)和 [SQLite 向量读取](OPERATIONS.md#构建模式)。升级 Client 后，重启对应的 MCP 进程即可使用新的本地检索逻辑。升级 Server 后，旧库可以直接查询，新构建的 SQLite 向量会多占用一份二进制存储空间。无需修改配置或手工迁移数据。
 
 ## 从 0.11.0 升级
 
@@ -20,8 +22,8 @@
 
 | 项目 | 当前值 / 含义 |
 |---|---|
-| 发行版本 | [v0.12.1](https://github.com/BlueSkyXN/XRAG/releases/tag/v0.12.1)，发布日期与 7 个附件以 Release 为准 |
-| 源码版本常量 | `core.Version=0.12.1`；构建提交另由 `core.Commit` 标识 |
+| 发行版本 | [v0.12.2](https://github.com/BlueSkyXN/XRAG/releases/tag/v0.12.2)，发布日期与 7 个附件以 Release 为准 |
+| 源码版本常量 | `core.Version=0.12.2`；构建提交另由 `core.Commit` 标识 |
 | 本版图片功能 | HTTP/CLI/MCP 路径与预算用量，见 [IMAGE_DESCRIBE.md](IMAGE_DESCRIBE.md) |
 | SQLite 存储标记 | `store_schema=demo9`；更早 Demo 存储无自动迁移 |
 | 常规检索响应 | `schema_version=0.7-demo`，用于识别响应格式 |
