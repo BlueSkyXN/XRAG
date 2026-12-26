@@ -1061,7 +1061,7 @@ func (e *Engine) runBoundedSchedule(ctx context.Context, in scheduleInput) ([]It
 			var targetCues []string
 			existing := -1
 			for _, cues := range targets {
-				if idx := baselineSectionIndex(baseline, topChunk, in.Chunks, cues); idx >= 0 {
+				if idx := baselineSectionIndex(&in, topChunk, cues, budget.ContextLines); idx >= 0 {
 					existing = idx
 				} else {
 					targetCues = append(targetCues, cues...)
@@ -1178,7 +1178,7 @@ func (e *Engine) runBoundedSchedule(ctx context.Context, in scheduleInput) ([]It
 				)
 			}
 
-			pending := pendingNeighbors(in.View, topChunk, in.Chunks, baseline, budget.ContextLines)
+			pending := pendingNeighbors(in.View, topChunk, in.Chunks, baseline, budget.ContextLines, targetCues)
 			if len(pending) == 0 {
 				return finish(baseline, ScheduleStopNoNewEvidence, "no_new_adjacent_chunk_in_window", "", true,
 					ScheduleStep{Step: 1, Action: ScheduleActionContextReadback, Decision: "skipped", Trigger: report.Trigger, BaselineHits: len(baseline)}, time.Since(stepStart))
@@ -1544,30 +1544,67 @@ func mergeCodeVariantItems(baseline, variantItems []Item, exactMatchedKeys map[s
 	return merged, added, promoted, extraChars, targetRefs, budgetClipped
 }
 
-// 忽略末级的“现象”“原因”等标题。只有双方都提供的上级标题不同，才判定属于不同案例。
-func differentSectionParents(a, b []string) bool {
-	n := min(len(a), len(b)) - 1
-	return n > 0 && !slices.Equal(a[:n], b[:n])
+// 同级只比较父路径。跨级时，较浅的标题本身可能是另一个案例，正文也归它所有。
+func differentSectionParents(top, candidate, targetCues []string) bool {
+	n := min(len(top), len(candidate)) - 1
+	if n < 0 {
+		return false
+	}
+	if len(candidate) < len(top) && !containsAnyCue(candidate[n], targetCues) {
+		n++
+	}
+	return !slices.Equal(top[:n], candidate[:n])
 }
 
-func baselineSectionIndex(baseline []Item, topChunk Chunk, allowed map[string]Chunk, targetCues []string) int {
-	for i, it := range baseline {
-		c, ok := allowed[it.ChunkID]
+// 现象较浅时，区分它自己的子节与另一个分组下的子节。
+func otherSectionGroup(top, candidate, targetCues []string) string {
+	n := len(top)
+	if n == 0 || n >= len(candidate) {
+		return ""
+	}
+	group := candidate[n-1]
+	if strings.Contains(top[n-1], group) || containsAnyCue(group, targetCues) {
+		return ""
+	}
+	return group
+}
+
+func baselineSectionIndex(in *scheduleInput, topChunk Chunk, targetCues []string, lines int) int {
+	fallback := -1
+	for i, it := range in.BaselineItems {
+		c, ok := in.Chunks[it.ChunkID]
 		if !ok || it.External != nil || c.ID == topChunk.ID || c.KB != topChunk.KB || c.Path != topChunk.Path || c.Edition != topChunk.Edition {
 			continue
 		}
-		if len(c.Heading) == 0 || differentSectionParents(topChunk.Heading, c.Heading) {
+		if len(c.Heading) == 0 || !containsAnyCue(c.Heading[len(c.Heading)-1], targetCues) {
 			continue
 		}
-		if containsAnyCue(c.Heading[len(c.Heading)-1], targetCues) {
+		if differentSectionParents(topChunk.Heading, c.Heading, targetCues) {
+			continue
+		}
+		if otherSectionGroup(topChunk.Heading, c.Heading, targetCues) == "" {
 			return i
 		}
+		if fallback < 0 {
+			fallback = i
+		}
 	}
-	return -1
+	// 仅当现象下有可补读的同类子节，才不让其他分组阻止补读。
+	// 缺乏这一依据时保留首轮命中，避免有限的文件名额挤掉已有原因或措施。
+	if fallback >= 0 {
+		n := len(topChunk.Heading)
+		for id := range pendingNeighbors(in.View, topChunk, in.Chunks, in.BaselineItems, lines, targetCues) {
+			h := in.Chunks[id].Heading
+			if len(h) > n && slices.Equal(h[:n], topChunk.Heading) && containsAnyCue(h[len(h)-1], targetCues) {
+				return -1
+			}
+		}
+	}
+	return fallback
 }
 
 // 先用已加载的块位置排除已有候选。窗口内无新块时无需回读整份原文。
-func pendingNeighbors(view View, top Chunk, allowed map[string]Chunk, baseline []Item, lines int) map[string]bool {
+func pendingNeighbors(view View, top Chunk, allowed map[string]Chunk, baseline []Item, lines int, targetCues []string) map[string]bool {
 	pending := map[string]bool{}
 	for _, d := range view.Documents {
 		if d.KB != top.KB || d.Edition != top.Edition || d.Path != top.Path {
@@ -1577,7 +1614,7 @@ func pendingNeighbors(view View, top Chunk, allowed map[string]Chunk, baseline [
 			if _, ok := allowed[c.ID]; !ok || c.LineEnd < top.LineStart-lines || c.LineStart > top.LineEnd+lines {
 				continue
 			}
-			if !differentSectionParents(top.Heading, c.Heading) {
+			if !differentSectionParents(top.Heading, c.Heading, targetCues) {
 				pending[c.ID] = true
 			}
 		}
@@ -1599,6 +1636,9 @@ func selectAdjacentWindowChunk(docChunks []Chunk, citeChunk Chunk, win ReadWindo
 			continue
 		}
 		if c.LineEnd < win.LineStart || c.LineStart > win.LineEnd {
+			continue
+		}
+		if group := otherSectionGroup(citeChunk.Heading, c.Heading, targetCues); group != "" && !strings.Contains(citeChunk.Text, group) {
 			continue
 		}
 		// Skip pure H1 document title headers preceding the phenomenon section.

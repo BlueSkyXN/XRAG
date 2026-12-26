@@ -208,6 +208,64 @@ func TestScheduleSkipsNeighborFromAnotherCase(t *testing.T) {
 	}
 }
 
+func TestScheduleMixedHeadingDepth(t *testing.T) {
+	const symptom = "甲机运行中断。\n"
+	const manual = "# 运维手册\n"
+	const deep = manual + "## 甲机\n### 现象\n" + symptom
+	for _, tc := range []struct {
+		name, body, want string
+	}{
+		{"other_body", deep + "## 乙机\n原因：风扇停转。", ""},
+		{"other_body_with_action_word", deep + "## 数据处理器\n原因：风扇停转。", ""},
+		{"other_subsection", manual + "## 甲机现象\n" + symptom + "## 乙机\n### 原因\n风扇停转。", ""},
+		{"other_group_after_symptom", manual + "## 现象\n" + symptom + "## 乙机\n### 原因\n风扇停转。", ""},
+		{"named_group_after_symptom", manual + "## 现象\n" + symptom + "## 甲机\n### 原因\n电源松脱。", "### 原因\n电源松脱。"},
+		{"nested_before_other_hit", manual + "## 现象\n" + symptom + "### 原因\n电源松脱。\n## 乙机\n### 原因\n乙机运行期间风扇停转。", "### 原因\n电源松脱。\n"},
+		{"parent_before_other_body", manual + "## 北区\n原因：电源松脱。\n### 现象\n" + symptom + "## 南区\n原因：风扇停转。", "## 北区\n原因：电源松脱。\n"},
+		{"nested_cause", manual + "## 甲机现象\n" + symptom + "### 原因\n电源松脱。", "### 原因\n电源松脱。"},
+		{"sibling_body", deep + "### 记录\n原因：电源松脱。", "### 记录\n原因：电源松脱。"},
+		{"root_cause", deep + "# 原因\n电源松脱。", "# 原因\n电源松脱。"},
+		{"no_heading", "现象：" + symptom + "# 原因\n电源松脱。", "# 原因\n电源松脱。"},
+	} {
+		for _, e := range retrievalEngines(t, map[string]string{"manual.md": tc.body}) {
+			t.Run(tc.name+"/"+e.Mode, func(t *testing.T) {
+				req := core.Request{Q: "为什么甲机运行中断", Semantic: boolP(false)}
+				base := run(t, e, "+ask", req)
+				req.Schedule = boolP(true)
+				got := run(t, e, "+ask", req)
+				rep, _ := core.ExtractScheduleReport(got.Strategy)
+				if tc.want == "" {
+					if rep.StopReason != core.ScheduleStopNoNewEvidence || rep.Readback != nil || !slices.Equal(extractIDs(base.Items), extractIDs(got.Items)) {
+						t.Fatalf("不应补入另一案例的原因：stop=%s added=%d", rep.StopReason, rep.AddedCandidates)
+					}
+					return
+				}
+				if rep.StopReason != core.ScheduleStopCompleted || rep.CallsUsed != 1 || rep.Readback == nil || len(got.Items) < 2 || got.Items[1].Ref != rep.Readback.AddedChunkRef {
+					t.Fatalf("未补回同案例原因：stop=%s calls=%d", rep.StopReason, rep.CallsUsed)
+				}
+				read := run(t, e, "files.read", core.Request{Ref: rep.Readback.AddedChunkRef}).Data.(core.ReadData)
+				if read.Text != tc.want || read.Edition != got.Items[0].Edition || read.FileHash != got.Items[0].FileHash {
+					t.Fatalf("回读得到 %q，预期同版的 %q", read.Text, tc.want)
+				}
+			})
+		}
+	}
+}
+
+func TestScheduleKeepsNestedCauseWhenQueryOmitsGroup(t *testing.T) {
+	const body = "# 运维手册\n## 现象\n甲机运行中断。\n### 处理\n重新通电。\n## 甲机\n### 原因\n运行期间发生掉电。\n"
+	for _, e := range retrievalEngines(t, map[string]string{"manual.md": body}) {
+		req := core.Request{Q: "为什么运行中断，怎么办", PerFile: 2, Semantic: boolP(false)}
+		base := run(t, e, "+ask", req)
+		req.Schedule = boolP(true)
+		got := run(t, e, "+ask", req)
+		rep, _ := core.ExtractScheduleReport(got.Strategy)
+		if !hasAgentHitText(base.Items, "发生掉电") || !slices.Equal(extractIDs(base.Items), extractIDs(got.Items)) || rep.CallsUsed != 0 || rep.StopReason != core.ScheduleStopBudgetExhausted {
+			t.Errorf("%s: 问题未写出组名时，不能用处理段挤掉已有原因：stop=%s", e.Mode, rep.StopReason)
+		}
+	}
+}
+
 func TestScheduleSkipsReadWhenWindowAlreadyCovered(t *testing.T) {
 	s, e := setup(t)
 	pub(t, s, "gap.md", "## 现象\n运行中断。\n\n## 联系人\n运行维护部门。")
