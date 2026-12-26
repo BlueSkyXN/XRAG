@@ -93,6 +93,8 @@ python3 -B scripts/route_eval.py --diff local/before-routes.json local/after-rou
 
 `direct_recall_eval.py` 需要指定 Qdrant，会写独立测试集合；先检查其 `--help`、服务和清理范围。该基线使用确定性向量/协议 fixture 时，应按受控模型结果解释，真实模型联调另见 [LIVE_INTEGRATION.md](LIVE_INTEGRATION.md)。
 
+对照 `0.10.2` 时，Server 的融合 `+ask` 对四道编号查义题（`q03`、`q04`、`q06`、`short01`）要求目标定义排第一。验证脚本用题集路径、原文锚点和完整标题定位唯一目标，再按原顺序核对其余候选。目标缺失、重复、候选集合或分数变化都视为失败。其他题目、纯词法路线和 Direct 关键词检索继续按旧版顺序逐项比对。
+
 历史资源实验保留在 [RESOURCE_PROBE.md](RESOURCE_PROBE.md) 和 [RESOURCE_PROBE7.md](RESOURCE_PROBE7.md)，其数值只对应当时样本与环境。
 
 ### Agent 工具开销与任务对照
