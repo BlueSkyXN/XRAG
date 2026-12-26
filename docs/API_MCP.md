@@ -1,6 +1,6 @@
 # HTTP、CLI 与 MCP 接入
 
-多数读取动作共享 [contracts/registry.json](../contracts/registry.json) 的名称、路径和输入 Schema。管理、草稿与持久任务有独立处理器。当前版本（`0.12.2`）同时提供图片描述专用 HTTP、CLI 与 MCP 入口，使用方式见 [IMAGE_DESCRIBE.md](IMAGE_DESCRIBE.md)。
+多数读取动作共享 [contracts/registry.json](../contracts/registry.json) 的名称、路径和输入 Schema。管理、草稿与持久任务有独立处理器。当前版本（`0.12.3`）同时提供图片描述专用 HTTP、CLI 与 MCP 入口，使用方式见 [IMAGE_DESCRIBE.md](IMAGE_DESCRIBE.md)。
 
 ## 身份与请求
 

@@ -2,7 +2,7 @@
 
 目标库、字段或可用能力尚未确定时，先用 `kb discover` 核对。带 `--profile team` 的命令假定已按 [README](../README.md#第一次查询) 连接默认演示库 `demo`。带 `--local` 的命令直接读取指定目录。要串起多个动作，见 [Agent 检索实战](AGENT_WORKFLOWS.md)。
 
-本文按当前源码说明。使用已发布的 `v0.12.2` 时，统计带连接符的标识符还需核对原文，尤其要区分 `count_by` 与 `--count-by`。
+从 `0.12.3` 开始，Server 严格统计会区分 `count_by` 和 `--count-by` 等不同写法。使用较早版本的 Server 时，建议用 `files.grep` 核对原文。
 
 ## 按问题选择动作
 
@@ -30,7 +30,7 @@
 
 ## 查询选项
 
-本节使用 `0.12.2`。MCP 客户端先检查 `tools/list` 中对应工具的 `inputSchema`。使用 Server profile 时，Client 与 Server 都需支持这些参数。旧版的文件统计方法见[兼容旧服务](API_MCP.md#兼容旧服务)。
+本节使用 `0.12.3`。MCP 客户端先检查 `tools/list` 中对应工具的 `inputSchema`。使用 Server profile 时，Client 与 Server 都需支持这些参数。旧版的文件统计方法见[兼容旧服务](API_MCP.md#兼容旧服务)。
 
 ### 数文件并保留匹配原文
 
