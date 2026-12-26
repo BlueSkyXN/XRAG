@@ -35,6 +35,39 @@ func checkedMCP(t *testing.T, rpc map[string]any) map[string]any {
 	return sc
 }
 
+func TestCLITableContinuation(t *testing.T) {
+	root := t.TempDir()
+	must(t, os.WriteFile(filepath.Join(root, "a.md"), []byte("前一行\nE203\n后一行\n"), 0600))
+	must(t, os.WriteFile(filepath.Join(root, "b.md"), []byte("E203"), 0600))
+	base := []string{"--config", filepath.Join(t.TempDir(), "client.json"), "--local", root, "--kb", "demo"}
+	field := func(table, name string) string {
+		t.Helper()
+		for _, line := range strings.Split(table, "\n") {
+			if value, ok := strings.CutPrefix(line, name+": "); ok && value != "" {
+				return value
+			}
+		}
+		t.Fatalf("missing %s in table: %s", name, table)
+		return ""
+	}
+	first := string(cliQuery(t, base, "search", "keyword", "E203", "--limit", "1", "--format", "table"))
+	page := object(t, cliQuery(t, base, "results", "page", "--result", field(first, "result_id"), "--cursor", field(first, "next_cursor")))
+	if page["returned"] != float64(1) || page["next_cursor"] != nil {
+		t.Fatal("cannot continue to final page from table", page)
+	}
+	read := string(cliQuery(t, base, "files", "read", "--path", "a.md", "--length", "3", "--format", "table"))
+	next := object(t, cliQuery(t, base, "files", "read", "--ref", field(read, "ref"), "--offset", field(read, "next_offset")))
+	if next["data"].(map[string]any)["text"] != "\nE203\n后一行\n" {
+		t.Fatal("cannot continue reading from table", next)
+	}
+	matches := object(t, cliQuery(t, base, "files", "grep", "E203"))
+	ref := matches["items"].([]any)[0].(map[string]any)["ref"].(string)
+	window := string(cliQuery(t, base, "files", "read", "--ref", ref, "--data", `{"context_lines":1}`, "--format", "table"))
+	if !strings.Contains(window, "L1–3: 前一行\nE203\n后一行") || strings.Contains(window, "next_offset:") {
+		t.Fatal("incorrect source window", window)
+	}
+}
+
 func TestAgentCompactAcrossEntryPoints(t *testing.T) {
 	s, _ := setup(t)
 	pub(t, s, "a.md", sixChunkDoc("EXAMPLE"))

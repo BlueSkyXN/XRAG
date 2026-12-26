@@ -126,7 +126,7 @@
           "maximum": 1
         },
         "max_calls": {
-          "description": "追加动作允许的底层读取/检索调用次数（默认 1）。",
+          "description": "追加检索或原文回读的次数上限（默认 1，0 跳过补查）。单次补查内部可分批加载候选。",
           "type": "integer",
           "minimum": 0,
           "maximum": 4

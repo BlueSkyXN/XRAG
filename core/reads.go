@@ -2,9 +2,39 @@ package core
 
 import (
 	"context"
+	"maps"
 	"slices"
 	"unicode/utf8"
 )
+
+// 外部引用由本机的结果缓存签发。上游负责按固定版本截取正文，
+// 返回给调用方的 ref 仍须能在原来的本机连接上续读。
+func (e *Engine) readPeer(ctx context.Context, ref ExternalReference, q Request, coverage *Coverage) (any, error) {
+	var res Response
+	var err error
+	if reader, ok := e.External.(interface {
+		ReadExternalRange(context.Context, ExternalReference, Request) (Response, error)
+	}); ok {
+		res, err = reader.ReadExternalRange(ctx, ref, q)
+	} else if q.Offset != 0 || q.Length != 0 || q.ContextLines != 0 {
+		return nil, Err("CAPABILITY_UNAVAILABLE", "this external reader does not support ranges or line context", 422)
+	} else {
+		res.Data, err = e.External.ReadExternal(ctx, ref)
+	}
+	if err != nil {
+		return nil, err
+	}
+	coverage.Consistency = "upstream_live"
+	coverage.ExecutionPartial = res.Coverage.ExecutionPartial
+	coverage.DisplayTruncated = res.Coverage.DisplayTruncated
+	if data, ok := res.Data.(map[string]any); ok && data != nil {
+		data = maps.Clone(data)
+		data["ref"] = q.Ref
+		coverage.DisplayTruncated = coverage.DisplayTruncated || data["next_offset"] != nil || data["content_truncated"] == true
+		return data, nil
+	}
+	return res.Data, nil
+}
 
 const MaxBatchRefs = 32
 
@@ -26,9 +56,6 @@ type ReadBatch struct {
 }
 
 func (e *Engine) readBatch(ctx context.Context, q Request, resp Response) (Response, error) {
-	if q.Length > 100000 || q.ContextLines < 0 || q.ContextLines > 500 {
-		return resp, Err("INVALID_ARGUMENT", "length must be at most 100000 and context_lines between 0 and 500", 400)
-	}
 	epoch, err := e.Repo.Epoch(ctx)
 	if err != nil {
 		return Response{}, err

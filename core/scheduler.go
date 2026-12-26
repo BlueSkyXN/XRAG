@@ -192,6 +192,19 @@ func ResolveScheduleBudget(b *ScheduleBudget) EffectiveScheduleBudget {
 	return eff
 }
 
+// 两类追加操作共用相同的硬预算。判定是否需要补读时也不能越过零预算去取正文。
+func (b EffectiveScheduleBudget) exhausted() (detail, next string) {
+	switch {
+	case b.MaxSteps == 0:
+		return "max_steps_exhausted", "Increase schedule_budget.max_steps to 1 to permit one bounded follow-up."
+	case b.MaxCalls == 0:
+		return "max_calls_exhausted", "Increase schedule_budget.max_calls to permit one bounded follow-up."
+	case b.MaxChars == 0:
+		return "max_chars_exhausted", "Increase schedule_budget.max_chars to permit one bounded follow-up."
+	}
+	return "", ""
+}
+
 // ExtractScheduleReport decodes strategy["schedule"] from either an in-memory
 // ScheduleReport or a JSON-decoded map[string]any.
 func ExtractScheduleReport(strategy map[string]any) (ScheduleReport, bool) {
@@ -774,21 +787,24 @@ func (e *Engine) runBoundedSchedule(ctx context.Context, in scheduleInput) ([]It
 		if !fallback {
 			if guard.stepsExecuted > HardMaxScheduleSteps || report.ModelCallsUsed > budget.MaxModelCalls ||
 				(in.Plan.Semantic.Switch == SwitchOff && report.ModelCallsUsed > 0) {
-				finalItems = baseline
 				report.FallbackToBaseline = true
 				report.StopReason = ScheduleStopLoopGuard
 				report.StopDetail = "invariant_violation_fallback"
-				report.AddedCandidates = 0
-				report.PromotedCandidates = 0
-				report.Readback = nil
 			} else if err := verifyScheduledItems(finalItems, in.Chunks, in.Request.Kbs, in.View.Origin, in.Plan.PerFile, in.Plan.Capacity); err != nil {
-				finalItems = baseline
 				report.FallbackToBaseline = true
 				report.StopReason = ScheduleStopOutOfScope
 				report.StopDetail = "scope_invariant_fallback: " + err.Error()
+			}
+			if report.FallbackToBaseline {
+				// 保留实际执行的调用数，撤销未交付的证据、引用和字符用量。
+				finalItems = baseline
 				report.AddedCandidates = 0
 				report.PromotedCandidates = 0
+				report.ExtraCharsUsed = 0
 				report.Readback = nil
+				stepRec.Decision = "fallback"
+				stepRec.AddedHits, stepRec.PromotedHits, stepRec.CharsUsed = 0, 0, 0
+				stepRec.TargetRefs = nil
 			}
 		}
 
@@ -876,56 +892,13 @@ func (e *Engine) runBoundedSchedule(ctx context.Context, in scheduleInput) ([]It
 			)
 		}
 
-		// Budget check BEFORE any follow-up I/O.
-		if budget.MaxSteps < 1 {
-			return finish(
-				baseline,
-				ScheduleStopBudgetExhausted,
-				"max_steps_exhausted",
-				"Increase schedule_budget.max_steps to 1 to permit one bounded follow-up.",
-				true,
-				ScheduleStep{Step: 1, Action: ScheduleActionCodeVariant, Decision: "stopped", Trigger: report.Trigger, BaselineHits: len(baseline)},
-				time.Since(stepStart),
-			)
-		}
-		if budget.MaxCalls < 1 {
-			return finish(
-				baseline,
-				ScheduleStopBudgetExhausted,
-				"max_calls_exhausted",
-				"Increase schedule_budget.max_calls to permit one bounded variant lookup.",
-				true,
-				ScheduleStep{Step: 1, Action: ScheduleActionCodeVariant, Decision: "stopped", Trigger: report.Trigger, BaselineHits: len(baseline)},
-				time.Since(stepStart),
-			)
-		}
-		if budget.MaxChars == 0 {
-			return finish(
-				baseline,
-				ScheduleStopBudgetExhausted,
-				"max_chars_exhausted",
-				"Increase schedule_budget.max_chars to permit bounded code variant supplement.",
-				true,
-				ScheduleStep{Step: 1, Action: ScheduleActionCodeVariant, Decision: "stopped", Trigger: report.Trigger, BaselineHits: len(baseline)},
-				time.Since(stepStart),
-			)
-		}
-
-		exactSpec, err := BuildCodeVariantSpec(code, false, false, true)
-		if err != nil {
-			return finish(
-				baseline,
-				ScheduleStopNotTriggered,
-				"code_not_expandable",
-				"",
-				false,
-				ScheduleStep{Step: 1, Action: ScheduleActionCodeVariant, Decision: "skipped", Trigger: report.Trigger, BaselineHits: len(baseline)},
-				time.Since(stepStart),
-			)
+		if detail, next := budget.exhausted(); detail != "" {
+			return finish(baseline, ScheduleStopBudgetExhausted, detail, next, true,
+				ScheduleStep{Step: 1, Action: ScheduleActionCodeVariant, Decision: "stopped", Trigger: report.Trigger, BaselineHits: len(baseline)}, time.Since(stepStart))
 		}
 
 		// Inspect already-returned baseline items to count exact spelling matches (for PRD D4 homograph safety).
-		exactMatchedKeys, err := e.findBaselineExactCodeMatches(ctx, in.View, baseline, exactSpec, max(in.Request.Limit, 10))
+		exactMatchedKeys, err := e.findBaselineExactCodeMatches(ctx, in.View, baseline, code, max(in.Request.Limit, 10))
 		if err != nil {
 			return finish(
 				baseline,
@@ -1010,7 +983,7 @@ func (e *Engine) runBoundedSchedule(ctx context.Context, in scheduleInput) ([]It
 			)
 		}
 
-		merged, added, promoted, extraChars, targetRefs, budgetClipped := mergeCodeVariantItems(baseline, variantItems, exactMatchedKeys, in.Plan.PerFile, budget.MaxChars)
+		merged, added, promoted, extraChars, targetRefs, budgetClipped := mergeCodeVariantItems(baseline, variantItems, exactMatchedKeys, in.Plan.PerFile, in.Plan.Capacity, budget.MaxChars)
 		report.ExtraCharsUsed = extraChars
 		report.AddedCandidates = added
 		report.PromotedCandidates = promoted
@@ -1030,7 +1003,7 @@ func (e *Engine) runBoundedSchedule(ctx context.Context, in scheduleInput) ([]It
 			return finish(
 				baseline,
 				ScheduleStopNoNewEvidence,
-				"variants_already_ranked_in_baseline",
+				"no_variant_added_or_promoted",
 				"",
 				true,
 				ScheduleStep{Step: 1, Action: ScheduleActionCodeVariant, Decision: "executed", Trigger: report.Trigger, Signature: sig, CallsUsed: report.CallsUsed, CharsUsed: extraChars, BaselineHits: len(baseline)},
@@ -1068,6 +1041,12 @@ func (e *Engine) runBoundedSchedule(ctx context.Context, in scheduleInput) ([]It
 		topChunk, ok := in.Chunks[topHit.ChunkID]
 		topText := topHit.Text
 		if ok && len(topChunk.Heading) == 0 && topText == "" && in.View.Compact {
+			if detail, next := budget.exhausted(); detail != "" {
+				report.FollowUpAction = ScheduleActionContextReadback
+				report.Trigger = "causal_query_requires_text"
+				return finish(baseline, ScheduleStopBudgetExhausted, detail, next, true,
+					ScheduleStep{Step: 1, Action: ScheduleActionContextReadback, Decision: "stopped", Trigger: report.Trigger, BaselineHits: len(baseline)}, time.Since(stepStart))
+			}
 			if ir, hasIR := e.Repo.(IndexedReader); hasIR {
 				if hydrated, err := ir.HydrateItems(ctx, []Item{topHit}); err == nil && len(hydrated) == 1 {
 					topText = hydrated[0].Text
@@ -1078,9 +1057,13 @@ func (e *Engine) runBoundedSchedule(ctx context.Context, in scheduleInput) ([]It
 			report.FollowUpAction = ScheduleActionContextReadback
 			report.Trigger = "causal_query_on_phenomenon_hit"
 
+			// 行窗口限制补读，不限制对同一文件版已有证据的保护。
 			var targetCues []string
+			existing := -1
 			for _, cues := range targets {
-				if !adjacentSectionReturned(baseline, in.Request.Limit, topChunk, in.Chunks, budget.ContextLines, cues) {
+				if idx := baselineSectionIndex(baseline, topChunk, in.Chunks, cues); idx >= 0 {
+					existing = idx
+				} else {
 					targetCues = append(targetCues, cues...)
 				}
 			}
@@ -1158,49 +1141,28 @@ func (e *Engine) runBoundedSchedule(ctx context.Context, in scheduleInput) ([]It
 			}
 
 			// Budget guard BEFORE calling e.Repo.Read.
-			if in.Plan.PerFile == 1 {
+			need := 2 // 现象和待补段落
+			if existing >= 0 {
+				need++ // 同时询问原因和措施时，保留首轮已命中的另一段。
+			}
+			if in.Plan.PerFile > 0 && in.Plan.PerFile < need {
 				return finish(
 					baseline,
 					ScheduleStopBudgetExhausted,
-					"per_file_1_blocks_same_file_readback",
-					"Caller capped per_file=1; call files_read with context_lines=4 on top hit ref or raise per_file.",
+					fmt.Sprintf("per_file_%d_blocks_same_file_readback", in.Plan.PerFile),
+					fmt.Sprintf("Raise per_file to %d or call files_read on the top hit ref.", need),
 					true,
 					ScheduleStep{Step: 1, Action: ScheduleActionContextReadback, Decision: "stopped", Trigger: report.Trigger, BaselineHits: len(baseline)},
 					time.Since(stepStart),
 				)
 			}
-			if budget.MaxSteps < 1 {
-				return finish(
-					baseline,
-					ScheduleStopBudgetExhausted,
-					"max_steps_exhausted",
-					"Increase schedule_budget.max_steps to 1 to permit bounded contextual readback.",
-					true,
-					ScheduleStep{Step: 1, Action: ScheduleActionContextReadback, Decision: "stopped", Trigger: report.Trigger, BaselineHits: len(baseline)},
-					time.Since(stepStart),
-				)
+			if in.Plan.Capacity < need {
+				return finish(baseline, ScheduleStopBudgetExhausted, "result_capacity_exhausted", "Call files_read on the top hit ref.", true,
+					ScheduleStep{Step: 1, Action: ScheduleActionContextReadback, Decision: "stopped", Trigger: report.Trigger, BaselineHits: len(baseline)}, time.Since(stepStart))
 			}
-			if budget.MaxCalls < 1 {
-				return finish(
-					baseline,
-					ScheduleStopBudgetExhausted,
-					"max_calls_exhausted",
-					"Increase schedule_budget.max_calls to permit bounded contextual readback.",
-					true,
-					ScheduleStep{Step: 1, Action: ScheduleActionContextReadback, Decision: "stopped", Trigger: report.Trigger, BaselineHits: len(baseline)},
-					time.Since(stepStart),
-				)
-			}
-			if budget.MaxChars <= 0 {
-				return finish(
-					baseline,
-					ScheduleStopBudgetExhausted,
-					"max_chars_exhausted",
-					"Increase schedule_budget.max_chars to permit bounded contextual readback.",
-					true,
-					ScheduleStep{Step: 1, Action: ScheduleActionContextReadback, Decision: "stopped", Trigger: report.Trigger, BaselineHits: len(baseline)},
-					time.Since(stepStart),
-				)
+			if detail, next := budget.exhausted(); detail != "" {
+				return finish(baseline, ScheduleStopBudgetExhausted, detail, next, true,
+					ScheduleStep{Step: 1, Action: ScheduleActionContextReadback, Decision: "stopped", Trigger: report.Trigger, BaselineHits: len(baseline)}, time.Since(stepStart))
 			}
 
 			sig := fmt.Sprintf("context_readback:%s:%s:%s:%d", topHit.KB, topHit.Edition, topHit.ChunkID, budget.ContextLines)
@@ -1216,6 +1178,11 @@ func (e *Engine) runBoundedSchedule(ctx context.Context, in scheduleInput) ([]It
 				)
 			}
 
+			pending := pendingNeighbors(in.View, topChunk, in.Chunks, baseline, budget.ContextLines)
+			if len(pending) == 0 {
+				return finish(baseline, ScheduleStopNoNewEvidence, "no_new_adjacent_chunk_in_window", "", true,
+					ScheduleStep{Step: 1, Action: ScheduleActionContextReadback, Decision: "skipped", Trigger: report.Trigger, BaselineHits: len(baseline)}, time.Since(stepStart))
+			}
 			// Execute 1 bounded same-version readback via pinned Ref.
 			guard.markExecuted()
 			report.CallsUsed++
@@ -1271,7 +1238,7 @@ func (e *Engine) runBoundedSchedule(ctx context.Context, in scheduleInput) ([]It
 			}
 			// 行窗口可能只触及相邻块的标题；结果和后续翻页会交付整个块。
 			// 窗口与新增整块分别受同一上限约束，不能仅用交叠的几行估计成本。
-			adjChunk := selectAdjacentWindowChunk(doc.Chunks, *ch, *win, in.Chunks, baseline, targetCues)
+			adjChunk := selectAdjacentWindowChunk(doc.Chunks, *ch, *win, pending, targetCues)
 			if adjChunk != nil {
 				extraChars = max(extraChars, utf8.RuneCountInString(adjChunk.Text))
 			}
@@ -1294,7 +1261,7 @@ func (e *Engine) runBoundedSchedule(ctx context.Context, in scheduleInput) ([]It
 					"no_new_adjacent_chunk_in_window",
 					"",
 					true,
-					ScheduleStep{Step: 1, Action: ScheduleActionContextReadback, Decision: "executed", Trigger: report.Trigger, Signature: sig, CallsUsed: report.CallsUsed, CharsUsed: extraChars, BaselineHits: len(baseline), TargetRefs: []string{topHit.Ref}},
+					ScheduleStep{Step: 1, Action: ScheduleActionContextReadback, Decision: "executed", Trigger: report.Trigger, Signature: sig, CallsUsed: report.CallsUsed, BaselineHits: len(baseline), TargetRefs: []string{topHit.Ref}},
 					time.Since(stepStart),
 				)
 			}
@@ -1325,7 +1292,16 @@ func (e *Engine) runBoundedSchedule(ctx context.Context, in scheduleInput) ([]It
 
 			merged := make([]Item, 0, len(baseline)+1)
 			merged = append(merged, baseline[0], adjItem)
-			merged = append(merged, baseline[1:]...)
+			if existing >= 0 {
+				merged = append(merged, baseline[existing])
+				merged = append(merged, baseline[1:existing]...)
+				merged = append(merged, baseline[existing+1:]...)
+				if existing > 2 {
+					report.PromotedCandidates = 1
+				}
+			} else {
+				merged = append(merged, baseline[1:]...)
+			}
 			merged, _ = ApplyPerFile(merged, in.Plan.PerFile)
 			if len(merged) > in.Plan.Capacity {
 				merged = merged[:in.Plan.Capacity]
@@ -1348,6 +1324,7 @@ func (e *Engine) runBoundedSchedule(ctx context.Context, in scheduleInput) ([]It
 					CharsUsed:    extraChars,
 					BaselineHits: len(baseline),
 					AddedHits:    1,
+					PromotedHits: report.PromotedCandidates,
 					TargetRefs:   []string{topHit.Ref, adjItem.Ref},
 				},
 				time.Since(stepStart),
@@ -1412,39 +1389,32 @@ func isScopeErrorCode(code string) bool {
 	}
 }
 
-func (e *Engine) findBaselineExactCodeMatches(ctx context.Context, view View, baseline []Item, exactSpec CodeVariantSpec, checkLimit int) (map[string]bool, error) {
+func (e *Engine) findBaselineExactCodeMatches(ctx context.Context, view View, baseline []Item, code string, checkLimit int) (map[string]bool, error) {
 	matched := map[string]bool{}
-	if len(baseline) == 0 {
-		return matched, nil
-	}
-	n := min(len(baseline), checkLimit)
-	subset := append([]Item(nil), baseline[:n]...)
-	if view.Compact {
-		if ir, ok := e.Repo.(IndexedReader); ok {
-			needHydrate := []Item{}
-			needIdx := []int{}
-			for i, it := range subset {
-				if it.External == nil && it.ChunkID != "" && it.Text == "" {
-					needHydrate = append(needHydrate, it)
-					needIdx = append(needIdx, i)
-				}
-			}
-			if len(needHydrate) > 0 {
-				hydrated, err := ir.HydrateItems(ctx, needHydrate)
-				if err != nil {
-					return nil, err
-				}
-				for j, idx := range needIdx {
-					if j < len(hydrated) {
-						subset[idx].Text = hydrated[j].Text
-					}
-				}
+	// 核对用户输入的原写法，保留全角字符和连字符的字形与位置。
+	recordMatch := func(it Item) bool {
+		for _, token := range schedExtTokenRE.FindAllString(it.Title+"\n"+it.Text, -1) {
+			if strings.EqualFold(token, code) {
+				matched[itemKey(it)] = true
+				return true
 			}
 		}
+		return false
 	}
-	for _, it := range subset {
-		if exactSpec.HasBoundedCodeMatch(it.Title + "\n" + it.Text) {
-			matched[itemKey(it)] = true
+	// 标题已确认原写法的块无需另取正文。
+	var pending []Item
+	for _, it := range baseline[:min(len(baseline), checkLimit)] {
+		if !recordMatch(it) && view.Compact && it.External == nil && it.ChunkID != "" && it.Text == "" {
+			pending = append(pending, it)
+		}
+	}
+	if ir, ok := e.Repo.(IndexedReader); ok && len(pending) > 0 {
+		hydrated, err := ir.HydrateItems(ctx, pending)
+		if err != nil {
+			return nil, err
+		}
+		for _, it := range hydrated {
+			recordMatch(it)
 		}
 	}
 	return matched, nil
@@ -1511,173 +1481,109 @@ func (e *Engine) runBoundedCodeVariantLookup(ctx context.Context, view View, chu
 	return verified, nil
 }
 
-func mergeCodeVariantItems(baseline, variantItems []Item, exactMatchedKeys map[string]bool, perFile, maxChars int) ([]Item, int, int, int, []string, bool) {
+func mergeCodeVariantItems(baseline, variantItems []Item, exactMatchedKeys map[string]bool, perFile, capacity, maxChars int) ([]Item, int, int, int, []string, bool) {
 	baseIndex := map[string]int{}
 	for i, it := range baseline {
 		baseIndex[itemKey(it)] = i
 	}
-	variantByKey := map[string]Item{}
-	variantOrder := []string{}
-	for _, vit := range variantItems {
-		k := itemKey(vit)
-		if _, exists := variantByKey[k]; !exists {
-			variantByKey[k] = vit
-			variantOrder = append(variantOrder, k)
-		}
+	variants := make(map[string]bool, len(variantItems))
+	for _, it := range variantItems {
+		variants[itemKey(it)] = true
 	}
 
-	extraChars := 0
-	budgetClipped := false
-	addedKeys := map[string]bool{}
-	targetRefs := []string{}
-
-	acceptedVariants := []Item{}
-	for _, k := range variantOrder {
-		vit := variantByKey[k]
-		if idx, inBase := baseIndex[k]; inBase {
-			// Already in baseline: preserve baseline item metadata/score and tag variant route.
-			b := baseline[idx]
-			b.Routes = mergeRoutes(b.Routes, []string{"c3_code_variant"})
-			acceptedVariants = append(acceptedVariants, b)
-			if b.Ref != "" {
-				targetRefs = append(targetRefs, b.Ref)
-			}
-			continue
-		}
-		chars := utf8.RuneCountInString(vit.Text)
-		if maxChars > 0 && extraChars+chars > maxChars {
-			budgetClipped = true
-			continue
-		}
-		extraChars += chars
-		addedKeys[k] = true
-		acceptedVariants = append(acceptedVariants, vit)
-		if vit.Ref != "" {
-			targetRefs = append(targetRefs, vit.Ref)
-		}
-	}
-
-	if len(acceptedVariants) == 0 {
-		return baseline, 0, 0, extraChars, targetRefs, budgetClipped
-	}
-
-	merged := make([]Item, 0, len(baseline)+len(acceptedVariants))
+	// 按最终顺序分配文件名额和字符预算。跳过的块既不计费，也不写入目标引用。
+	merged := make([]Item, 0, len(baseline)+len(variantItems))
 	seen := map[string]bool{}
+	counts := map[string]int{}
+	added, promoted, extraChars := 0, 0, 0
+	budgetClipped := false
+	var targetRefs []string
 	push := func(it Item) {
 		k := itemKey(it)
-		if !seen[k] {
-			seen[k] = true
-			merged = append(merged, it)
+		file := it.KB + ":" + it.Path
+		if len(merged) >= capacity || seen[k] || (perFile > 0 && counts[file] >= perFile) {
+			return
 		}
-	}
-
-	if len(exactMatchedKeys) == 0 {
-		// Exact code missed in baseline (e.g., E417 -> E-417): place verified variant hits first.
-		for _, vit := range acceptedVariants {
-			push(vit)
-		}
-		for _, bit := range baseline {
-			push(bit)
-		}
-	} else {
-		// Exact code matched in baseline (e.g., E203 -> Ｅ２０３): keep exact matches first,
-		// place variant matches right after them, then remaining baseline items.
-		for _, bit := range baseline {
-			if exactMatchedKeys[itemKey(bit)] {
-				if _, isVar := variantByKey[itemKey(bit)]; isVar {
-					bit.Routes = mergeRoutes(bit.Routes, []string{"c3_code_variant"})
+		if idx, inBase := baseIndex[k]; inBase {
+			it = baseline[idx]
+			if variants[k] {
+				it.Routes = mergeRoutes(it.Routes, []string{"c3_code_variant"})
+				if len(merged) < idx {
+					promoted++
 				}
-				push(bit)
 			}
-		}
-		for _, vit := range acceptedVariants {
-			push(vit)
-		}
-		for _, bit := range baseline {
-			push(bit)
-		}
-	}
-
-	if perFile > 0 {
-		merged, _ = ApplyPerFile(merged, perFile)
-	}
-
-	// Count genuinely added or rank-promoted items in the final merged list.
-	added, promoted := 0, 0
-	for newIdx, it := range merged {
-		k := itemKey(it)
-		if addedKeys[k] {
+		} else {
+			chars := utf8.RuneCountInString(it.Text)
+			if extraChars+chars > maxChars {
+				budgetClipped = true
+				return
+			}
+			extraChars += chars
 			added++
-		} else if oldIdx, inBase := baseIndex[k]; inBase {
-			if _, isVar := variantByKey[k]; isVar && newIdx < oldIdx {
-				promoted++
-			}
 		}
+		if variants[k] && it.Ref != "" {
+			targetRefs = append(targetRefs, it.Ref)
+		}
+		seen[k] = true
+		counts[file]++
+		merged = append(merged, it)
+	}
+
+	// 原写法优先，再放已核实的变体，其余首轮候选保持相对顺序。
+	for _, it := range baseline {
+		if exactMatchedKeys[itemKey(it)] {
+			push(it)
+		}
+	}
+	for _, it := range variantItems {
+		push(it)
+	}
+	for _, it := range baseline {
+		push(it)
 	}
 	return merged, added, promoted, extraChars, targetRefs, budgetClipped
 }
 
-func adjacentSectionReturned(baseline []Item, limit int, topChunk Chunk, allowed map[string]Chunk, ctxLines int, targetCues []string) bool {
-	if limit <= 0 {
-		limit = DefaultLimit
+func baselineSectionIndex(baseline []Item, topChunk Chunk, allowed map[string]Chunk, targetCues []string) int {
+	for i, it := range baseline {
+		c, ok := allowed[it.ChunkID]
+		if !ok || it.External != nil || c.ID == topChunk.ID || c.KB != topChunk.KB || c.Path != topChunk.Path || c.Edition != topChunk.Edition {
+			continue
+		}
+		if len(c.Heading) > 0 && containsAnyCue(c.Heading[len(c.Heading)-1], targetCues) {
+			return i
+		}
 	}
-	if len(targetCues) == 0 {
-		targetCues = causeOrActionCues
-	}
-	topN := min(len(baseline), min(limit, 5))
-	winLo := max(1, topChunk.LineStart-ctxLines)
-	winHi := topChunk.LineEnd + ctxLines
+	return -1
+}
 
-	inBaseline := map[string]bool{}
-	for i := 0; i < topN; i++ {
-		if baseline[i].ChunkID != "" {
-			inBaseline[baseline[i].ChunkID] = true
-		}
-	}
-	adjacentTotal := 0
-	adjacentPresent := 0
-	for id, c := range allowed {
-		if id == topChunk.ID || c.KB != topChunk.KB || c.Path != topChunk.Path || c.Edition != topChunk.Edition {
+// 先用已加载的块位置排除已有候选。窗口内无新块时无需回读整份原文。
+func pendingNeighbors(view View, top Chunk, allowed map[string]Chunk, baseline []Item, lines int) map[string]bool {
+	pending := map[string]bool{}
+	for _, d := range view.Documents {
+		if d.KB != top.KB || d.Edition != top.Edition || d.Path != top.Path {
 			continue
 		}
-		if c.LineEnd < winLo || c.LineStart > winHi {
-			continue
-		}
-		// Ignore title-only chunks before the phenomenon chunk.
-		if c.LineEnd < topChunk.LineStart && len(c.Heading) <= 1 {
-			continue
-		}
-		adjacentTotal++
-		if inBaseline[id] {
-			adjacentPresent++
-			if len(c.Heading) > 0 && containsAnyCue(c.Heading[len(c.Heading)-1], targetCues) {
-				return true
+		for _, c := range d.Chunks {
+			if _, ok := allowed[c.ID]; ok && c.LineEnd >= top.LineStart-lines && c.LineStart <= top.LineEnd+lines {
+				pending[c.ID] = true
 			}
 		}
 	}
-	return adjacentTotal > 0 && adjacentTotal == adjacentPresent
+	for _, it := range baseline {
+		delete(pending, it.ChunkID)
+	}
+	return pending
 }
 
-func selectAdjacentWindowChunk(docChunks []Chunk, citeChunk Chunk, win ReadWindow, allowed map[string]Chunk, baseline []Item, targetCues []string) *Chunk {
-	if len(targetCues) == 0 {
-		targetCues = causeOrActionCues
-	}
-	inBase := map[string]bool{}
-	for _, it := range baseline {
-		if it.ChunkID != "" {
-			inBase[it.ChunkID] = true
-		}
-	}
+func selectAdjacentWindowChunk(docChunks []Chunk, citeChunk Chunk, win ReadWindow, pending map[string]bool, targetCues []string) *Chunk {
 	type candidate struct {
 		chunk Chunk
 		score int
 	}
 	cands := []candidate{}
 	for _, c := range docChunks {
-		if c.ID == citeChunk.ID || inBase[c.ID] {
-			continue
-		}
-		if _, ok := allowed[c.ID]; !ok {
+		if !pending[c.ID] {
 			continue
 		}
 		if c.LineEnd < win.LineStart || c.LineStart > win.LineEnd {
@@ -1697,10 +1603,10 @@ func selectAdjacentWindowChunk(docChunks []Chunk, citeChunk Chunk, win ReadWindo
 		}
 		if len(c.Heading) > 0 && containsAnyCue(c.Heading[len(c.Heading)-1], targetCues) {
 			sc += 30
-		} else if len(c.Heading) > 0 && containsAnyCue(c.Heading[len(c.Heading)-1], causeOrActionCues) {
-			sc += 15
 		} else if containsAnyCue(trimmed, targetCues) {
 			sc += 8
+		} else {
+			continue // 邻近本身不足以说明这一块包含所需的原因或措施。
 		}
 		cands = append(cands, candidate{chunk: c, score: sc})
 	}

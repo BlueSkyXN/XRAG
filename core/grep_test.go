@@ -1,0 +1,35 @@
+package core
+
+import (
+	"context"
+	"regexp"
+	"slices"
+	"strings"
+	"testing"
+)
+
+func TestGrepMatchesAcrossEmptyMatchBatches(t *testing.T) {
+	// 同原始 RE2 一次扫描对照。空命中超过两批，覆盖字节偏移和跨批锚点。
+	body := "ab🙂\n" + strings.Repeat("a b\n", 2400) + "终点x xx\n尾"
+	for _, pattern := range []string{`(?m)^|终点`, `\A|\bxx|尾`, `\b|终点`, `\B|xx`, `(?m)$|\Ax|尾`, `(?:x|终点)?`, `(?i)x*|a`, `\b|\B`, `(?m)^|b|尾`, `^|\Q终点`} {
+		re := regexp.MustCompile(pattern)
+		var want [][2]int
+		for _, hit := range re.FindAllStringIndex(body, -1) {
+			if hit[0] != hit[1] {
+				want = append(want, [2]int{hit[0], hit[1]})
+			}
+		}
+		for _, limit := range []int{0, 1, 3, len(want), len(want) + 1} {
+			hits, err := grepMatchIndices(context.Background(), re, body, limit)
+			if len(want) > limit {
+				if err == nil || AsError(err).Code != "RESULT_TOO_LARGE" {
+					t.Fatalf("%s limit=%d: missing capacity error: %v", pattern, limit, err)
+				}
+				continue
+			}
+			if err != nil || !slices.EqualFunc(hits, want, func(a []int, b [2]int) bool { return a[0] == b[0] && a[1] == b[1] }) {
+				t.Fatalf("%s limit=%d: got %d matches, want %d, err=%v", pattern, limit, len(hits), len(want), err)
+			}
+		}
+	}
+}

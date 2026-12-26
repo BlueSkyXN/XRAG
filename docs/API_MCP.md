@@ -21,6 +21,8 @@ HTTP API 使用 `Authorization: Bearer API_KEY` 与 `Content-Type: application/j
 
 常规检索响应包含 `items`、`total`、`coverage`、`result_id`、`next_cursor` 等字段，定义见 [响应 Schema](../contracts/response.schema.json) 和 [检索指南](RETRIEVAL.md)。管理路由、任务、图片描述各返回自己的对象，不能统一按检索响应解码。失败读取 `error.code/message/retryable`；检索也应检查 `failure` 与 `coverage.execution_partial`。
 
+CLI 加 `--format table` 时，有下一页就同时显示 `result_id` 和 `next_cursor`。单条原文还有后续内容时，表格列出续读所需的 `ref` 和 `next_offset`。传入 `context_lines` 后可在正文下方查看上下文及行号。
+
 ## 读取动作映射
 
 下表中的 HTTP 路径均为 POST。图和语义是否可用取决于所选模式与配置。
@@ -91,7 +93,9 @@ Accept: application/json, text/event-stream
 MCP-Protocol-Version: 2025-11-25
 ```
 
-HTTP 默认工具组为 `core,graph,files,utility,external`，stdio 默认为 `core,graph,files,utility`。增加 `write` 才公开 `knowledge_submit`、`feedback_submit`，需要 Contributor 或更高角色；增加 `research` 才公开 `research_submit`、`recipe_run`、`research_status`、`research_cancel`、`research_resume`。工具组选择不扩大调用者权限。工具列表还按模式和配置筛选：默认知识库可做语义检索时才列出 `search_semantic`，与 `kb_discover` 返回的 `semantic` 一致；direct 模式不列出 `files_tree`、`files_grep`。
+HTTP 默认工具组为 `core,graph,files,utility,external`，stdio 默认为 `core,graph,files,utility`。增加 `write` 才公开 `knowledge_submit`、`feedback_submit`，需要 Contributor 或更高角色；增加 `research` 才公开 `research_submit`、`recipe_run`、`research_status`、`research_cancel`、`research_resume`。工具组选择不扩大调用者权限。
+
+工具列表还按模式和配置筛选。默认知识库可做语义检索时才列出 `search_semantic`。启用 `external` 组后，HTTP 按当前身份可见的库、Server stdio 按连接默认库检查外部服务。未配置或全部停用时隐藏 `search_external`。旧 Server 没有报告该能力或能力查询失败时，stdio 保留显式选择的外部工具。Local 和 Direct 不列出 `search_external`，Direct 也不列出 `files_tree`、`files_grep`。
 
 成功结果的 `structuredContent` 符合该工具声明的 `outputSchema`，`content` 中是同一份 JSON 文本。工具调用失败时 `isError` 为 `true`，`content` 文本是带 `error.code`、`error.message`、`error.retryable` 的 JSON，不附带 `structuredContent`。
 

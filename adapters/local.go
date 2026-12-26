@@ -24,7 +24,7 @@ func (l *Local) Read(ctx context.Context, r core.Ref) (core.Document, *core.Chun
 
 // BatchReader 只在同一批按序回读中共享目录快照，下一次调用重新检查文件变化。
 func (l *Local) BatchReader() core.ReferenceReader {
-	var view *core.View
+	lookup := l.batchDocuments()
 	return func(ctx context.Context, r core.Ref) (core.Document, *core.Chunk, string, error) {
 		d := core.Document{}
 		if r.Origin != l.Origin {
@@ -36,25 +36,14 @@ func (l *Local) BatchReader() core.ReferenceReader {
 		if r.KB != l.KB {
 			return d, nil, "", core.Err("PERMISSION_DENIED", "local profile has a different KB namespace", 403)
 		}
-		if view == nil {
-			v, err := l.Snapshot(ctx, []string{r.KB})
-			if err != nil {
-				return d, nil, "", err
-			}
-			view = &v
-		}
-		return localReference(*view, r)
-	}
-}
-
-func localReference(view core.View, r core.Ref) (core.Document, *core.Chunk, string, error) {
-	for _, d := range view.Documents {
-		if d.Path != r.Path {
-			continue
+		d, err := lookup(ctx, r.Path)
+		if err != nil {
+			return core.Document{}, nil, "", err
 		}
 		if d.FileHash != r.FileHash || d.Edition != r.Edition {
-			return d, nil, "", core.Err("SCOPE_CHANGED", "local file changed; start a new query", 409)
+			return core.Document{}, nil, "", core.Err("SCOPE_CHANGED", "local file changed; start a new query", 409)
 		}
+		d = localDocumentCopy(d)
 		if r.ChunkID == "" {
 			return d, nil, "current", nil
 		}
@@ -63,27 +52,24 @@ func localReference(view core.View, r core.Ref) (core.Document, *core.Chunk, str
 				return d, &c, "current", nil
 			}
 		}
+		return core.Document{}, nil, "", core.Err("REF_GONE", "local chunk no longer exists", 410)
 	}
-	return core.Document{}, nil, "", core.Err("REF_GONE", "local file/chunk no longer exists", 410)
 }
 func (l *Local) ValidateView(ctx context.Context, old core.View) error {
-	now, e := l.Snapshot(ctx, []string{l.KB})
-	if e != nil {
-		return e
-	}
-	hashes := map[string]string{}
-	for _, d := range now.Documents {
-		hashes[d.Path] = d.FileHash
-	}
+	lookup := l.batchDocuments()
 	for _, d := range old.Documents {
-		if hashes[d.Path] != d.FileHash {
+		now, err := lookup(ctx, d.Path)
+		if err != nil && core.AsError(err).Code != "REF_GONE" {
+			return err
+		}
+		if err != nil || now.FileHash != d.FileHash || now.Edition != d.Edition {
 			return core.Err("SCOPE_CHANGED", "saved local scope has changed", 409)
 		}
 	}
-	return nil
+	return ctx.Err()
 }
 func (l *Local) Lexical(ctx context.Context, v core.View, q string) ([]core.Ranked, error) {
-	terms := core.Unique(core.Terms(q, true))
+	terms := core.Unique(localTerms(q, true))
 	if len(terms) == 0 {
 		return nil, core.Err("INVALID_ARGUMENT", "empty query", 400)
 	}
@@ -120,9 +106,9 @@ func (l *Local) Lexical(ctx context.Context, v core.View, q string) ([]core.Rank
 
 // RelaxedLexical 对问句做 OR 召回，以 BM25 排序后保留前 500 个候选。
 func (l *Local) RelaxedLexical(ctx context.Context, v core.View, q string) ([]core.Ranked, error) {
-	terms := core.Unique(core.Terms(core.StripQuestion(q), true))
+	terms := core.Unique(localTerms(core.StripQuestion(q), true))
 	if len(terms) == 0 {
-		terms = core.Unique(core.Terms(q, true))
+		terms = core.Unique(localTerms(q, true))
 	}
 	if len(terms) == 0 {
 		return nil, core.Err("INVALID_ARGUMENT", "empty query", 400)

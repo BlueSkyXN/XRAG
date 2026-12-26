@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"sort"
+	"strings"
 	"time"
+	"unicode"
 
 	"github.com/BlueSkyXN/XRAG/core"
 	db "github.com/BlueSkyXN/XRAG/internal/sqlite"
@@ -57,6 +59,43 @@ func parseFieldsJSON(raw string) (map[string]any, error) {
 		out = map[string]any{}
 	}
 	return out, nil
+}
+
+// unicode61 会把 API_KEY、API-KEY 和 API KEY 拆成相同的词。严格查询在
+// 计数和截断前用原有 fts.tokens 复核完整标识符，普通查询无需读取该列。
+func strictIdentifierFilter(q string) (string, []any) {
+	if !strings.ContainsAny(q, "._-") && strings.IndexFunc(q, unicode.IsDigit) < 0 {
+		return "", nil
+	}
+	var ids []string
+	for _, term := range core.Terms(q, true) {
+		term = strings.TrimRight(term, ".-")
+		if strings.ContainsAny(term, "._-") || (strings.IndexFunc(term, unicode.IsDigit) >= 0 && strings.IndexFunc(term, unicode.IsLetter) >= 0) {
+			ids = append(ids, term)
+		}
+	}
+	if len(ids) == 0 {
+		return "", nil
+	}
+	// 存量词元以空格分隔，句末标点可能留在词尾。只有疑似 Markdown 强调时
+	// 才读取原文核实成对的下划线，避免把 API_KEY_、API_KEY_BACKUP 当成 API_KEY。
+	return ` AND NOT EXISTS (
+		SELECT 1 FROM json_each(?) AS wanted
+		WHERE instr(' ' || fts.tokens || ' ', ' ' || wanted.value || ' ') = 0
+		AND (
+			instr(' ' || fts.tokens, ' ' || wanted.value) = 0 OR NOT EXISTS (
+				SELECT 1 FROM json_each('[' || replace(json_quote(fts.tokens), ' ', '","') || ']') AS token
+				WHERE rtrim(token.value, '.-') = wanted.value
+				   OR (rtrim(token.value, '.-') IN (wanted.value || '_', wanted.value || '__')
+				       AND EXISTS (
+						SELECT 1 FROM chunk c WHERE c.id = fts.chunk_id
+						AND lower(' ' || json_extract(c.data,'$.title') || ' ' || json_extract(c.data,'$.text') || ' ')
+						    GLOB '*[^a-z0-9_]' || substr(rtrim(token.value, '.-'), length(wanted.value)+1) ||
+						         rtrim(token.value, '.-') || '[^a-z0-9_]*'
+				       ))
+			)
+		)
+	)`, []any{core.JSON(core.Unique(ids))}
 }
 
 func (s *Store) SelectIndex(ctx context.Context, action string, q core.Request, limit int) (core.IndexSelection, error) {
@@ -204,6 +243,7 @@ func (s *Store) SelectIndex(ctx context.Context, action string, q core.Request, 
 		}
 		sort.Strings(groupKeys)
 
+		guard, guardArgs := strictIdentifierFilter(q.Q)
 		matchedFiles := 0
 		for _, k := range groupKeys {
 			editions := groups[k]
@@ -224,6 +264,8 @@ func (s *Store) SelectIndex(ctx context.Context, action string, q core.Request, 
 				args = []any{expression, core.JSON(editions)}
 			}
 
+			join += guard
+			args = append(args, guardArgs...)
 			hitLimit := limit <= 0
 			groupTotal := 0
 			groupSelected := 0

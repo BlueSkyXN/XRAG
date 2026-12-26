@@ -127,6 +127,11 @@ func (e *Engine) Run(ctx context.Context, action string, q Request, owner string
 		return resp, planErr
 	}
 	q = plan.Request
+	if action == "+ask" {
+		if err := e.checkAskRoutes(ctx, plan, obs); err != nil {
+			return resp, err
+		}
+	}
 	if action == "results.page" {
 		return e.Page(ctx, q, owner)
 	}
@@ -205,6 +210,9 @@ func (e *Engine) Run(ctx context.Context, action string, q Request, owner string
 			return resp, er
 		}
 		withinWholeFiles = scopeIsWholeFiles(h)
+		if e.Mode == "local" && !withinWholeFiles {
+			h.View = chunkScopeView(h.View, h.IDs)
+		}
 		if len(h.Refs) > 0 {
 			withinRefs = h.Refs
 			ir, ok := e.Repo.(IndexedReader)
@@ -253,8 +261,21 @@ func (e *Engine) Run(ctx context.Context, action string, q Request, owner string
 	chunks := map[string]Chunk{}
 	files := map[string]*fileGroup{}
 	allKB := map[string]bool{}
+	fileScope := (q.Within == "" || withinWholeFiles) && e.Mode != "direct"
 	for _, d := range view.Documents {
 		allKB[d.KB] = true
+		if len(d.Chunks) == 0 {
+			if !fileScope {
+				continue
+			}
+			matches, er := MatchesFilters(Chunk{KB: d.KB, Path: d.Path, Title: d.Title, Fields: d.Fields}, q.Filters)
+			if er != nil {
+				return resp, er
+			}
+			if !matches {
+				continue
+			}
+		}
 		fkey := docIdentityKey(d)
 		fg, ok := files[fkey]
 		if !ok {
@@ -266,16 +287,9 @@ func (e *Engine) Run(ctx context.Context, action string, q Request, owner string
 			if q.Within != "" && !allowed[c.ID] {
 				continue
 			}
-			matches := true
-			for _, f := range q.Filters {
-				ok, er := MatchFilter(c, f)
-				if er != nil {
-					return resp, er
-				}
-				if !ok {
-					matches = false
-					break
-				}
+			matches, er := MatchesFilters(c, q.Filters)
+			if er != nil {
+				return resp, er
 			}
 			if matches {
 				chunks[c.ID] = c
@@ -353,10 +367,10 @@ func (e *Engine) Run(ctx context.Context, action string, q Request, owner string
 			keys = append(keys, k)
 		}
 		sort.Strings(keys)
-		allComplete := (q.Within == "" || withinWholeFiles) && e.Mode != "direct"
+		allComplete := fileScope
 		for _, k := range keys {
 			fg := files[k]
-			if len(fg.chunkIDs) == 0 {
+			if fg.totalChunks > 0 && len(fg.chunkIDs) == 0 {
 				continue
 			}
 			if len(fg.chunkIDs) != fg.totalChunks {
@@ -382,30 +396,30 @@ func (e *Engine) Run(ctx context.Context, action string, q Request, owner string
 			return resp, Err("INVALID_ARGUMENT", "invalid RE2 regular expression", 400)
 		}
 		unit = "matches"
+		canSave := true
 		for _, d := range view.Documents {
-			spans := allowedSpans(d, chunks)
-			text := []rune(d.Body)
-			for _, span := range spans {
-				sub := string(text[span[0]:span[1]])
-				for _, hit := range re.FindAllStringIndex(sub, -1) {
-					lo := span[0] + utf8.RuneCountInString(sub[:hit[0]])
-					hi := span[0] + utf8.RuneCountInString(sub[:hit[1]])
-					if hi == lo {
-						continue
-					}
-					if len(items) >= plan.Capacity {
-						return resp, Err("RESULT_TOO_LARGE", "grep match count exceeds result capacity; narrow scope", 422)
-					}
-					ref := Ref{Origin: view.Origin, KB: d.KB, Path: d.Path, Edition: d.Edition, FileHash: d.FileHash, RangeStart: &lo, RangeEnd: &hi}
-					line := strings.Count(string(text[:lo]), "\n") + 1
-					items = append(items, Item{Kind: "match", KB: d.KB, Path: d.Path, Edition: d.Edition, FileHash: d.FileHash, Title: d.Title, Text: string(text[lo:hi]), LineStart: line, LineEnd: line + strings.Count(string(text[lo:hi]), "\n"), CharStart: lo, CharEnd: hi, Ref: EncodeRef(ref)})
-					for _, c := range d.Chunks {
-						if _, ok := chunks[c.ID]; ok && c.Start < hi && c.End > lo {
-							selected = append(selected, c.ID)
-						}
-					}
-				}
+			fg := files[docIdentityKey(d)]
+			if fg == nil || (fg.totalChunks > 0 && len(fg.chunkIDs) == 0) {
+				continue
 			}
+			whole := fileScope && len(fg.chunkIDs) == fg.totalChunks
+			hits, er := grepDocument(ctx, re, d, view.Origin, chunks, whole, plan.Capacity-len(items))
+			if er != nil {
+				return resp, er
+			}
+			items = append(items, hits...)
+			if q.SaveScope != "none" && len(hits) > 0 {
+				ids, covered := grepChunks(d.Chunks, hits, chunks)
+				selected = append(selected, ids...)
+				canSave = canSave && covered
+			}
+		}
+		if !canSave {
+			if q.SaveScope == "required" {
+				return resp, Err("CAPABILITY_UNAVAILABLE", "some matches fall outside indexed chunks; read their refs or use a file scope", 422)
+			}
+			selected = nil
+			resp.Notes = append(resp.Notes, "Some matches fall outside indexed chunks. Read the match refs directly; no partial handle was saved.")
 		}
 		sortItems(items)
 		recordPerKBCounts(obs, q.Kbs, "files_grep", countItemsByKB(items))
@@ -573,18 +587,6 @@ func (e *Engine) Run(ctx context.Context, action string, q Request, owner string
 					}
 				}
 				if plan.External.Enabled {
-					if e.External == nil {
-						for _, kb := range Unique(q.Kbs) {
-							obs.RecordRoute(kb, RouteExecution{Route: "external", Status: ExecStatusFailed, Reason: "not_configured", Code: "CAPABILITY_UNAVAILABLE"})
-						}
-						return resp, Err("CAPABILITY_UNAVAILABLE", "no external search provider configured", 422)
-					}
-					if q.Within != "" {
-						for _, kb := range Unique(q.Kbs) {
-							obs.RecordRoute(kb, RouteExecution{Route: "external", Status: ExecStatusFailed, Reason: "within_conflict", Code: "FILTER_UNSUPPORTED"})
-						}
-						return resp, Err("FILTER_UNSUPPORTED", "within is a local scope; external federation cannot widen it", 422)
-					}
 					ext, er := e.External.SearchExternal(ctx, q)
 					if er != nil {
 						for _, kb := range Unique(q.Kbs) {
@@ -612,12 +614,6 @@ func (e *Engine) Run(ctx context.Context, action string, q Request, owner string
 				}
 				trace = append(trace, Step{Stage: "fusion", Count: len(items), IDs: itemIDs(items, 30), Status: ExecStatusExecuted})
 				if plan.Rerank.Enabled {
-					if e.Rerank == nil {
-						for _, kb := range Unique(q.Kbs) {
-							obs.RecordRoute(kb, RouteExecution{Route: "rerank", Status: ExecStatusFailed, Reason: "not_configured", Code: "CAPABILITY_UNAVAILABLE"})
-						}
-						return resp, Err("CAPABILITY_UNAVAILABLE", "reranker is not configured", 422)
-					}
 					if view.Compact {
 						if plan.RerankWindow > 0 && len(items) > plan.RerankWindow {
 							items = items[:plan.RerankWindow]
@@ -906,7 +902,10 @@ func (e *Engine) Run(ctx context.Context, action string, q Request, owner string
 				}
 			} else {
 				h = scopeData{View: view, IDs: selected, Basis: cls.HandleBasis}
-				if view.Compact {
+				if e.Mode == "local" {
+					h.View = chunkScopeView(view, selected)
+				}
+				if _, indexed := e.Repo.(IndexedReader); view.Compact || (e.Mode == "server" && indexed) {
 					h.View = View{}
 					for _, id := range selected {
 						if c, ok := chunks[id]; ok {
@@ -938,8 +937,11 @@ func (e *Engine) Run(ctx context.Context, action string, q Request, owner string
 		resp.Trace = trace
 	}
 	deps := []Ref{}
-	for _, d := range view.Documents {
-		deps = append(deps, Ref{Origin: view.Origin, KB: d.KB, Path: d.Path, Edition: d.Edition, FileHash: d.FileHash})
+	// Local 没有证据归档。翻页和统计回读只需要冻结结果和实际签发的引用。
+	if e.Mode != "local" {
+		for _, d := range view.Documents {
+			deps = append(deps, Ref{Origin: view.Origin, KB: d.KB, Path: d.Path, Edition: d.Edition, FileHash: d.FileHash})
+		}
 	}
 	// When a filtered query on a pinned scope yields an exact zero-document view,
 	// retain the pinned file editions so archived zero-match claims remain tied to
@@ -1225,11 +1227,14 @@ func (e *Engine) read(ctx context.Context, q Request, owner string, resp Respons
 				return resp, Err("REF_GONE", "result member not found", 410)
 			}
 			it := d.Items[ref.Index]
+			resp.Coverage = Coverage{Consistency: consistency(e.Mode), ScopeBasis: "enumerated"}
 			if it.External != nil {
 				if e.External == nil {
 					return resp, Err("CAPABILITY_UNAVAILABLE", "original external provider is unavailable", 422)
 				}
-				data, er := e.External.ReadExternal(ctx, *it.External)
+				// 回读沿用签发引用时的本地库范围，不从本次请求附带的其他库寻找同名服务。
+				q.Kbs = c.Kbs
+				data, er := e.readPeer(ctx, *it.External, q, &resp.Coverage)
 				if er != nil {
 					return resp, er
 				}
@@ -1238,7 +1243,6 @@ func (e *Engine) read(ctx context.Context, q Request, owner string, resp Respons
 				resp.Data = it
 			}
 			resp.Total = Count(1, "results", "saved result")
-			resp.Coverage = Coverage{Consistency: consistency(e.Mode), ScopeBasis: "enumerated"}
 			return resp, nil
 		}
 	} else {
@@ -1306,7 +1310,7 @@ func readSource(ctx context.Context, read ReferenceReader, ref Ref, q Request) (
 	if q.Length == 0 {
 		q.Length = 8000
 	}
-	if q.Offset > len(rs) || q.Length > 100000 {
+	if q.Offset > len(rs) {
 		return ReadData{}, Err("INVALID_ARGUMENT", "invalid read range", 400)
 	}
 	end := q.Offset + q.Length
@@ -1317,9 +1321,6 @@ func readSource(ctx context.Context, read ReferenceReader, ref Ref, q Request) (
 	if end < len(rs) {
 		n := end
 		next = &n
-	}
-	if q.ContextLines < 0 || q.ContextLines > 500 {
-		return ReadData{}, Err("INVALID_ARGUMENT", "context_lines must be between 0 and 500", 400)
 	}
 	data := ReadData{Ref: EncodeRef(ref), KB: ref.KB, Path: ref.Path, Edition: ref.Edition, Text: string(rs[q.Offset:end]), Offset: q.Offset, Length: end - q.Offset, TotalChars: len(rs), NextOffset: next, Freshness: fresh, Availability: "available", FileHash: ref.FileHash, Kind: kind}
 	if q.ContextLines > 0 {
@@ -1426,36 +1427,6 @@ func itemKey(it Item) string {
 		return it.KB + ":" + it.Edition + ":" + it.ChunkID
 	}
 	return it.Ref + ":" + it.Kind + ":" + it.ID
-}
-
-// allowedSpans permits cross-chunk matches only across contiguous selected original ranges.
-func allowedSpans(d Document, selected map[string]Chunk) [][2]int {
-	rs := [][2]int{}
-	full := len(d.Chunks) > 0
-	for _, c := range d.Chunks {
-		if _, ok := selected[c.ID]; !ok {
-			full = false
-			continue
-		}
-		if c.End <= len([]rune(d.Body)) {
-			rs = append(rs, [2]int{c.Start, c.End})
-		}
-	}
-	if full {
-		return [][2]int{{0, len([]rune(d.Body))}}
-	}
-	sort.Slice(rs, func(i, j int) bool { return rs[i][0] < rs[j][0] })
-	out := [][2]int{}
-	for _, r := range rs {
-		if len(out) > 0 && r[0] <= out[len(out)-1][1] {
-			if r[1] > out[len(out)-1][1] {
-				out[len(out)-1][1] = r[1]
-			}
-		} else {
-			out = append(out, r)
-		}
-	}
-	return out
 }
 
 func (e *Engine) seedCapabilities(obs *ExecutionObserver, kbs []string) {

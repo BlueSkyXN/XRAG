@@ -165,23 +165,48 @@ func (e *External) SearchExternal(ctx context.Context, q core.Request) ([]core.I
 	return out, nil
 }
 func (e *External) ReadExternal(ctx context.Context, ref core.ExternalReference) (any, error) {
+	res, err := e.ReadExternalRange(ctx, ref, core.Request{Length: 100000})
+	return res.Data, err
+}
+
+func (e *External) ReadExternalRange(ctx context.Context, ref core.ExternalReference, q core.Request) (core.Response, error) {
+	var res core.Response
 	for _, p := range e.Configs {
 		if p.ID != ref.Provider {
 			continue
 		}
 		if p.Disabled || p.Revision() != ref.Revision {
-			return nil, core.Err("REF_ORIGIN_MISMATCH", "external binding changed or disabled", 409)
+			return res, core.Err("REF_ORIGIN_MISMATCH", "external binding changed or disabled", 409)
 		}
 		h, err := Auth(p.Key)
 		if err != nil {
-			return nil, err
+			return res, err
 		}
-		var res core.Response
-		err = Call(ctx, "POST", strings.TrimRight(p.URL, "/")+"/v1/files/read", h, map[string]any{"kbs": p.Kbs, "ref": ref.UpstreamRef, "length": 100000}, &res)
-		if err != nil {
-			return nil, err
+		req := core.Request{Kbs: p.Kbs, Ref: ref.UpstreamRef, Offset: q.Offset, Length: q.Length, ContextLines: q.ContextLines}
+		if req.Length == 0 {
+			req.Length = core.DefaultMaxChars
 		}
-		return res.Data, nil
+		err = callWithErrorDecoder(ctx, "POST", strings.TrimRight(p.URL, "/")+"/v1/files/read", h, req, &res, externalReadError)
+		return res, err
 	}
-	return nil, core.Err("REF_ORIGIN_MISMATCH", "original external binding is not configured", 409)
+	return res, core.Err("REF_ORIGIN_MISMATCH", "original external binding is not configured", 409)
+}
+
+// 仅识别可以由调用方处理的原文错误，不转发上游的消息、配置或认证详情。
+func externalReadError(status int, body []byte) error {
+	var response struct {
+		Error core.Error `json:"error"`
+	}
+	if json.Unmarshal(body, &response) != nil {
+		return nil
+	}
+	switch {
+	case status == 400 && response.Error.Code == "INVALID_ARGUMENT":
+		return core.Err("INVALID_ARGUMENT", "check the read range for the external reference", 400)
+	case status == 410 && response.Error.Code == "REF_WITHDRAWN":
+		return core.Err("REF_WITHDRAWN", "external source was withdrawn", 410)
+	case status == 410 && response.Error.Code == "REF_GONE":
+		return core.Err("REF_GONE", "external edition is no longer available", 410)
+	}
+	return nil
 }

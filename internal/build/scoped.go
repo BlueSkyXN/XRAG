@@ -454,20 +454,36 @@ func rankScopedRerank(ctx context.Context, st *store.Store, resolve kbResolver, 
 
 type assembledExternal struct{ Assembly *QueryAssembly }
 
+func (s assembledExternal) CheckExternal(ctx context.Context, kbs []string) error {
+	return checkExternal(ctx, s.Assembly.resolveKB, kbs)
+}
+
 func (s assembledExternal) SearchExternal(ctx context.Context, q core.Request) ([]core.Item, error) {
 	return searchScopedExternal(ctx, s.Assembly.resolveKB, q)
 }
 func (s assembledExternal) ReadExternal(ctx context.Context, r core.ExternalReference) (any, error) {
-	return readScopedExternal(ctx, s.Assembly.Store, s.Assembly.resolveKB, r)
+	res, err := s.ReadExternalRange(ctx, r, core.Request{Kbs: s.Assembly.KBs, Length: 100000})
+	return res.Data, err
+}
+func (s assembledExternal) ReadExternalRange(ctx context.Context, r core.ExternalReference, q core.Request) (core.Response, error) {
+	return readScopedExternal(ctx, s.Assembly.Store, s.Assembly.resolveKB, r, q)
 }
 
 type scopedExternal struct{ Builder *Builder }
+
+func (s scopedExternal) CheckExternal(ctx context.Context, kbs []string) error {
+	return checkExternal(ctx, s.Builder.QueryAssembler().ResolveKB, kbs)
+}
 
 func (s scopedExternal) SearchExternal(ctx context.Context, q core.Request) ([]core.Item, error) {
 	return searchScopedExternal(ctx, s.Builder.QueryAssembler().ResolveKB, q)
 }
 func (s scopedExternal) ReadExternal(ctx context.Context, r core.ExternalReference) (any, error) {
-	return readScopedExternal(ctx, s.Builder.Store, s.Builder.QueryAssembler().ResolveKB, r)
+	res, err := s.ReadExternalRange(ctx, r, core.Request{Length: 100000})
+	return res.Data, err
+}
+func (s scopedExternal) ReadExternalRange(ctx context.Context, r core.ExternalReference, q core.Request) (core.Response, error) {
+	return readScopedExternal(ctx, s.Builder.Store, s.Builder.QueryAssembler().ResolveKB, r, q)
 }
 
 func externalConfigsForKBs(ctx context.Context, resolve kbResolver, kbs []string) ([]adapters.ExternalConfig, map[string]KBQueryConfig, error) {
@@ -481,6 +497,9 @@ func externalConfigsForKBs(ctx context.Context, resolve kbResolver, kbs []string
 		}
 		byKB[kb] = qcfg
 		for _, p := range qcfg.External {
+			if p.Disabled {
+				continue
+			}
 			if old, ok := seen[p.ID]; ok {
 				if old != p.Revision() {
 					return nil, nil, core.Err("VERSION_CONFLICT", "external provider ID has different KB bindings", 409)
@@ -493,6 +512,15 @@ func externalConfigsForKBs(ctx context.Context, resolve kbResolver, kbs []string
 	}
 	return out, byKB, nil
 }
+
+func checkExternal(ctx context.Context, resolve kbResolver, kbs []string) error {
+	ps, _, err := externalConfigsForKBs(ctx, resolve, kbs)
+	if err == nil && len(ps) == 0 {
+		return core.Err("CAPABILITY_UNAVAILABLE", "no external providers for selected KBs", 422)
+	}
+	return err
+}
+
 func searchScopedExternal(ctx context.Context, resolve kbResolver, q core.Request) ([]core.Item, error) {
 	obs := core.ObserverFromContext(ctx)
 	ps, byKB, e := externalConfigsForKBs(ctx, resolve, q.Kbs)
@@ -531,7 +559,7 @@ func searchScopedExternal(ctx context.Context, resolve kbResolver, q core.Reques
 		for _, kb := range q.Kbs {
 			qcfg := byKB[kb]
 			for _, p := range qcfg.External {
-				if items[i].External != nil && p.ID == items[i].External.Provider && p.Revision() == items[i].External.Revision {
+				if !p.Disabled && items[i].External != nil && p.ID == items[i].External.Provider && p.Revision() == items[i].External.Revision {
 					items[i].External.BindingKB = kb
 					kbCounts[kb]++
 					break
@@ -553,20 +581,28 @@ func searchScopedExternal(ctx context.Context, resolve kbResolver, q core.Reques
 	}
 	return items, nil
 }
-func readScopedExternal(ctx context.Context, st *store.Store, resolve kbResolver, r core.ExternalReference) (any, error) {
-	kbs, e := st.KBs(ctx)
-	if e != nil {
-		return nil, e
-	}
-	ids := []string{}
-	for _, k := range kbs {
-		ids = append(ids, k["id"].(string))
+func readScopedExternal(ctx context.Context, st *store.Store, resolve kbResolver, r core.ExternalReference, q core.Request) (core.Response, error) {
+	ids := q.Kbs
+	if r.BindingKB != "" {
+		if len(ids) > 0 && !core.Subset([]string{r.BindingKB}, ids) {
+			return core.Response{}, core.Err("PERMISSION_DENIED", "external reference outside the saved query scope", 403)
+		}
+		ids = []string{r.BindingKB}
+	} else if len(ids) == 0 {
+		// 仅未绑定知识库且没有查询范围的旧调用需要枚举。
+		kbs, err := st.KBs(ctx)
+		if err != nil {
+			return core.Response{}, err
+		}
+		for _, k := range kbs {
+			ids = append(ids, k["id"].(string))
+		}
 	}
 	ps, _, e := externalConfigsForKBs(ctx, resolve, ids)
 	if e != nil {
-		return nil, e
+		return core.Response{}, e
 	}
-	return (&adapters.External{Configs: ps}).ReadExternal(ctx, r)
+	return (&adapters.External{Configs: ps}).ReadExternalRange(ctx, r, q)
 }
 func Rematerialize(d core.Document) core.Document {
 	var n core.Document

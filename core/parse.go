@@ -336,13 +336,16 @@ var questionWords = strings.NewReplacer(
 	"哪个", " ", "哪里", " ", "为何", " ", "是否", " ", "能否", " ",
 	"可以", " ", "请问", " ", "的", " ", "了", " ", "吗", " ", "呢", " ", "吧", " ", "是", " ",
 )
-var queryWords = regexp.MustCompile(`[\pL\pN_]+`)
+
+// 英文停用词只匹配完整词元，保留 A-203、in-cluster 和 is.valid 等标识符。
+var queryWords = regexp.MustCompile(`[\pL\pN_][\pL\pN_.-]*`)
 var englishQuestionWords = regexp.MustCompile(`(?i)^(what|how|why|which|where|who|is|are|does|do|the|a|an|of|to|in|for)$`)
 
 // StripQuestion 剥离中英文问句词，供 Server 和 local 的问句召回共用。
 func StripQuestion(q string) string {
 	return queryWords.ReplaceAllStringFunc(questionWords.Replace(q), func(word string) string {
-		if englishQuestionWords.MatchString(word) {
+		// v1 稀疏索引保留句末点号，不能在共享的问句处理里重写其余词元。
+		if englishQuestionWords.MatchString(strings.TrimRight(word, ".")) {
 			return " "
 		}
 		return word
@@ -351,10 +354,14 @@ func StripQuestion(q string) string {
 
 // RelaxedDictionaryQuery 用于问句召回；保留词典分词，按原顺序取前 48 个不同词元。
 func RelaxedDictionaryQuery(q string, words []string) (string, error) {
-	terms := Unique(DictionaryTerms(StripQuestion(q), words, true))
+	terms := DictionaryTerms(StripQuestion(q), words, true)
 	if len(terms) == 0 {
-		terms = Unique(DictionaryTerms(q, words, true))
+		terms = DictionaryTerms(q, words, true)
 	}
+	for i := range terms {
+		terms[i] = strings.TrimRight(terms[i], ".")
+	}
+	terms = Unique(terms)
 	if len(terms) == 0 {
 		return "", Err("INVALID_ARGUMENT", "query needs 1..48 terms", 400)
 	}

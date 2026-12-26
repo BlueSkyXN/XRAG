@@ -472,3 +472,48 @@ func TestRequireCompleteDoomedBeforeRecallZeroModelAndExternalCalls(t *testing.T
 			srv.embedCalls.Load(), srv.rerankCalls.Load(), extCalls.Load())
 	}
 }
+
+func TestAskInvalidRoutesStopBeforeEmbeddingOrPeer(t *testing.T) {
+	s, _ := setup(t)
+	model := newCountedModelServers(t, false)
+	var peerCalls atomic.Int32
+	peer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		peerCalls.Add(1)
+		_ = json.NewEncoder(w).Encode(core.Response{Items: []core.Item{}})
+	}))
+	defer peer.Close()
+	ep := adapters.Endpoint{URL: model.embedURL, Model: "embed-sim", Dimension: 2, Revision: "r1"}
+	pubInKB(t, s, "demo", "a.md", "lookup", &ep, []float64{1, 0})
+	kbs := []string{"demo"}
+	b := build.Builder{Store: s, Config: adapters.Config{Embedding: &ep}}
+	e, err := b.EngineFor(ctx, kbs)
+	must(t, err)
+	q := core.Request{Kbs: kbs, Q: "lookup", External: boolP(true)}
+	check := func(route, want string) {
+		t.Helper()
+		res, err := e.Run(ctx, "+ask", q, "tester")
+		code(t, err, want)
+		if model.embedCalls.Load() != 0 || peerCalls.Load() != 0 {
+			t.Errorf("invalid %s sent %d embedding and %d peer requests", route, model.embedCalls.Load(), peerCalls.Load())
+		}
+		byKB, _ := core.ExtractKBExecutions(res.Strategy)
+		if got := findRoute(t, byKB["demo"], route); got.Status != core.ExecStatusFailed || got.Code != want {
+			t.Fatal(got)
+		}
+	}
+	check("external", "CAPABILITY_UNAVAILABLE")
+	b.Config.External = []adapters.ExternalConfig{{ID: "peer", URL: peer.URL, Kbs: kbs}}
+	e, err = b.EngineFor(ctx, kbs)
+	must(t, err)
+	q.Within = run(t, e, "files.tree", core.Request{SaveScope: "required"}).Handle
+	check("external", "FILTER_UNSUPPORTED")
+	q.Within, q.Rerank = "", boolP(true)
+	check("rerank", "CAPABILITY_UNAVAILABLE")
+	must(t, s.CreateKB(ctx, "other", "Other"))
+	_, err = s.SetKBSettings(ctx, "other", store.KBSettings{Providers: &adapters.Config{External: []adapters.ExternalConfig{{ID: "peer", URL: peer.URL + "/other", Kbs: kbs}}}}, 0)
+	must(t, err)
+	q.Kbs, q.Rerank = []string{"demo", "other"}, nil
+	e, err = b.EngineFor(ctx, q.Kbs)
+	must(t, err)
+	check("external", "VERSION_CONFLICT")
+}

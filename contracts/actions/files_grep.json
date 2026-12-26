@@ -67,7 +67,7 @@
       "maximum": 200000
     },
     "save_scope": {
-      "description": "auto（默认）：结果能完整保存时返回 handle；required：保存不下时报 HANDLE_TOO_LARGE；none：不保存。零命中时不返回 handle。",
+      "description": "auto（默认）仅在全部命中可用块表示且能完整保存时返回 handle。required 在匹配落到块外时报 CAPABILITY_UNAVAILABLE，超容量时报 HANDLE_TOO_LARGE。none 或零命中不返回 handle。",
       "type": "string",
       "enum": [
         "auto",
@@ -84,7 +84,7 @@
       "type": "boolean"
     },
     "pattern": {
-      "description": "RE2 正则表达式，最长 512 字节；在完整原文上匹配，可跨分块。",
+      "description": "RE2 正则表达式，最长 512 字节。整文件范围包含文件头，块范围仅匹配选中区间，可跨相邻块。",
       "type": "string",
       "minLength": 1,
       "maxLength": 512

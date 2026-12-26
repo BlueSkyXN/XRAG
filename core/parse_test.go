@@ -15,6 +15,8 @@ func TestRelaxedDictionaryQuery(t *testing.T) {
 		{"chinese stop words", "怎么样 怎么 怎样 如何 什么 哪些 哪个 哪里 为什么 为何 是否 能否 可以 请问 有没有 是不是 的 了 吗 呢 吧 是 E203", `"e203"`, nil},
 		{"english stop words", "WHAT how Why which where who is are does do the a an of to in for E203", `"e203"`, nil},
 		{"whole words", "WHAT theory format within E203 设备A", `"theory" OR "format" OR "within" OR "e203" OR "设备" OR "a"`, nil},
+		{"connected words", "What is A-203 in in-cluster for is.valid.", `"a-203" OR "in-cluster" OR "is.valid"`, nil},
+		{"terminal punctuation", "A-203... 是什么？ What.", `"a-203"`, nil},
 		{"deduplicate", "E203 E203 怎么 E203", `"e203"`, nil},
 		{"chinese fallback", "怎么", `"怎么"`, nil},
 		{"english fallback", "what is", `"what" OR "is"`, nil},
