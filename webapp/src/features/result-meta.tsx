@@ -17,6 +17,7 @@ const stageNames: Record<string, { label: string; route?: Stage['route']; unit?:
   graph_frontier: { label: '图前沿', route: 'gr' },
   external: { label: '外部检索' },
   fusion: { label: 'RRF 融合' },
+  exact_code_heading: { label: '编号标题优先' },
   rerank: { label: '重排' },
   per_file: { label: '每文件上限' },
   result: { label: '返回' }
@@ -36,16 +37,29 @@ export function kbExecutions(response: QueryResponse): KBExecution[] {
   return Object.values(raw as Record<string, KBExecution>).filter(v => v && typeof v === 'object' && typeof v.kb === 'string')
 }
 
+const backendNames: Record<string, string> = {
+  qdrant: 'Qdrant', pgvector_exact: 'pgvector', pgvector_stale_sqlite_exact: 'SQLite 补查',
+  sqlite_exact: 'SQLite', snapshot_exact: '内存快照'
+}
+
 export function pipelineStages(response: QueryResponse, semanticConfigured: boolean): Stage[] {
   const steps = response.trace ?? []
+  const semRoutes = kbExecutions(response).flatMap(ex => (ex.routes ?? []).filter(rt => rt.route === 'semantic').map(rt => ({ kb: ex.kb, rt })))
   const stages: Stage[] = steps.map(step => {
     const info = stageNames[step.stage] ?? { label: step.stage }
+    if (step.stage === 'semantic') {
+      const backends = semRoutes.filter(({ rt }) => rt.status === 'executed')
+        .flatMap(({ kb, rt }) => (rt.vector_backends ?? []).map(key => ({ kb, name: backendNames[key] ?? key })))
+      if (backends.length) {
+        const names = [...new Set(backends.map(b => b.name))].join(' / ')
+        const title = backends.map(b => b.kb + ' · ' + b.name).join('，')
+        return { label: '语义 · ' + names, value: step.count, route: info.route, title }
+      }
+    }
     return { label: info.label, value: step.count, unit: info.unit, route: info.route, title: step.note ? translateNote(step.note) ?? undefined : undefined }
   })
   // 组合检索在语义路线跳过或失败时不会产生 semantic 阶段；优先依据 strategy.by_kb 补一格明确状态，避免误以为未命中。
   if (response.action === '+ask' && !steps.some(s => s.stage === 'semantic')) {
-    const execs = kbExecutions(response)
-    const semRoutes = execs.flatMap(ex => (ex.routes ?? []).filter(rt => rt.route === 'semantic').map(rt => ({ kb: ex.kb, rt })))
     const at = steps.findIndex(s => s.stage === 'keyword')
     const insertAt = at >= 0 ? at + 1 : stages.length
     if (semRoutes.length > 0) {
@@ -216,6 +230,7 @@ export function emptyResultCopy(response: QueryResponse, hasScope: boolean, hasF
 }
 
 const consistencyLabels: Record<string, string> = {
+  upstream_live: '上游实时',
   file_view: '按文件版本',
   mixed_live: '混合实时',
   direct_live: '直连实时',
@@ -275,12 +290,15 @@ const actionRoute: Record<string, Route> = {
 }
 
 export function itemRoutes(item: Item, action: string): Route[] {
+  if (item.external || item.kind === 'external') return ['external']
   if (item.routes?.length) return item.routes
   const route = actionRoute[action]
   return route ? [route] : []
 }
 
 export const rankingLabels: Record<string, string> = {
+  upstream_rank: '上游排序',
+  rrf_exact_heading: '编号标题优先',
   rrf: 'rrf',
   bm25: 'bm25',
   reranker: '重排',

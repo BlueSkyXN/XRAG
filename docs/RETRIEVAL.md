@@ -26,7 +26,7 @@
 
 `+ask` 返回检索候选。传 `semantic=false` 可跳过本次查询向量生成。关系、重排和外部检索由各自的选项控制。只有在 `kb discover` 确认已配置 Embedding 后，才使用独立的 `search semantic`。实际采用的路线、候选数与回退原因见 `strategy`、`notes` 和 `trace`。
 
-组合检索会在生成查询向量前检查明确不可用的重排和外部服务、跨库同名外部服务的配置冲突，以及 `external=true` 与 `within` 的冲突。只想在原范围内继续检索时，请省略 `external`。
+组合检索会在生成查询向量前检查明确不可用的重排和外部服务、所选服务跨库同名的配置冲突，以及 `external=true` 与 `within` 的冲突。要同时查本地和指定服务，用 `--data '{"external":true,"external_providers":["wk"]}'`。只想在原范围内继续检索时，请省略这两个字段。详见[选择服务与回读](BACKENDS.md)。
 
 ## 查询选项
 
@@ -169,7 +169,7 @@ flowchart TB
     Page --> Result["结果、引用、范围、trace"]
 ```
 
-各路线分数通过排名融合，不能直接比较 BM25 与向量分数。外部 XRAG peer 是另一个需显式配置的实时来源；它的结果保留远端身份与绑定信息。
+各路线分数通过排名融合，不能直接比较 BM25 与向量分数。本地目录和 Server 的 `+ask` 对单个编号或简短查义问题（如 `E203 是什么错误`），在已有候选中优先展示末级标题恰好匹配该编号的段落。此时 `ranking=rrf_exact_heading`，原融合分数保留，请按返回次序展示。带有其他条件、图补充、外部查询或显式重排时沿用原排序。
 
 ## 阅读原文
 
@@ -187,7 +187,7 @@ Server 上的原文 `ref` 固定文件版本。普通更新后可继续读仍保
 
 字符区间按规范化文本的 Unicode 码点计算。列表条目带 `content_truncated=true` 时，用该条目的 `ref` 读原文。单条回读如有 `data.next_offset`，继续用同一 `ref` 并把它传给 `offset`，直到返回空值。
 
-外部 XRAG 的结果请在原连接上用单条 `ref` 回读。`offset`、`length` 和 `context_lines` 由原服务按对应版本处理。返回的 `data.ref` 仍可在本机续读，依赖原结果缓存和外部服务可用。
+外部结果请在原连接上用单条 `ref` 回读。`offset` 和 `length` 按字符计。XRAG peer 支持行上下文，WeKnora 分块和 GraphRAG 文本块请省略 `context_lines`。返回的 `data.ref` 仍可在本机续读，依赖原结果缓存和外部服务可用。
 
 `files.grep` 在整文件范围内读取完整原文，包括文件头。传入块范围时只扫描入选块，可跨相邻块匹配，跳过文件头等未分块内容，也不拼接有间隔的区段。
 

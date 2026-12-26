@@ -85,6 +85,7 @@ type Request struct {
 	Graph           *bool    `json:"graph,omitempty"`
 	Rerank          *bool    `json:"rerank,omitempty"`
 	External        *bool           `json:"external,omitempty"`
+	ExternalProviders []string      `json:"external_providers,omitempty"`
 	Semantic        *bool           `json:"semantic,omitempty"`
 	Schedule        *bool           `json:"schedule,omitempty"`
 	ScheduleBudget  *ScheduleBudget `json:"schedule_budget,omitempty"`
@@ -146,6 +147,8 @@ type RouteExecution struct {
 	Reason string `json:"reason,omitempty"`
 	Code   string `json:"code,omitempty"`
 	Count  *int   `json:"count,omitempty"`
+	// Distinct ranking paths used by successful semantic generations.
+	VectorBackends []string `json:"vector_backends,omitempty"`
 }
 
 // KBExecution summarizes observed capabilities and actual route outcomes for a
@@ -604,6 +607,7 @@ func ValueString(v any) string {
 type ExternalReference struct {
 	BindingKB   string `json:"binding_kb,omitempty"`
 	Provider    string `json:"provider"`
+	Kind        string `json:"kind,omitempty"`
 	Revision    string `json:"revision"`
 	UpstreamRef string `json:"upstream_ref"`
 	Origin      string `json:"origin,omitempty"`

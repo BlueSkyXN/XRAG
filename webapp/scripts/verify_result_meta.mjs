@@ -223,4 +223,20 @@ const noCandStages = meta.pipelineStages(semNoCand, true)
 assert.equal(noCandStages[1].label, '语义 · 跳过')
 assert.ok(noCandStages[1].title.includes('无候选'), noCandStages[1].title)
 
-console.log('ALL 9 webapp result-meta & rendered UI assertions PASSED')
+// 外部服务返回的关键词标签描述的是上游内部路线。
+assert.deepEqual(meta.itemRoutes({ kind: 'external', routes: ['keyword'] }, 'search.external'), ['external'])
+assert.deepEqual(meta.itemRoutes({ kind: 'chunk', routes: ['keyword', 'graph'] }, '+ask'), ['keyword', 'graph'])
+const remote = makeResponse({ action: 'search.external', strategy: { external: true }, trace: [{ stage: 'external', count: 2 }, { stage: 'result', count: 2 }] })
+assert.deepEqual(meta.pipelineStages(remote, false).map(stage => stage.label), ['外部检索', '返回'])
+
+const vectorResult = makeResponse({
+  action: 'search.semantic',
+  trace: [{ stage: 'semantic', count: 3 }],
+  strategy: { by_kb: { demo: { kb: 'demo', routes: [
+    { route: 'semantic', status: 'executed', vector_backends: ['pgvector_exact', 'pgvector_stale_sqlite_exact'] }
+  ] } } }
+})
+const [actual] = meta.pipelineStages(vectorResult, true)
+assert.equal(actual.label, '语义 · pgvector / SQLite 补查')
+assert.ok(actual.title.includes('demo · SQLite 补查'))
+console.log('ALL 11 webapp result-meta & rendered UI assertions PASSED')

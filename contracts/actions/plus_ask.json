@@ -105,6 +105,14 @@
       "description": "为 true 时同时查询知识库已登记的外部检索服务，默认关闭；不能与 within 同用。",
       "type": "boolean"
     },
+    "external_providers": {
+      "description": "仅在 external=true 时使用。指定 1 到 32 个不同服务 ID（见 kb_discover 的 data.by_kb），不指定则联查所选库中的全部启用服务。",
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 32,
+      "uniqueItems": true,
+      "items": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_-]*$" }
+    },
     "per_file": {
       "description": "每个文件最多保留几条，默认 3；需要同一文件的更多片段时调大。",
       "type": "integer",

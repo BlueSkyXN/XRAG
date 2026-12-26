@@ -1,6 +1,6 @@
 # XRAG
 
-XRAG 是一个可自托管的知识库和检索工具。它支持关键词、语义和关系检索，让人和 Agent 都能从结果回到具体文件和原文。你可以直接查本地 Markdown 和 TXT，也可以把团队手册按版本发布，再将核实过的内容整理成知识条目或 Wiki。
+XRAG 是面向人和 Agent 的自托管检索工具。可以直接查本地文件，接入已经建好的知识库，或为团队发布一份可按版本回读的轻量索引。查到线索后，沿引用核对原文，再决定要不要整理知识条目或 Wiki。
 
 [快速开始](#快速开始) · [接入项目文档](docs/PROJECT_DOCS.md) · [工作台图解](docs/PRODUCT_OPERATIONS.md#工作台检索) · [接入 Agent](docs/API_MCP.md#mcp-连接) · [文档中心](docs/README.md) · [下载 v0.12.3](https://github.com/BlueSkyXN/XRAG/releases/tag/v0.12.3)
 
@@ -12,7 +12,8 @@ XRAG 是一个可自托管的知识库和检索工具。它支持关键词、语
 |---|---|
 | 在提交前查自己的笔记或项目文档 | [直接搜索本地目录](#直接查本地目录)，无需启动服务或配置模型 |
 | 让团队查同一版手册 | [接入 Git 仓库](docs/PROJECT_DOCS.md#把已提交的项目文档建成知识库)，筛选文件、构建并核对提交版本 |
-| 资料已放在其他系统 | 接入 [S3 兼容存储](docs/LIFECYCLE_AND_SOURCES.md#s3-兼容来源)或 [WeKnora 解析文本](docs/LIFECYCLE_AND_SOURCES.md#weknora-解析文本来源) |
+| 已有知识库，想直接提问 | [选择外部检索服务](docs/BACKENDS.md)，可在没有本地文档的库中使用。WeKnora 原生检索和 Microsoft GraphRAG 参考服务需使用当前源码 |
+| 想把其他系统的资料保存为本地版本 | 添加 [S3 来源](docs/LIFECYCLE_AND_SOURCES.md#s3-兼容来源)或导入 [WeKnora 解析文本](docs/LIFECYCLE_AND_SOURCES.md#weknora-解析文本来源) |
 | 查设备通过哪个组件记录日志 | [查关系路径](docs/PRODUCT_OPERATIONS.md#核对设备到日志事件的路径)，逐条核对关系和出处 |
 | 让 Agent 找资料、统计和引用 | [按任务选择工具](docs/AGENT_WORKFLOWS.md)，通过 CLI、HTTP 或 MCP 取回证据 |
 | 把排查经验留给下一位读者 | [保存有依据的草稿](docs/PRODUCT_OPERATIONS.md#把排查步骤保存为草稿)，复核后发布，再用[同一组问题比较检索效果](docs/PRODUCT_OPERATIONS.md#用同一组问题比较检索效果) |
@@ -88,6 +89,8 @@ docker exec xrag cat /data/xrag/admin.key
 `search keyword` 适合查编号和统计，`+ask` 返回候选资料，`files read` 按路径读取当前发布版。要引用检索时看到的版本，保存结果里的 `ref` 并[按引用回读](docs/RETRIEVAL.md#阅读原文)。
 
 ## 选择接入方式
+
+手上只有文件，先用 `local`。需要多人查询、固定版本、权限或增量更新时再启动 Server。已有检索系统时，可以让 Server 只负责选服务、转发问题和回读依据。选择向量数据库、图数据库或外部检索服务前，参考[各自负责哪一步](docs/BACKENDS.md)。
 
 | 入口 | 读取什么 | 适用场景 |
 |---|---|---|

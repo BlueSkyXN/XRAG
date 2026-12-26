@@ -3,7 +3,9 @@ package build
 import (
 	"context"
 	"encoding/json"
+	"slices"
 	"sort"
+
 	"github.com/BlueSkyXN/XRAG/adapters"
 	"github.com/BlueSkyXN/XRAG/core"
 	"github.com/BlueSkyXN/XRAG/internal/store"
@@ -109,6 +111,18 @@ func failureReasonFromError(err error) string {
 
 func searchScopedSemantic(ctx context.Context, st *store.Store, resolve kbResolver, v core.View, q string) ([]core.Ranked, error) {
 	obs := core.ObserverFromContext(ctx)
+	// Resolve a binding only once for a given KB, including mixed-generation views.
+	resolved := map[string]KBQueryConfig{}
+	configFor := func(kb string) (KBQueryConfig, error) {
+		if c, ok := resolved[kb]; ok {
+			return c, nil
+		}
+		c, err := resolve(ctx, kb)
+		if err == nil {
+			resolved[kb] = c
+		}
+		return c, err
+	}
 	groups := map[string]core.View{}
 	cfgs := map[string]adapters.Config{}
 	collections := map[string]map[string]string{}
@@ -135,29 +149,33 @@ func searchScopedSemantic(ctx context.Context, st *store.Store, resolve kbResolv
 		for g, ch := range byGen {
 			hasVectors[d.KB] = true
 			key := d.KB + ":" + g
-			// 同一查询内，每个库的同一模型代际只读取一次配置。物理集合仍逐文件版核对。
 			cfg, found := cfgs[key]
 			if !found {
-				var e error
-				cfg, e = st.Generation(ctx, d.KB, g)
-				if e != nil {
-					qcfg, er := resolve(ctx, d.KB)
-					if er != nil {
-						if obs != nil {
-							obs.RecordRoute(d.KB, core.RouteExecution{Route: "semantic", Status: core.ExecStatusFailed, Reason: failureReasonFromError(er), Code: core.AsError(er).Code})
-						}
-						return nil, er
-					}
-					cfg = qcfg.AsAdapterConfig()
-				}
-				if cfg.Embedding == nil || cfg.Embedding.SemanticID() != g {
-					if e == nil {
-						e = core.Err("MODEL_MISMATCH", "stored embedding descriptor does not match the active generation", 409)
-					}
+				qcfg, err := configFor(d.KB)
+				if err != nil {
 					if obs != nil {
-						obs.RecordRoute(d.KB, core.RouteExecution{Route: "semantic", Status: core.ExecStatusFailed, Reason: failureReasonFromError(e), Code: core.AsError(e).Code})
+						obs.RecordRoute(d.KB, core.RouteExecution{Route: "semantic", Status: core.ExecStatusFailed, Reason: failureReasonFromError(err), Code: core.AsError(err).Code})
 					}
-					return nil, e
+					return nil, err
+				}
+				cfg, err = st.Generation(ctx, d.KB, g)
+				// Legacy indexes may lack a descriptor. Never replace a failed
+				// database read or corrupt descriptor with the current providers.
+				if err != nil && core.AsError(err).Code == "MODEL_MISMATCH" && qcfg.Embedding != nil && qcfg.Embedding.SemanticID() == g {
+					cfg, err = qcfg.AsAdapterConfig(), nil
+				}
+				if err == nil && (cfg.Embedding == nil || cfg.Embedding.SemanticID() != g) {
+					err = core.Err("MODEL_MISMATCH", "stored embedding descriptor does not match the active generation", 409)
+				}
+				if err != nil {
+					if obs != nil {
+						obs.RecordRoute(d.KB, core.RouteExecution{Route: "semantic", Status: core.ExecStatusFailed, Reason: failureReasonFromError(err), Code: core.AsError(err).Code})
+					}
+					return nil, err
+				}
+				if qcfg.PGVector != "" {
+					// Only the read route changes. Qdrant publishing and cleanup keep their bindings.
+					cfg.Qdrant = nil
 				}
 				cfgs[key] = cfg
 			}
@@ -196,7 +214,7 @@ func searchScopedSemantic(ctx context.Context, st *store.Store, resolve kbResolv
 			if hasVectors[kb] {
 				continue
 			}
-			qcfg, er := resolve(ctx, kb)
+			qcfg, er := configFor(kb)
 			if er == nil && !qcfg.HasEmbedding() {
 				obs.RecordRoute(kb, core.RouteExecution{Route: "semantic", Status: core.ExecStatusSkipped, Reason: "not_configured"})
 			} else if len(groups) == 0 {
@@ -222,53 +240,37 @@ func searchScopedSemantic(ctx context.Context, st *store.Store, resolve kbResolv
 	sort.Strings(keys)
 	out := []core.Ranked{}
 	kbCounts := map[string]int{}
-	kbDone := map[string]bool{}
+	backends := map[string][]string{}
 	for idx, key := range keys {
 		vv := groups[key]
 		kb := vv.Documents[0].KB
-		cfg := cfgs[key]
-		qcfg, e := resolve(ctx, kb)
-		if e != nil {
-			if obs != nil {
-				obs.RecordRoute(kb, core.RouteExecution{Route: "semantic", Status: core.ExecStatusFailed, Reason: failureReasonFromError(e), Code: core.AsError(e).Code})
-				recordRemainingSemanticSkipped(obs, groups, keys[idx+1:], kbDone)
-			}
-			return nil, e
-		}
+		qcfg := resolved[kb]
 		// The run context, if already metered (build/eval), is kept across individual subqueries.
 		callCtx := ctx
 		if !adapters.HasMeter(ctx) {
 			callCtx = qcfg.MeterContext(ctx, st, adapters.RequestID(ctx), "query")
 		}
-		var sem core.Semantic = &adapters.ExactSemantic{Embed: &adapters.Embedder{Config: *cfg.Embedding}}
-		if cfg.Qdrant != nil {
-			sem = &adapters.Qdrant{Endpoint: *cfg.Qdrant, Embed: &adapters.Embedder{Config: *cfg.Embedding}, Origin: v.Origin, Collections: collections[key]}
-		}
-		var rs []core.Ranked
-		if vv.Compact && cfg.Qdrant == nil {
-			vec, _, er := (&adapters.Embedder{Config: *cfg.Embedding}).Embed(callCtx, []string{q}, true)
-			if er != nil {
-				if obs != nil {
-					obs.RecordRoute(kb, core.RouteExecution{Route: "semantic", Status: core.ExecStatusFailed, Reason: failureReasonFromError(er), Code: core.AsError(er).Code})
-					recordRemainingSemanticSkipped(obs, groups, keys[idx+1:], kbDone)
-				}
-				return nil, er
-			}
-			rs, e = st.VectorTop(ctx, vv, vec[0], 200)
-		} else {
-			rs, e = sem.Search(callCtx, vv, q)
-		}
-		if e != nil {
+		rs, backend, err := searchSemanticGeneration(callCtx, st, vv, q, cfgs[key], qcfg.PGVector, collections[key])
+		if err != nil {
 			if obs != nil {
-				obs.RecordRoute(kb, core.RouteExecution{Route: "semantic", Status: core.ExecStatusFailed, Reason: failureReasonFromError(e), Code: core.AsError(e).Code})
-				recordRemainingSemanticSkipped(obs, groups, keys[idx+1:], kbDone)
+				obs.RecordRoute(kb, core.RouteExecution{Route: "semantic", Status: core.ExecStatusFailed, Reason: failureReasonFromError(err), Code: core.AsError(err).Code})
+				recordRemainingSemanticSkipped(obs, groups, keys[idx+1:])
 			}
-			return nil, e
+			return nil, err
 		}
-		kbCounts[kb] += len(rs)
-		kbDone[kb] = true
 		if obs != nil {
-			obs.RecordRoute(kb, core.RouteExecution{Route: "semantic", Status: core.ExecStatusExecuted, Count: core.IntPtr(kbCounts[kb])})
+			kbCounts[kb] += len(rs)
+			backends[kb] = core.Unique(append(backends[kb], backend))
+			sort.Strings(backends[kb])
+			rec := core.RouteExecution{Route: "semantic", Status: core.ExecStatusExecuted, Count: core.IntPtr(kbCounts[kb]), VectorBackends: backends[kb]}
+			if qcfg.PGVector != "" {
+				// Preserve the summary reason, including a fallback in any generation.
+				rec.Reason = "pgvector_exact"
+				if slices.Contains(backends[kb], "pgvector_stale_sqlite_exact") {
+					rec.Reason = "pgvector_stale_sqlite_exact"
+				}
+			}
+			obs.RecordRoute(kb, rec)
 		}
 		// Different embedding models have incomparable scores. Use rank contributions, not raw cosine addition.
 		for i, r := range rs {
@@ -283,13 +285,44 @@ func searchScopedSemantic(ctx context.Context, st *store.Store, resolve kbResolv
 	return out, nil
 }
 
-func recordRemainingSemanticSkipped(obs *core.ExecutionObserver, groups map[string]core.View, remainingKeys []string, kbDone map[string]bool) {
+// searchSemanticGeneration reports the path that actually scored the group.
+// Only an incomplete mirror may fall back, reusing the same query embedding.
+func searchSemanticGeneration(ctx context.Context, st *store.Store, v core.View, q string, cfg adapters.Config, service string, collections map[string]string) ([]core.Ranked, string, error) {
+	embed := &adapters.Embedder{Config: *cfg.Embedding}
+	if service == "" {
+		if cfg.Qdrant != nil {
+			backend := &adapters.Qdrant{Endpoint: *cfg.Qdrant, Embed: embed, Origin: v.Origin, Collections: collections}
+			rs, err := backend.Search(ctx, v, q)
+			return rs, "qdrant", err
+		}
+		if !v.Compact {
+			rs, err := (&adapters.ExactSemantic{Embed: embed}).Search(ctx, v, q)
+			return rs, "snapshot_exact", err
+		}
+	}
+	vec, _, err := embed.Embed(ctx, []string{q}, true)
+	if err != nil {
+		return nil, "", err
+	}
+	path := "sqlite_exact"
+	if service != "" {
+		rs, err := adapters.PGVectorTop(ctx, service, v.Documents[0].KB, cfg.Embedding.SemanticID(), v, vec[0])
+		if err == nil || core.AsError(err).Code != "PGVECTOR_STALE" {
+			return rs, "pgvector_exact", err
+		}
+		path = "pgvector_stale_sqlite_exact"
+	}
+	rs, err := st.VectorTop(ctx, v, vec[0], 200)
+	return rs, path, err
+}
+
+func recordRemainingSemanticSkipped(obs *core.ExecutionObserver, groups map[string]core.View, remainingKeys []string) {
 	if obs == nil {
 		return
 	}
 	for _, remKey := range remainingKeys {
 		remKB := groups[remKey].Documents[0].KB
-		if !kbDone[remKB] && !obs.HasRoute(remKB, "semantic") {
+		if !obs.HasRoute(remKB, "semantic") {
 			obs.RecordRoute(remKB, core.RouteExecution{Route: "semantic", Status: core.ExecStatusSkipped, Reason: "aborted_after_sibling_failure"})
 		}
 	}
@@ -454,8 +487,8 @@ func rankScopedRerank(ctx context.Context, st *store.Store, resolve kbResolver, 
 
 type assembledExternal struct{ Assembly *QueryAssembly }
 
-func (s assembledExternal) CheckExternal(ctx context.Context, kbs []string) error {
-	return checkExternal(ctx, s.Assembly.resolveKB, kbs)
+func (s assembledExternal) CheckExternalRequest(ctx context.Context, q core.Request) error {
+	return checkExternal(ctx, s.Assembly.resolveKB, q)
 }
 
 func (s assembledExternal) SearchExternal(ctx context.Context, q core.Request) ([]core.Item, error) {
@@ -471,8 +504,8 @@ func (s assembledExternal) ReadExternalRange(ctx context.Context, r core.Externa
 
 type scopedExternal struct{ Builder *Builder }
 
-func (s scopedExternal) CheckExternal(ctx context.Context, kbs []string) error {
-	return checkExternal(ctx, s.Builder.QueryAssembler().ResolveKB, kbs)
+func (s scopedExternal) CheckExternalRequest(ctx context.Context, q core.Request) error {
+	return checkExternal(ctx, s.Builder.QueryAssembler().ResolveKB, q)
 }
 
 func (s scopedExternal) SearchExternal(ctx context.Context, q core.Request) ([]core.Item, error) {
@@ -486,44 +519,53 @@ func (s scopedExternal) ReadExternalRange(ctx context.Context, r core.ExternalRe
 	return readScopedExternal(ctx, s.Builder.Store, s.Builder.QueryAssembler().ResolveKB, r, q)
 }
 
-func externalConfigsForKBs(ctx context.Context, resolve kbResolver, kbs []string) ([]adapters.ExternalConfig, map[string]KBQueryConfig, error) {
+func externalConfigsForKBs(ctx context.Context, resolve kbResolver, kbs, selected []string) ([]adapters.ExternalConfig, map[string]KBQueryConfig, error) {
 	out := []adapters.ExternalConfig{}
 	byKB := make(map[string]KBQueryConfig, len(kbs))
-	seen := map[string]string{}
+	seen := map[string]adapters.ExternalConfig{}
 	for _, kb := range kbs {
 		qcfg, e := resolve(ctx, kb)
 		if e != nil {
 			return nil, nil, e
 		}
-		byKB[kb] = qcfg
-		for _, p := range qcfg.External {
-			if p.Disabled {
+		providers := qcfg.External
+		qcfg.External = nil
+		for _, p := range providers {
+			if p.Disabled || (selected != nil && !slices.Contains(selected, p.ID)) {
 				continue
 			}
+			qcfg.External = append(qcfg.External, p)
 			if old, ok := seen[p.ID]; ok {
-				if old != p.Revision() {
+				// 旧 XRAG 引用的版本号不包含凭据。联查时仍要区分不同的上游身份。
+				if old.Key != p.Key || old.Revision() != p.Revision() {
 					return nil, nil, core.Err("VERSION_CONFLICT", "external provider ID has different KB bindings", 409)
 				}
 				continue
 			}
-			seen[p.ID] = p.Revision()
+			seen[p.ID] = p
 			out = append(out, p)
+		}
+		byKB[kb] = qcfg
+	}
+	for _, id := range selected {
+		if _, exists := seen[id]; !exists {
+			return nil, nil, core.Err("CAPABILITY_UNAVAILABLE", "external provider unavailable for selected KBs; check kb.discover", 422)
 		}
 	}
 	return out, byKB, nil
 }
 
-func checkExternal(ctx context.Context, resolve kbResolver, kbs []string) error {
-	ps, _, err := externalConfigsForKBs(ctx, resolve, kbs)
-	if err == nil && len(ps) == 0 {
-		return core.Err("CAPABILITY_UNAVAILABLE", "no external providers for selected KBs", 422)
+func checkExternal(ctx context.Context, resolve kbResolver, q core.Request) error {
+	ps, _, err := externalConfigsForKBs(ctx, resolve, q.Kbs, q.ExternalProviders)
+	if err != nil {
+		return err
 	}
-	return err
+	return (&adapters.External{Configs: ps}).CheckExternalRequest(ctx, q)
 }
 
 func searchScopedExternal(ctx context.Context, resolve kbResolver, q core.Request) ([]core.Item, error) {
 	obs := core.ObserverFromContext(ctx)
-	ps, byKB, e := externalConfigsForKBs(ctx, resolve, q.Kbs)
+	ps, byKB, e := externalConfigsForKBs(ctx, resolve, q.Kbs, q.ExternalProviders)
 	if e != nil {
 		if obs != nil {
 			for _, kb := range core.Unique(q.Kbs) {
@@ -598,7 +640,7 @@ func readScopedExternal(ctx context.Context, st *store.Store, resolve kbResolver
 			ids = append(ids, k["id"].(string))
 		}
 	}
-	ps, _, e := externalConfigsForKBs(ctx, resolve, ids)
+	ps, _, e := externalConfigsForKBs(ctx, resolve, ids, nil)
 	if e != nil {
 		return core.Response{}, e
 	}

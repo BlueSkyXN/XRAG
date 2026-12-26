@@ -127,6 +127,9 @@ func TestB2Step2QueryAssemblyDecoupledFromBuildPlugins(t *testing.T) {
 	if !strings.Contains(cfgErr, "parser plugin not found") {
 		t.Fatalf("/v1/system must still report missing parser plugin in by_kb.demo.configuration_error, got %+v", demoDiag)
 	}
+	if demoDiag["embedding"] != true || demoDiag["rerank"] != true {
+		t.Fatalf("build diagnostics hid working query capabilities: %+v", demoDiag)
+	}
 
 	if _, err := b.Capabilities(ctx, "demo"); err == nil || core.AsError(err).Code != "CAPABILITY_UNAVAILABLE" {
 		t.Fatalf("Builder.Capabilities must report CAPABILITY_UNAVAILABLE, got %v", err)

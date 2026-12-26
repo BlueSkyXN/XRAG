@@ -445,6 +445,7 @@ func (e *Engine) Run(ctx context.Context, action string, q Request, owner string
 			}
 			items = appendRanks(rs, e.Semantic.Label())
 			recordMissingPerKBCounts(obs, q.Kbs, "semantic", countItemsByKB(items))
+			trace = append(trace, Step{Stage: "semantic", Count: len(items), IDs: itemIDs(items, 30), Status: ExecStatusExecuted})
 			resp.Strategy["semantic"] = true
 			complete = false
 			resp.Coverage.Approximate = true
@@ -613,6 +614,11 @@ func (e *Engine) Run(ctx context.Context, action string, q Request, owner string
 					items = Fuse(routes)
 				}
 				trace = append(trace, Step{Stage: "fusion", Count: len(items), IDs: itemIDs(items, 30), Status: ExecStatusExecuted})
+				if (e.Mode == "local" || e.Mode == "server") && !plan.Rerank.Enabled && !plan.Graph.Enabled && !plan.External.Enabled {
+					if n := preferCodeHeadings(q.Q, items, chunks); n > 0 {
+						trace = append(trace, Step{Stage: "exact_code_heading", Count: n, IDs: itemIDs(items[:n], 30), Status: ExecStatusExecuted})
+					}
+				}
 				if plan.Rerank.Enabled {
 					if view.Compact {
 						if plan.RerankWindow > 0 && len(items) > plan.RerankWindow {
@@ -760,6 +766,7 @@ func (e *Engine) Run(ctx context.Context, action string, q Request, owner string
 			return resp, er
 		}
 		recordMissingPerKBCounts(obs, q.Kbs, "external", countItemsByKB(items))
+		trace = append(trace, Step{Stage: "external", Count: len(items), Status: ExecStatusExecuted})
 		unit = "external_results"
 		complete = false
 		resp.Coverage.Consistency = "upstream_live"

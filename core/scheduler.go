@@ -1494,13 +1494,13 @@ func mergeCodeVariantItems(baseline, variantItems []Item, exactMatchedKeys map[s
 	// 按最终顺序分配文件名额和字符预算。跳过的块既不计费，也不写入目标引用。
 	merged := make([]Item, 0, len(baseline)+len(variantItems))
 	seen := map[string]bool{}
-	counts := map[string]int{}
+	counts := map[resultFile]int{}
 	added, promoted, extraChars := 0, 0, 0
 	budgetClipped := false
 	var targetRefs []string
 	push := func(it Item) {
 		k := itemKey(it)
-		file := it.KB + ":" + it.Path
+		file := fileForLimit(it)
 		if len(merged) >= capacity || seen[k] || (perFile > 0 && counts[file] >= perFile) {
 			return
 		}

@@ -88,7 +88,7 @@ def main(browser):
             ck('jobs can be filtered by knowledge base and kind', len(op('/v1/jobs?kb=demo&kind=build')['items']) >= 1 and op('/v1/jobs?kind=wiki')['items'] == [])
 
             if browser:
-                browser_checks(base, key, op)
+                browser_checks(base, key, op, data)
         finally:
             server.terminate()
             try:
@@ -99,7 +99,7 @@ def main(browser):
     (CHECKS / 'smoke.json').write_text(json.dumps({'passed': len(rows), 'checks': rows, 'scope': 'fresh real XRAG process, demo documents, no models'}, ensure_ascii=False, indent=2))
 
 
-def browser_checks(base, key, op):
+def browser_checks(base, key, op, data):
     sys.dont_write_bytecode = True
     sys.path.insert(0, str(ROOT / 'scripts'))
     from workbench_browser import go, login_with_key, logout, open_workbench
@@ -359,14 +359,53 @@ def browser_checks(base, key, op):
             p.wait_for_timeout(600)
             ck(f'{path} fits a 390px viewport', p.evaluate('document.documentElement.scrollWidth <= innerWidth'), None, 'browser')
         p.screenshot(path=str(CHECKS / 'mobile.png'))
+        # 通过真实表单保存两个不同协议的连接，再加载后改动一项，核对另一项仍是原数组成员。
+        go(p, origin, '/settings/providers')
+        add = p.get_by_role('button', name='添加服务', exact=True)
+        add.click()
+        wk = p.get_by_role('group', name='外部服务 1')
+        wk.get_by_label('服务类型').select_option('weknora')
+        wk.get_by_label('服务 ID').fill('wk')
+        wk.get_by_label('服务根地址').fill('https://weknora.example')
+        wk.get_by_label('上游知识库 ID').fill('wk-demo')
+        wk.get_by_label('凭据引用').fill('env:WEKNORA_TEST_KEY')
+        wk.get_by_label('认证方式').select_option('Authorization')
+        ck('external service form fits the mobile viewport', p.evaluate('document.documentElement.scrollWidth <= innerWidth'), None, 'browser')
         p.set_viewport_size({'width': 1440, 'height': 1050})
+        add.click()
+        gr = p.get_by_role('group', name='外部服务 2')
+        gr.get_by_label('服务类型').select_option('graphrag')
+        gr.get_by_label('服务 ID').fill('graph')
+        gr.get_by_label('服务根地址').fill('http://127.0.0.1:8791')
+        gr.get_by_label('上游知识库 ID').fill('reviews')
+        gr.get_by_label('凭据引用').fill('env:GRAPHRAG_TEST_KEY')
+        save = p.get_by_role('button', name='保存配置', exact=True)
+        def save_connections():
+            with p.expect_response(lambda r: r.url.endswith('/v1/settings/providers') and r.request.method == 'PUT') as saved:
+                save.click()
+            assert saved.value.status == 200
+            return op('/v1/settings/providers')['config']['external']
+        original = save_connections()
+        ck('admin can register WeKnora and GraphRAG without contacting them', [x['kind'] for x in original] == ['weknora', 'graphrag'] and original[0]['auth_header'] == 'Authorization', None, 'browser')
+        p.reload()
+        gr.get_by_label('启用此服务').uncheck()
+        revised = save_connections()
+        ck('editing an external connection preserves the other binding', revised == [original[0], {**original[1], 'disabled': True}], None, 'browser')
 
         logout(p)
         ck('logout returns to the login form', p.locator('#key-form').is_visible(), None, 'browser')
 
         # Reader：导航只显示查找与系统页面；直接访问维护页面得到角色说明
         op('/v1/kbs', {'id': 'copy-empty', 'name': '文案回归空库'})
-        reader = op('/v1/keys', {'name': 'smoke reader', 'role': 'reader', 'kbs': ['demo', 'copy-empty'], 'expires_at': 0})['key']
+        # 临时库只绑定已发布的 demo。用服务自己的 HTTP 接口验证不构建也能查上游。
+        op('/v1/kbs', {'id': 'peer-only', 'name': '外部手册'})
+        peer_key = data / 'peer-reader.key'
+        peer_key.touch(mode=0o600)
+        peer_key.write_text(op('/v1/keys', {'name': 'upstream', 'role': 'reader', 'kbs': ['demo'], 'expires_at': 0})['key'])
+        peer = {'id': 'manual-search', 'url': base, 'key': 'file:' + str(peer_key), 'kbs': ['demo']}
+        op('/v1/kbs/peer-only/settings', {'expected_revision': 0, 'settings': {
+            'parser_plugin': 'not-installed', 'providers': {'external': [peer, {**peer, 'id': 'manual-extra'}]}}}, 'PUT')
+        reader = op('/v1/keys', {'name': 'smoke reader', 'role': 'reader', 'kbs': ['demo', 'copy-empty', 'peer-only'], 'expires_at': 0})['key']
         login_with_key(p, reader)
         nav = p.get_by_role('navigation', name='工作台').first
         ck('reader navigation hides maintainer pages', nav.get_by_role('link', name='评测').count() == 0 and nav.get_by_role('link', name='知识与 Wiki').count() == 0 and nav.get_by_role('link', name='检索').count() == 1, None, 'browser')
@@ -384,6 +423,38 @@ def browser_checks(base, key, op):
         go(p, origin, '/search')
         p.get_by_text('请联系知识库维护者添加资料。', exact=True).wait_for(timeout=10000)
         ck('read-only empty libraries avoid management actions', p.get_by_role('button', name='去资料与来源', exact=True).count() == 0, None, 'browser')
+        p.get_by_role('button', name='切换知识库', exact=True).click()
+        p.get_by_role('menuitem', name='peer-only', exact=False).click()
+        switch = p.get_by_role('button', name='查询外部服务', exact=True)
+        switch.wait_for(timeout=10000)
+        box = p.get_by_label('查询', exact=True)
+        box.fill('E203')
+        with p.expect_response(lambda r: r.url.endswith('/v1/ask')) as local:
+            box.press('Enter')
+        ck('default ask keeps an external-only library local', local.value.json()['returned'] == 0 and not local.value.request.post_data_json.get('external'), None, 'browser')
+        switch.click()
+        ck('external selection keeps query text and waits for submit', box.input_value() == 'E203' and not p.locator('[data-row]').count(), None, 'browser')
+        p.get_by_role('combobox', name='选择外部服务').select_option('manual-search')
+        with p.expect_response(lambda r: r.url.endswith('/v1/search/external')) as selected:
+            box.press('Enter')
+        ck('external search targets only the selected service', selected.value.request.post_data_json.get('external_providers') == ['manual-search'], None, 'browser')
+        results.get_by_text('manual-search', exact=True).first.wait_for(timeout=10000)
+        inspector.get_by_text('引用 L8–10').wait_for(timeout=10000)
+        ck('external-only library reads original text despite a missing build plugin', 'E203 表示日志写入队列已满' in inspector.inner_text() and results.get_by_text('外部', exact=True).count() > 0, None, 'browser')
+        box.fill('COPY_REVIEW_NO_MATCH')
+        box.press('Enter')
+        results.get_by_text('本次未找到候选结果', exact=True).wait_for(timeout=10000)
+        ck('zero remote hits do not suggest a local build', not results.get_by_text('联系知识库维护者').count(), None, 'browser')
+        go(p, origin, '/search')
+        p.get_by_role('button', name='同时查外部', exact=True).click()
+        box.fill('E203')
+        with p.expect_response(lambda r: r.url.endswith('/v1/ask')) as combined:
+            box.press('Enter')
+        ck('explicit combined search invokes the configured peer', combined.value.request.post_data_json.get('external') is True and combined.value.json()['returned'] > 0, None, 'browser')
+        p.get_by_role('button', name='切换知识库', exact=True).click()
+        p.get_by_role('menuitem', name='copy-empty', exact=False).click()
+        p.get_by_text('请联系知识库维护者添加资料。', exact=True).wait_for(timeout=10000)
+        ck('switching libraries clears previous external results', not p.locator('[data-row]').count() and not p.get_by_role('button', name='同时查外部', exact=True).count(), None, 'browser')
         go(p, origin, '/overview')
         p.get_by_role('heading', name='常用操作', exact=True).wait_for(timeout=10000)
         ck('overview shortcuts follow the reader role', p.get_by_text('构建资料', exact=True).count() == 0 and p.get_by_text('处理反馈', exact=True).count() == 0 and p.get_by_text('查看检索能力', exact=True).is_visible(), None, 'browser')

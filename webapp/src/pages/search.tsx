@@ -1,6 +1,6 @@
 import { KeyboardEvent, SyntheticEvent, useEffect, useMemo, useRef, useState } from 'react'
 import { BookmarkPlus, ChevronDown, ChevronLeft, ChevronRight, Filter, X } from 'lucide-react'
-import { api, ApiError, Item, QueryResponse } from '../lib/api'
+import { api, ApiError, Item, KBDiscovery, QueryResponse } from '../lib/api'
 import { errorText, useData, useRun } from '../lib/feedback'
 import { invocation } from '../lib/invocation'
 import { useMediaQuery } from '../lib/media'
@@ -12,7 +12,7 @@ import { Button } from '../components/button'
 import { Chip } from '../components/chip'
 import { CodeBlock, JsonBlock } from '../components/code'
 import { Dialog, DialogBody, DialogContent, DialogFooter, DialogTitle } from '../components/dialog'
-import { Field, Input } from '../components/input'
+import { Field, Input, Select } from '../components/input'
 import { Marked, queryTerms } from '../components/marked'
 import { Menu, MenuContent, MenuItem, MenuLabel, MenuTrigger } from '../components/menu'
 import { Page } from '../components/page'
@@ -31,13 +31,14 @@ const actionLabels: Record<SearchAction, { label: string; hint: string }> = {
   'search.keyword': { label: '关键词', hint: '按编号或关键词查找，可统计文件数' },
   'search.semantic': { label: '语义', hint: '按语义相似度返回候选结果' },
   'files.grep': { label: '原文正则', hint: '在已发布原文里逐行匹配正则' },
-  'search.external': { label: '外部服务', hint: '调用已登记的外部 XRAG 检索' }
+  'search.external': { label: '外部服务', hint: '只查询本库已登记的外部服务' }
 }
 
 type Filters = Record<string, string>
 type Submitted = { action: SearchAction; body: Record<string, unknown>; text: string }
 
 const examples = ['E203', '日志丢失', '组件B', '分页样本记录']
+const serviceNames: Record<string, string> = { xrag: 'XRAG', weknora: 'WeKnora', graphrag: 'GraphRAG' }
 
 function FilterDialog({ open, onOpenChange, fields, value, onApply }: { open: boolean; onOpenChange: (v: boolean) => void; fields: string[]; value: Filters; onApply: (f: Filters) => void }) {
   const [draft, setDraft] = useState<Filters>(value)
@@ -134,7 +135,13 @@ function ResultRow({
           {routes.map(route => (
             <RouteTag key={route} route={route} />
           ))}
-          {item.kind !== 'chunk' && <Badge>{item.kind}</Badge>}
+          {item.external?.provider && <span className="max-w-48 truncate">{item.external.provider}</span>}
+          {item.kind === 'external' && (item.fields?.evidence_kind === 'generated' || (item.external?.kind === 'weknora' && item.fields?.chunk_type === 'summary')) && <Badge tone="warn">模型综述</Badge>}
+          {item.kind === 'external' && item.fields?.evidence_kind === 'text_unit' && <Badge>候选原文</Badge>}
+          {item.external?.kind === 'weknora' && typeof item.fields?.chunk_type === 'string' && item.fields.chunk_type !== 'summary' && (
+            <Badge>{item.fields.chunk_type === 'text' ? '文本分块' : item.fields.chunk_type}</Badge>
+          )}
+          {item.kind !== 'chunk' && item.kind !== 'external' && <Badge>{item.kind}</Badge>}
         </span>
         {view.snippet && (
           <p className="col-span-2 line-clamp-2 text-[13px] leading-relaxed text-fg-soft">
@@ -159,6 +166,13 @@ function ResultRow({
 }
 
 export default function SearchPage() {
+  const { kb } = useSession()
+  const [text, setText] = useState(() => new URLSearchParams(window.location.search).get('q') ?? '')
+  // 保留问题以便同题对照，切换库后不沿用外部联查选择和迟到的旧响应。
+  return <SearchWorkspace key={kb} text={text} setText={setText} />
+}
+
+function SearchWorkspace({ text, setText }: { text: string; setText: (value: string) => void }) {
   const session = useSession()
   const { kb, caps, actions, scope, setScope, may, profile, addCite, cites } = session
   const location = useLocation()
@@ -167,9 +181,10 @@ export default function SearchPage() {
 
   const initialAction = (location.search.get('action') as SearchAction) || '+ask'
   const [action, setAction] = useState<SearchAction>(initialAction in actionLabels ? initialAction : '+ask')
-  const [text, setText] = useState(location.search.get('q') ?? '')
   const [graph, setGraph] = useState(false)
   const [rerank, setRerank] = useState(false)
+  const [includeExternal, setIncludeExternal] = useState(false)
+  const [provider, setProvider] = useState('')
   const [countFiles, setCountFiles] = useState(false)
   const [trace, setTrace] = useState(true)
   const [limit, setLimit] = useState(10)
@@ -189,6 +204,9 @@ export default function SearchPage() {
 
   const discover = useData(() => api.discover(kb), [kb])
   const fields: string[] = discover.data?.data?.fields ?? []
+  const catalog: KBDiscovery | undefined = discover.data?.data?.by_kb?.[kb]
+  const providers = catalog?.external_providers ?? []
+  const targets = provider ? providers.filter(p => p.id === provider) : providers
 
   const response = pages[pages.length - 1]
   const offset = pages.slice(0, -1).reduce((n, p) => n + p.returned, 0)
@@ -197,13 +215,6 @@ export default function SearchPage() {
   const terms = useMemo(() => (submitted && submitted.action !== 'files.grep' ? queryTerms(submitted.text) : []), [submitted])
   const spec = actions.find(a => a.action === action)
   const submittedSpec = submitted ? actions.find(a => a.action === submitted.action) : undefined
-
-  // 切换知识库后旧结果和范围都失效
-  useEffect(() => {
-    setPages([])
-    setSubmitted(null)
-    setError('')
-  }, [kb])
 
   useEffect(() => {
     const a = location.search.get('action') as SearchAction | null
@@ -223,9 +234,18 @@ export default function SearchPage() {
     return () => window.removeEventListener('keydown', onKey)
   }, [])
 
+  const externalConfigured = discover.data?.data?.external ?? caps.external
+  const queriesExternal = action === 'search.external' || (action === '+ask' && includeExternal)
   const unavailable = (a: SearchAction) => {
     if (a === 'search.semantic' && !caps.embedding) return '未配置向量模型'
-    if (a === 'search.external' && !caps.external) return '未登记外部检索服务'
+    if (a === 'search.external' || (a === '+ask' && includeExternal)) {
+      if (!externalConfigured) return '未登记外部检索服务'
+      if (discover.loading || discover.error) return '请先确认外部服务配置'
+      if (provider && !targets.length) return '当前服务不可用，请重新选择'
+      if (targets.length > 32) return '外部服务超过 32 个，请指定要查询的服务'
+      if (scope) return '外部服务无法使用本库范围，请先清除范围或只查本库'
+      if (Object.keys(filters).length && targets.some(p => p.kind !== 'xrag')) return '所选服务不支持字段筛选，请清除筛选或更换服务'
+    }
     return undefined
   }
 
@@ -237,6 +257,8 @@ export default function SearchPage() {
     if (scope) body.within = scope.handle
     if (action === 'search.keyword' && countFiles) body.count_by = 'files'
     if (action === '+ask' && graph) body.graph = true
+    if (action === '+ask' && includeExternal) body.external = true
+    if (queriesExternal && targets.length) body.external_providers = targets.map(p => p.id)
     if (action === '+ask' && rerank) body.rerank = true
     const f = Object.entries(filters)
     if (f.length) {
@@ -252,7 +274,7 @@ export default function SearchPage() {
   const preview = spec ? invocation(spec, buildBody(text || '…'), profile).cli : ''
 
   async function search(q = text) {
-    if (!q.trim() || !spec) return
+    if (!q.trim() || !spec || busy || unavailable(action)) return
     const body = buildBody(q)
     setBusy(true)
     setError('')
@@ -292,7 +314,7 @@ export default function SearchPage() {
   }
 
   function cite(item: Item) {
-    if (!item.ref) return
+    if (!item.ref || item.kind === 'external') return
     const v = itemView(item)
     addCite({ ref: item.ref, kb, label: `${item.path ?? v.title}${item.line_start ? `:${lineRange(item.line_start, item.line_end)}` : ''}` })
   }
@@ -306,7 +328,7 @@ export default function SearchPage() {
       listRef.current?.querySelector<HTMLElement>(`[data-row="${next}"]`)?.focus()
     } else if (event.key === 'Enter' && !desktop) {
       setSheetOpen(true)
-    } else if ((event.key === 'f' || event.key === 'F') && current?.ref && may('contributor')) {
+    } else if ((event.key === 'f' || event.key === 'F') && current?.ref && current.kind !== 'external' && may('contributor')) {
       setFeedbackItem(current)
     } else if ((event.key === 'd' || event.key === 'D') && current?.ref && may('contributor')) {
       cite(current)
@@ -314,12 +336,30 @@ export default function SearchPage() {
   }
 
   const calls = submitted && submittedSpec ? invocation(submittedSpec, submitted.body, profile) : null
-  const readTarget = current?.ref
-    ? { ref: current.ref, kb, path: current.path, title: itemView(current).title + (itemView(current).section ? ` › ${itemView(current).section}` : ''), lineStart: current.line_start, lineEnd: current.line_end }
+  const selectedView = current && itemView(current)
+  const readTarget = current?.ref && selectedView
+    ? {
+        ref: current.ref,
+        kb,
+        path: current.path,
+        title: selectedView.title + (selectedView.section ? ` › ${selectedView.section}` : ''),
+        lineStart: current.line_start,
+        lineEnd: current.line_end,
+        external: current.kind === 'external',
+        chunkOnly: current.external?.kind === 'weknora' || current.external?.kind === 'graphrag',
+        generated: current.kind === 'external' && (current.fields?.evidence_kind === 'generated' || (current.external?.kind === 'weknora' && current.fields?.chunk_type === 'summary'))
+      }
     : null
   const disc = discover.data?.data
-  const emptyKb = disc !== undefined && disc.documents === 0
-  const emptyCopy = response ? emptyResultCopy(response, Boolean(scope), Object.keys(filters).length > 0) : null
+  const emptyKb = disc?.documents === 0 && !scope
+  const disabledReason = unavailable(action)
+  const emptyLibrary = (
+    <EmptyKb kb={kb} external={externalConfigured} onSelectExternal={queriesExternal || scope ? undefined : () => {
+      setAction('search.external')
+      inputRef.current?.focus()
+    }} />
+  )
+  const emptyCopy = response ? emptyResultCopy(response, Boolean(submitted?.body.within), Boolean(submitted?.body.filters)) : null
   const notes = response?.notes.map(translateNote).filter((note): note is string => note !== null) ?? []
   const candidateHandle = response ? isCandidateHandle(response) : false
   const cachedMembers = typeof response?.strategy?.cached_members === 'number' ? response.strategy.cached_members : null
@@ -366,7 +406,7 @@ export default function SearchPage() {
             spellCheck={false}
             className="min-w-0 flex-1 bg-transparent text-fg outline-none placeholder:text-faint"
           />
-          <Button type="submit" variant="primary" size="lg" disabled={busy || !text.trim() || Boolean(unavailable(action))}>
+          <Button type="submit" variant="primary" size="lg" disabled={busy || !text.trim() || Boolean(disabledReason)}>
             {busy ? '检索中…' : '检索'}
             {!busy && <Kbd className="border-bg/20 bg-bg/10 text-bg/70">↵</Kbd>}
           </Button>
@@ -395,7 +435,18 @@ export default function SearchPage() {
           <Chip onClick={() => setLimit(l => (l === 10 ? 20 : l === 20 ? 5 : 10))} title="每页条数，点击切换 5 / 10 / 20">
             <code>--limit</code> {limit}
           </Chip>
-          {action !== 'files.grep' && action !== 'search.external' && (
+          {action === '+ask' && (externalConfigured || includeExternal) && (
+            <Chip pressed={includeExternal} disabled={Boolean(scope) && !includeExternal} onClick={() => setIncludeExternal(v => !v)} title={scope ? '外部服务无法使用本库范围' : '同时向已登记的外部服务发送问题'}>
+              同时查外部
+            </Chip>
+          )}
+          {queriesExternal && providers.length > 1 && (
+            <Select aria-label="选择外部服务" className="h-[26px] w-auto max-w-full text-xs" value={provider} onChange={e => setProvider(e.target.value)}>
+              <option value="">全部已登记服务（{providers.length}）</option>
+              {providers.map(p => <option key={p.id} value={p.id}>{serviceNames[p.kind] ?? p.kind} · {p.id}</option>)}
+            </Select>
+          )}
+          {((action !== 'files.grep' && action !== 'search.external') || Object.keys(filters).length > 0) && (
             <Chip pressed={Object.keys(filters).length > 0} onClick={() => setFilterOpen(true)}>
               <Filter className="h-3 w-3" />
               字段{Object.keys(filters).length ? ` ${Object.entries(filters).map(([k, v]) => `${k}=${v}`).join(' ')}` : ''}
@@ -414,7 +465,10 @@ export default function SearchPage() {
         </div>
 
         <div className="flex flex-wrap items-center gap-x-4 gap-y-1 border-t px-3.5 py-1.5 text-xs text-faint">
-          {disc ? (
+          {disabledReason ? <span className="text-warn">{disabledReason}</span> : queriesExternal && (
+            <span className="break-all text-dim">提交后将问题{Object.keys(filters).length ? '及筛选条件' : ''}发送到 {targets.map(p => p.id).join('、') || '已登记的外部服务'}</span>
+          )}
+          {action !== 'search.external' && (disc ? (
             <>
               <span>
                 <b className="font-medium text-dim">{kb}</b> {disc.documents} 个文件 · {disc.chunks} 块
@@ -432,7 +486,7 @@ export default function SearchPage() {
             </>
           ) : (
             <span>{discover.error || '读取知识库能力…'}</span>
-          )}
+          ))}
           <span className="ml-auto hidden max-w-[50%] truncate font-mono lg:inline" title={preview}>
             {preview}
           </span>
@@ -511,7 +565,7 @@ export default function SearchPage() {
               )
             }
           />
-          {!response && !busy && emptyKb && <EmptyKb kb={kb} />}
+          {!response && !busy && !error && emptyKb && emptyLibrary}
           {!response && !busy && !emptyKb && (
             <Empty mark title="从一个编号、术语或问题开始" action={
                 kb === 'demo'
@@ -533,7 +587,8 @@ export default function SearchPage() {
               每条结果带文件路径、行号和版本。按 <Kbd>/</Kbd> 回到检索框，<Kbd>⌘K</Kbd> 查看全部动作。
             </Empty>
           )}
-          {response && items.length === 0 && (emptyKb ? <EmptyKb kb={kb} /> : <Empty title={emptyCopy?.title ?? '未找到匹配结果'}>{emptyCopy?.detail}</Empty>)}
+          {response && items.length === 0 && (emptyKb && !response.coverage.execution_partial && !response.strategy.external && submitted?.action !== 'search.external'
+            ? emptyLibrary : <Empty title={emptyCopy?.title ?? '未找到匹配结果'}>{emptyCopy?.detail}</Empty>)}
           {items.length > 0 && (
             <ol ref={listRef} onKeyDown={onListKey} aria-label="结果列表">
               {items.map((item, index) => (
@@ -548,7 +603,7 @@ export default function SearchPage() {
                   onFeedback={() => setFeedbackItem(item)}
                   onCite={() => cite(item)}
                   cited={cites.some(c => c.ref === item.ref)}
-                  canWrite={may('contributor') && Boolean(item.ref)}
+                  canWrite={may('contributor') && Boolean(item.ref) && item.kind !== 'external'}
                 />
               ))}
             </ol>
@@ -579,14 +634,14 @@ export default function SearchPage() {
         <Panel aria-label="检查器" className="hidden lg:sticky lg:top-4 lg:flex lg:max-h-[calc(100dvh-7rem)]">
           <Tabs value={tab} onValueChange={setTab} className="flex min-h-0 flex-1 flex-col">
             <TabsList>
-              <TabsTrigger value="read">原文</TabsTrigger>
+              <TabsTrigger value="read">{readTarget?.generated ? '模型综述' : '原文'}</TabsTrigger>
               <TabsTrigger value="call">调用</TabsTrigger>
               <TabsTrigger value="json">响应 JSON</TabsTrigger>
               {response && <span className="ml-auto self-center pr-2 font-mono text-xs text-faint">{tail(response.query_id, 12)}</span>}
             </TabsList>
             <TabsContent value="read" className="flex min-h-0 flex-1 flex-col">
               {readTarget ? (
-                <Reader target={readTarget} terms={terms} className="min-h-[360px] flex-1" />
+                <Reader key={readTarget.ref} target={readTarget} terms={terms} className="min-h-[360px] flex-1" />
               ) : (
                 <Empty title={response && items.length === 0 ? '没有可显示的原文' : '选择结果查看原文'} />
               )}

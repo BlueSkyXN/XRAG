@@ -1,0 +1,17 @@
+{
+  "expected_revision": 0,
+  "settings": {
+    "providers": {
+      "external": [
+        {
+          "id": "wk",
+          "kind": "weknora",
+          "url": "https://weknora.example",
+          "kbs": ["kb-1"],
+          "key": "env:WEKNORA_API_KEY",
+          "auth_header": "X-API-Key"
+        }
+      ]
+    }
+  }
+}
