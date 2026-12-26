@@ -28,6 +28,8 @@ const groupNames: Record<string, string> = {
 // 命令面板使用操作摘要；完整协议说明保留在 schema 与 MCP 工具描述中。
 const actionDescriptions: Record<string, string> = {
   'kb.discover': '查看知识库能力与字段',
+  'search.notes': '笔记检索 · 按别名、标签、标题、块 ID 或反向链接查找',
+  'data.aggregate': '字段统计 · 按属性分组、去重并核对原文',
   'search.keyword': '按关键词或编号查找资料',
   'search.semantic': '按语义相似度查找资料',
   'files.tree': '浏览已发布文件',

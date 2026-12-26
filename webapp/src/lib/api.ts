@@ -117,7 +117,7 @@ export type Edge = {
   origin?: string
 }
 
-export type Route = 'keyword' | 'semantic' | 'graph' | 'external'
+export type Route = 'keyword' | 'semantic' | 'graph' | 'external' | 'alias' | 'record_id' | 'path' | 'title' | 'heading' | 'backlink' | 'tag' | 'block'
 
 export type Item = {
   kind: string

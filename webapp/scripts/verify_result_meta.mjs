@@ -11,19 +11,22 @@ const webappDir = path.resolve(here, '..')
 const require = createRequire(import.meta.url)
 const esbuild = require(path.join(webappDir, 'node_modules/esbuild'))
 
-const built = await esbuild.build({
-  entryPoints: [path.join(webappDir, 'src/features/result-meta.tsx')],
-  bundle: true,
-  format: 'cjs',
-  platform: 'node',
-  external: ['react', 'react/jsx-runtime', 'react-dom'],
-  write: false
-})
+async function loadModule(entry) {
+  const built = await esbuild.build({
+    entryPoints: [path.join(webappDir, entry)],
+    bundle: true,
+    format: 'cjs',
+    platform: 'node',
+    external: ['react', 'react/jsx-runtime', 'react-dom'],
+    write: false
+  })
+  const mod = { exports: {} }
+  const fn = new Function('require', 'module', 'exports', built.outputFiles[0].text)
+  fn(id => require(id), mod, mod.exports)
+  return mod.exports
+}
 
-const mod = { exports: {} }
-const fn = new Function('require', 'module', 'exports', built.outputFiles[0].text)
-fn(id => require(id), mod, mod.exports)
-const meta = mod.exports
+const meta = await loadModule('src/features/result-meta.tsx')
 
 function makeResponse(overrides = {}) {
   return {
@@ -239,4 +242,55 @@ const vectorResult = makeResponse({
 const [actual] = meta.pipelineStages(vectorResult, true)
 assert.equal(actual.label, '语义 · pgvector / SQLite 补查')
 assert.ok(actual.title.includes('demo · SQLite 补查'))
-console.log('ALL 11 webapp result-meta & rendered UI assertions PASSED')
+
+// 文件数、全局去重值和分组数使用不同口径，候选范围不得被扩大。
+const { AggregateSummary, GroupRow } = await loadModule('src/features/group-results.tsx')
+const { toFilter, GroupOptions } = await loadModule('src/features/search-options.tsx')
+const { invocation } = await loadModule('src/lib/invocation.ts')
+const { pageForAction } = await loadModule('src/shell/nav.ts')
+const aggregate = makeResponse({
+  action: 'data.aggregate', returned: 1,
+  data: { matched_files: 5, distinct_by: 'fields.issue', distinct_count: 3 },
+  total: { ...candCount.total, value: 2, unit: 'groups' },
+  coverage: candCount.coverage,
+  trace: [{ stage: 'group_documents', count: 2 }]
+})
+assert.equal(meta.resultHeading(aggregate), '本页 1 条 · 候选内 2 组')
+assert.equal(meta.summaryCiteLabel(aggregate, '按组统计'), '统计（候选集合）：按组统计 · 5 个文件 · issue 去重后 3 个值')
+assert.equal(meta.pipelineStages(aggregate, false)[0].label, '文件分组')
+const render = (Component, props) => renderToStaticMarkup(React.createElement(Component, props))
+const summary = render(AggregateSummary, { response: aggregate }).replace(/<[^>]*>/g, '')
+assert.match(summary, /候选集合内.*匹配 5 个文件.*issue 去重后 3 个值/)
+assert.doesNotMatch(summary, /全库/)
+const row = render(GroupRow, {
+  item: { kind: 'group', ref: 'group-ref', fields: { group: { 'fields.team': '研发' }, files: 3, count: 2 }, support_refs: ['sample-1', 'sample-2'] },
+  index: 0, active: true, support: 0, distinct: 'fields.issue', onSelect() {}
+})
+assert.match(row, /研发/)
+assert.match(row.replace(/<[^>]*>/g, ''), /issue 去重 2.*3 个文件/)
+assert.deepEqual(row.match(/第 1 组原文 \d/g), ['第 1 组原文 1', '第 1 组原文 2'])
+assert.doesNotMatch(row, /group-ref|sample-1|sample-2/)
+const groupOptions = render(GroupOptions, { fields: ['team', 'issue'], groups: ['path', 'title', 'fields.team'], distinct: '' })
+assert.equal((groupOptions.match(/aria-label="分组字段 /g) ?? []).length, 3)
+assert.match(groupOptions, /aria-label="去重字段"/)
+assert.deepEqual(toFilter({ field: 'fields.priority', op: 'gte', type: 'number', text: '2' }), { field: 'fields.priority', op: 'gte', value: 2 })
+assert.deepEqual(toFilter({ field: 'fields.active', op: 'eq', type: 'boolean', text: 'false' }).value, false)
+assert.deepEqual(toFilter({ field: 'fields.team', op: 'in', type: 'string', text: '研发，销售' }).value, ['研发', '销售'])
+assert.throws(() => toFilter({ field: 'fields.day', op: 'gte', type: 'date', text: '2026-02-29' }))
+assert.throws(() => toFilter({ field: 'fields.priority', op: 'gt', type: 'number', text: 'Infinity' }))
+
+// 两个查询都能从命令面板打开，等价 CLI 保留条件和当前范围。
+for (const action of ['search.notes', 'data.aggregate']) {
+  assert.equal(pageForAction(action), '/search?action=' + action)
+}
+const notes = makeResponse({ action: 'search.notes', trace: [{ stage: 'note_metadata', count: 1 }] })
+assert.equal(meta.pipelineStages(notes, false)[0].label, '笔记匹配')
+assert.deepEqual(meta.itemRoutes({ kind: 'file', routes: ['alias', 'tag', 'backlink'] }, 'search.notes'), ['alias', 'tag', 'backlink'])
+const noteCall = invocation({ action: 'search.notes', cli: 'search notes', tool: 'search_notes' },
+  { kbs: ['demo'], tag: 'project/design', linked_to: 'Guide#Intro', within: 'h_1' }, 'team')
+assert.equal(noteCall.cli, "xrag search notes --kb demo --tag project/design --linked-to 'Guide#Intro' --within h_1 --profile team")
+assert.equal(JSON.parse(noteCall.mcp).arguments.q, undefined)
+const groupCall = invocation({ action: 'data.aggregate', cli: 'data aggregate' },
+  { kbs: ['demo'], group_by: ['fields.team', 'title'], distinct_by: 'fields.issue', within: 'h_1' }, 'team')
+assert.equal(groupCall.cli, 'xrag data aggregate --kb demo --group-by fields.team,title --distinct-by fields.issue --within h_1 --profile team')
+console.log('ALL 13 webapp result-meta & rendered UI assertions PASSED')

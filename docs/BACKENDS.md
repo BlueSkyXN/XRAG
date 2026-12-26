@@ -5,6 +5,8 @@
 | 现状 | 怎么接 | 谁负责更新 | 能回读什么 |
 |---|---|---|---|
 | 手上有 MD 或 TXT | Client 用 `--local` 查目录 | 文件作者 | 本地文件或块 |
+| 资料放在 Obsidian 库 | [查标题、别名、标签、反向链接](NOTES_AND_COUNTS.md) | 文件作者维护笔记 | 笔记或范围内的原文 |
+| CSV、JSONL、SQLite、DuckDB 或 Parquet | [在本机查表](LOCAL_DATA.md)，按需导出 Markdown | 数据提供方维护快照 | 直接查询返回行与计数，导出后可按文件引用回读 |
 | 团队要查同一版资料 | Server 添加[来源](LIFECYCLE_AND_SOURCES.md)，构建后发布 | XRAG 维护者控制构建和撤回 | 固定的文件版和块 |
 | WeKnora 已经解析完附件，希望在 XRAG 保留一版 | [导入解析文本](LIFECYCLE_AND_SOURCES.md#weknora-解析文本来源) | WeKnora 负责解析，XRAG 重新构建时刷新 | XRAG 发布的文本，原附件留在上游 |
 | 希望直接使用 WeKnora 自己的排序 | [WeKnora 原生混合检索](WEKNORA.md) | WeKnora 管理文档、解析与索引 | 核对上游文档和分块修订后返回内容 |
@@ -12,6 +14,10 @@
 | 另一个团队运行了 XRAG | 登记 [XRAG peer 配置](../examples/kb-external.json)，省略 `kind` | 对方的 XRAG Server | 上游返回的原始引用 |
 
 ## 什么时候才需要数据库
+
+先分清数据表和检索索引。要问“多少条未关闭记录”，用 `xrag data query` 查本地表。要问“哪些工单提到过断连”，可把选定表映射成 Markdown 再按正文检索。已有文件属性时，直接用 `xrag data aggregate` 分组或去重。
+
+DuckDB 提供 [SQLite](https://duckdb.org/docs/2.0/core_extensions/sqlite)、[PostgreSQL](https://duckdb.org/docs/2.0/core_extensions/postgres/overview) 和 [MySQL](https://duckdb.org/docs/2.0/core_extensions/mysql) 扩展。XRAG 的离线命令只用它读取可信的 DuckDB 文件和[本地 Parquet](https://duckdb.org/docs/2.0/data/parquet/overview)。SQLite 快照由 Python 标准库读取，省去扩展下载。该命令不连接在线业务库，也不在 HTTP 或 MCP 中开放数据库路径或 SQL。
 
 单机检索可以直接使用内置 SQLite。配置 Embedding 后，XRAG 可以在本地做余弦排序。以下后端改变的是某一步怎样检索，资料仍由原来的维护者发布。
 

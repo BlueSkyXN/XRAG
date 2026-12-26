@@ -94,7 +94,11 @@ func (s *Store) prepareEvidence(ctx context.Context, raw, kb string) (archivedEv
 		if m.Value == nil || !m.CalculationComplete || m.Accuracy != "exact" || cov.ExecutionPartial || cov.Approximate || strings.TrimSpace(m.Unit) == "" || strings.TrimSpace(m.Scope) == "" || (cov.ScopeBasis != "" && m.Scope != cov.ScopeBasis) {
 			return a, core.Err("INCOMPLETE_RESULT", "this result cannot support an exact aggregate claim", 422)
 		}
-		a.Data = map[string]any{"kind": "aggregate", "metric": m, "coverage": cov, "request": frozen.Request, "query_id": frozen.Response.QueryID, "source_refs": frozen.Dependencies}
+		summary := map[string]any{"kind": "aggregate", "metric": m, "coverage": cov, "request": frozen.Request, "query_id": frozen.Response.QueryID, "source_refs": frozen.Dependencies}
+		if frozen.Response.Action == "data.aggregate" {
+			summary["data"] = frozen.Response.Data
+		}
+		a.Data = summary
 		for _, ref := range frozen.Dependencies {
 			if ref.KB != kb {
 				return a, core.Err("PERMISSION_DENIED", "cross-KB dependency", 403)
@@ -106,10 +110,15 @@ func (s *Store) prepareEvidence(ctx context.Context, raw, kb string) (archivedEv
 			return a, core.Err("REF_GONE", "result member is missing", 410)
 		}
 		it := frozen.Items[r.Index]
-		if it.Kind != "path" && it.Kind != "relation" && it.Kind != "entity" {
+		group := it.Kind == "group" && frozen.Response.Action == "data.aggregate"
+		if it.Kind != "path" && it.Kind != "relation" && it.Kind != "entity" && !group {
 			return a, core.Err("INVALID_ARGUMENT", "search candidates are not final evidence; read the source first", 422)
 		}
-		a.Data = map[string]any{"kind": it.Kind, "item": it, "query_id": frozen.Response.QueryID, "coverage": frozen.Response.Coverage, "request": frozen.Request}
+		member := map[string]any{"kind": it.Kind, "item": it, "query_id": frozen.Response.QueryID, "coverage": frozen.Response.Coverage, "request": frozen.Request}
+		if group {
+			member["source_refs"] = frozen.Dependencies
+		}
+		a.Data = member
 		for _, raw := range it.Refs {
 			ref, e := core.DecodeRef(raw)
 			if e != nil {
@@ -120,7 +129,8 @@ func (s *Store) prepareEvidence(ctx context.Context, raw, kb string) (archivedEv
 			}
 			a.Paths = append(a.Paths, ref.Path)
 		}
-		if len(a.Paths) == 0 {
+		// 分组的 support_refs 只供抽样。所有参与统计的版本都属于证据依赖。
+		if group || len(a.Paths) == 0 {
 			for _, ref := range frozen.Dependencies {
 				a.Paths = append(a.Paths, ref.Path)
 			}

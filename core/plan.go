@@ -158,6 +158,30 @@ func PlanQuery(action string, q Request, caps PlanCapabilities, capacity int) (Q
 	if err := ValidateScheduleBudget(q.ScheduleBudget); err != nil {
 		return QueryPlan{}, err
 	}
+	if caps.Mode == "direct" && (action == "search.notes" || action == "data.aggregate") {
+		return QueryPlan{}, Err("MODE_UNSUPPORTED", "whole documents require Server or local", 422)
+	}
+	for _, f := range q.Filters {
+		switch f.Op {
+		case "gt", "gte", "lt", "lte":
+			if caps.Mode == "direct" {
+				return QueryPlan{}, Err("MODE_UNSUPPORTED", "range filters require Server or local", 422)
+			}
+			if _, err := rangeFilter(nil, f); err != nil {
+				return QueryPlan{}, err
+			}
+		}
+	}
+	if action == "data.aggregate" {
+		if err := validateAggregate(q); err != nil {
+			return QueryPlan{}, err
+		}
+	}
+	if action == "search.notes" {
+		if err := normalizeNoteQuery(&q); err != nil {
+			return QueryPlan{}, err
+		}
+	}
 	if q.CountBy != "" && (action != "search.keyword" || (q.CountBy != "files" && q.CountBy != "chunks")) {
 		return QueryPlan{}, Err("INVALID_ARGUMENT", "use count_by=files or chunks with search.keyword", 400)
 	}

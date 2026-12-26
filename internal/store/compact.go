@@ -30,6 +30,8 @@ var iteration7Schema = []string{
 type QueryStats struct {
 	CatalogRowsScanned int
 	QueryDocsLoaded    int
+	QueryBytesRead     int
+	QueryDocsReused    int
 	ChunksMaterialized int
 	FTSQueriesRun      int
 	FTSScannedRows     int
@@ -54,6 +56,10 @@ func queryStats(ctx context.Context) *QueryStats {
 // Materialized at Stage in the same transaction as the edition and chunk index.
 // This does not alter the canonical source, chunk keys or immutable references.
 func queryDocument(d core.Document) core.Document {
+	if core.IsNotePath(d.Path) {
+		note := core.ParseNote(d)
+		d.Note = &note
+	}
 	d.Body = ""
 	d.Chunks = append([]core.Chunk(nil), d.Chunks...)
 	for i := range d.Chunks {
@@ -211,7 +217,7 @@ func compilePushdown(kbs []string, filters []core.Filter) (pushdownPlan, error) 
 				return plan, core.Err("FILTER_UNSUPPORTED", "field must be path/kb/title or fields.<name>", 422)
 			}
 			switch f.Op {
-			case "eq", "in":
+			case "eq", "in", "gt", "gte", "lt", "lte":
 				key := strings.TrimPrefix(f.Field, "fields.")
 				plan.fieldFilters = append(plan.fieldFilters, f)
 				plan.requiredKeys = append(plan.requiredKeys, key)
@@ -297,6 +303,10 @@ func buildFieldSQLPredicates(col string, filters []core.Filter) (string, []any) 
 	var clauses []string
 	var args []any
 	for _, f := range filters {
+		if f.Op != "eq" && f.Op != "in" {
+			// 区间在 Go 中按类型复核，不能在 SQL 里按相等条件提前排除。
+			continue
+		}
 		key := strings.TrimPrefix(f.Field, "fields.")
 		if !isSafeJSONFieldKey(key) {
 			continue
@@ -568,6 +578,9 @@ func (s *Store) QueryViewFiltered(ctx context.Context, kbs []string, refs []core
 		if refs != nil {
 			return s.loadPinnedQueryView(c, targets, plan, filters, withWiki, &v, st)
 		}
+		if len(filters) == 0 && !withWiki && !plan.impossible {
+			return s.loadCachedView(c, plan, &v, st)
+		}
 		return s.loadActiveQueryView(c, plan, withWiki, &v, st)
 	})
 	return v, err
@@ -585,10 +598,50 @@ func (s *Store) loadActiveQueryView(c *db.Conn, plan pushdownPlan, withWiki bool
 	}
 
 	// Stage 1: Evaluate metadata filters on tiny edition_catalog rows (no chunk metadata).
+	matchedIDs := []string{}
+	err := scanActiveCatalog(c, plan, st, false, func(d core.Document) error {
+		matchedIDs = append(matchedIDs, d.Edition)
+		return nil
+	})
+	if err != nil || len(matchedIDs) == 0 {
+		return err
+	}
+	// Stage 2: Materialize query_document chunks ONLY for matched editions.
+	return loadQueryDocsByIDs(c, matchedIDs, withWiki, v, st)
+}
+
+// AggregateView 只从当前已发布的文件版目录取属性。统计不必解析整库的分块、标题和图关系。
+// 有 within 时仍走原有固定文件版路径，以便对照可见块范围。
+func (s *Store) AggregateView(ctx context.Context, kbs []string, filters []core.Filter) (core.View, error) {
+	v := core.View{Origin: s.Origin, Mode: "server", At: time.Now().UTC(), Compact: true}
+	plan, err := compilePushdown(kbs, filters)
+	if err != nil {
+		return v, err
+	}
+	err = s.DB.Tx(ctx, false, func(c *db.Conn) error {
+		var er error
+		if v.Epoch, er = epoch(c); er != nil {
+			return er
+		}
+		st := queryStats(ctx)
+		if plan.impossible {
+			return ensureKnownFields(c, plan.allKBs, plan.requiredKeys, map[string]bool{}, st)
+		}
+		return scanActiveCatalog(c, plan, st, true, func(d core.Document) error {
+			if len(v.Documents) >= 50000 {
+				return core.Err("VIEW_TOO_LARGE", "aggregate exceeds 50000 files; narrow the filters", 422)
+			}
+			v.Documents = append(v.Documents, d)
+			return nil
+		})
+	})
+	return v, err
+}
+
+func scanActiveCatalog(c *db.Conn, plan pushdownPlan, st *QueryStats, withFields bool, visit func(core.Document) error) error {
 	cols := "m.id,m.kb,m.path,m.hash,m.title,m.fields"
 	q, args := buildCatalogQuery(cols, plan, true)
 	seenKeys := map[string]bool{}
-	matchedIDs := []string{}
 	err := c.Each(q, args, func(row db.Row) error {
 		if st != nil {
 			st.CatalogRowsScanned++
@@ -597,7 +650,7 @@ func (s *Store) loadActiveQueryView(c *db.Conn, plan pushdownPlan, withWiki bool
 		p := db.String(row, "path")
 		title := db.String(row, "title")
 		var fields map[string]any
-		if len(plan.fieldFilters) > 0 {
+		if withFields || len(plan.fieldFilters) > 0 {
 			if er := json.Unmarshal([]byte(db.String(row, "fields")), &fields); er != nil {
 				return er
 			}
@@ -612,20 +665,12 @@ func (s *Store) loadActiveQueryView(c *db.Conn, plan pushdownPlan, withWiki bool
 				return nil
 			}
 		}
-		matchedIDs = append(matchedIDs, db.String(row, "id"))
-		return nil
+		return visit(core.Document{KB: kb, Path: p, Title: title, Fields: fields, Edition: db.String(row, "id"), FileHash: db.String(row, "hash")})
 	})
 	if err != nil {
 		return err
 	}
-	if err := ensureKnownFields(c, plan.allKBs, plan.requiredKeys, seenKeys, st); err != nil {
-		return err
-	}
-	if len(matchedIDs) == 0 {
-		return nil
-	}
-	// Stage 2: Materialize query_document chunks ONLY for matched editions.
-	return loadQueryDocsByIDs(c, matchedIDs, withWiki, v, st)
+	return ensureKnownFields(c, plan.allKBs, plan.requiredKeys, seenKeys, st)
 }
 
 func (s *Store) loadPinnedQueryView(c *db.Conn, targets map[string]core.Ref, plan pushdownPlan, filters []core.Filter, withWiki bool, v *core.View, st *QueryStats) error {
@@ -733,11 +778,19 @@ func loadQueryDocsByIDs(c *db.Conn, ids []string, withWiki bool, v *core.View, s
 }
 
 func scanQueryDocs(c *db.Conn, query string, args []any, targets map[string]core.Ref, withWiki bool, v *core.View, st *QueryStats) error {
+	return scanQueryDocsCached(c, query, args, targets, withWiki, v, st, nil)
+}
+
+func scanQueryDocsCached(c *db.Conn, query string, args []any, targets map[string]core.Ref, withWiki bool, v *core.View, st *QueryStats, cache *compactRead) error {
 	seen := map[string]bool{}
 	chunks := 0
 	err := c.Each(query, args, func(row db.Row) error {
-		var d core.Document
-		if err := json.Unmarshal([]byte(db.String(row, "data")), &d); err != nil {
+		raw := db.String(row, "data")
+		if st != nil {
+			st.QueryBytesRead += len(raw)
+		}
+		d, err := cache.decode(raw, st)
+		if err != nil {
 			return err
 		}
 		if targets != nil {

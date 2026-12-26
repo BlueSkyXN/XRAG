@@ -21,6 +21,9 @@ type Store struct {
 	DB     *db.DB
 	Dir    string
 	Origin string
+	// 仅在 DB.Tx 持有本连接的独占访问权时读写。
+	compactCache *compactCache
+	legacyNotes  map[string]legacyNote
 }
 
 func Open(dir string) (*Store, error) {

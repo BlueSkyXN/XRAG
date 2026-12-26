@@ -6,12 +6,13 @@ import { invocation } from '../lib/invocation'
 import { useMediaQuery } from '../lib/media'
 import { navigate, useLocation } from '../lib/router'
 import { useSession } from '../lib/session'
-import { cn, lineRange, tail } from '../lib/utils'
+import { cn, describeRef, lineRange, tail } from '../lib/utils'
 import { Badge, Kbd, RouteTag } from '../components/badge'
 import { Button } from '../components/button'
 import { Chip } from '../components/chip'
 import { CodeBlock, JsonBlock } from '../components/code'
-import { Dialog, DialogBody, DialogContent, DialogFooter, DialogTitle } from '../components/dialog'
+import { Condition, describeFilter, FilterDialog, GroupOptions, rangeFilter, toFilter } from '../features/search-options'
+import { AggregateSummary, GroupRow } from '../features/group-results'
 import { Field, Input, Select } from '../components/input'
 import { Marked, queryTerms } from '../components/marked'
 import { Menu, MenuContent, MenuItem, MenuLabel, MenuTrigger } from '../components/menu'
@@ -21,58 +22,25 @@ import { Pipeline } from '../components/pipeline'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '../components/tabs'
 import { FeedbackDialog } from '../features/feedback-dialog'
 import { EmptyKb } from '../features/empty-kb'
-import { Reader, ReaderSheet } from '../features/reader'
+import { Reader, ReaderSheet, ReadTarget } from '../features/reader'
 import { canCiteSummary, Completeness, emptyResultCopy, isCandidateHandle, itemRoutes, itemView, pipelineStages, rankingLabels, resultHeading, savedScopeLabel, summaryCiteLabel, totalDuration, translateNote } from '../features/result-meta'
 
-type SearchAction = '+ask' | 'search.keyword' | 'search.semantic' | 'files.grep' | 'search.external'
+type SearchAction = '+ask' | 'search.keyword' | 'search.semantic' | 'files.grep' | 'search.external' | 'search.notes' | 'data.aggregate'
 
 const actionLabels: Record<SearchAction, { label: string; hint: string }> = {
   '+ask': { label: '组合检索', hint: '组合关键词、语义与关系结果' },
   'search.keyword': { label: '关键词', hint: '按编号或关键词查找，可统计文件数' },
   'search.semantic': { label: '语义', hint: '按语义相似度返回候选结果' },
   'files.grep': { label: '原文正则', hint: '在已发布原文里逐行匹配正则' },
+  'search.notes': { label: '笔记检索', hint: '查别名、标签、小节、块 ID 和反向链接' },
+  'data.aggregate': { label: '字段统计', hint: '按文件属性分组、去重并抽查原文' },
   'search.external': { label: '外部服务', hint: '只查询本库已登记的外部服务' }
 }
 
-type Filters = Record<string, string>
 type Submitted = { action: SearchAction; body: Record<string, unknown>; text: string }
 
 const examples = ['E203', '日志丢失', '组件B', '分页样本记录']
 const serviceNames: Record<string, string> = { xrag: 'XRAG', weknora: 'WeKnora', graphrag: 'GraphRAG' }
-
-function FilterDialog({ open, onOpenChange, fields, value, onApply }: { open: boolean; onOpenChange: (v: boolean) => void; fields: string[]; value: Filters; onApply: (f: Filters) => void }) {
-  const [draft, setDraft] = useState<Filters>(value)
-  useEffect(() => {
-    if (open) setDraft(value)
-  }, [open, value])
-  return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="max-w-md">
-        <DialogTitle>按字段筛选</DialogTitle>
-        <DialogBody className="space-y-3">
-          <p className="text-xs leading-relaxed text-dim">填写要匹配的字段值，多个条件同时生效。</p>
-          {fields.length === 0 && <p className="text-[13px] text-dim">这个知识库没有登记字段。</p>}
-          {fields.map(field => (
-            <Field key={field} label={<code>{field}</code>}>
-              <Input value={draft[field] ?? ''} onChange={e => setDraft(d => ({ ...d, [field]: e.target.value }))} />
-            </Field>
-          ))}
-        </DialogBody>
-        <DialogFooter>
-          <Button variant="ghost" onClick={() => onApply({})}>
-            清除筛选
-          </Button>
-          <Button
-            variant="primary"
-            onClick={() => onApply(Object.fromEntries(Object.entries(draft).filter(([, v]) => v.trim())))}
-          >
-            应用
-          </Button>
-        </DialogFooter>
-      </DialogContent>
-    </Dialog>
-  )
-}
 
 function ResultRow({
   item,
@@ -125,7 +93,7 @@ function ResultRow({
           )}
         </span>
         <span className="text-right font-mono text-xs leading-6 text-faint">
-          {item.score !== undefined && item.score !== 0 && `${rankingLabels[item.ranking ?? ''] ?? item.ranking ?? ''} ${item.score.toFixed(4)}`}
+          {action !== 'search.notes' && item.score !== undefined && item.score !== 0 && `${rankingLabels[item.ranking ?? ''] ?? item.ranking ?? ''} ${item.score.toFixed(4)}`}
         </span>
         <span className="col-span-2 flex min-w-0 flex-wrap items-center gap-x-2.5 gap-y-1 font-mono text-xs text-dim">
           <span className="min-w-0 truncate">
@@ -141,7 +109,7 @@ function ResultRow({
           {item.external?.kind === 'weknora' && typeof item.fields?.chunk_type === 'string' && item.fields.chunk_type !== 'summary' && (
             <Badge>{item.fields.chunk_type === 'text' ? '文本分块' : item.fields.chunk_type}</Badge>
           )}
-          {item.kind !== 'chunk' && item.kind !== 'external' && <Badge>{item.kind}</Badge>}
+          {item.kind !== 'chunk' && item.kind !== 'external' && <Badge>{item.kind === 'file' ? '文件' : item.kind}</Badge>}
         </span>
         {view.snippet && (
           <p className="col-span-2 line-clamp-2 text-[13px] leading-relaxed text-fg-soft">
@@ -180,7 +148,7 @@ function SearchWorkspace({ text, setText }: { text: string; setText: (value: str
   const desktop = useMediaQuery('(min-width: 1024px)')
 
   const initialAction = (location.search.get('action') as SearchAction) || '+ask'
-  const [action, setAction] = useState<SearchAction>(initialAction in actionLabels ? initialAction : '+ask')
+  const [action, setAction] = useState<SearchAction>(Object.hasOwn(actionLabels, initialAction) ? initialAction : '+ask')
   const [graph, setGraph] = useState(false)
   const [rerank, setRerank] = useState(false)
   const [includeExternal, setIncludeExternal] = useState(false)
@@ -188,14 +156,20 @@ function SearchWorkspace({ text, setText }: { text: string; setText: (value: str
   const [countFiles, setCountFiles] = useState(false)
   const [trace, setTrace] = useState(true)
   const [limit, setLimit] = useState(10)
-  const [filters, setFilters] = useState<Filters>({})
+  const [tag, setTag] = useState('')
+  const [linkedTo, setLinkedTo] = useState('')
+  const [groups, setGroups] = useState<string[]>([])
+  const [distinct, setDistinct] = useState('')
+  const [filters, setFilters] = useState<Condition[]>([])
   const [filterOpen, setFilterOpen] = useState(false)
 
   const [pages, setPages] = useState<QueryResponse[]>([])
   const [submitted, setSubmitted] = useState<Submitted | null>(null)
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
+  const [paging, setPaging] = useState(false)
   const [selected, setSelected] = useState(0)
+  const [support, setSupport] = useState(0)
   const [tab, setTab] = useState('read')
   const [sheetOpen, setSheetOpen] = useState(false)
   const [feedbackItem, setFeedbackItem] = useState<Item | null>(null)
@@ -212,13 +186,13 @@ function SearchWorkspace({ text, setText }: { text: string; setText: (value: str
   const offset = pages.slice(0, -1).reduce((n, p) => n + p.returned, 0)
   const items = response?.items ?? []
   const current = items[selected]
-  const terms = useMemo(() => (submitted && submitted.action !== 'files.grep' ? queryTerms(submitted.text) : []), [submitted])
+  const terms = useMemo(() => (submitted && submitted.action !== 'files.grep' && submitted.action !== 'data.aggregate' ? queryTerms(submitted.text) : []), [submitted])
   const spec = actions.find(a => a.action === action)
   const submittedSpec = submitted ? actions.find(a => a.action === submitted.action) : undefined
 
   useEffect(() => {
     const a = location.search.get('action') as SearchAction | null
-    if (a && a in actionLabels) setAction(a)
+    if (a && Object.hasOwn(actionLabels, a)) setAction(a)
   }, [location.search])
 
   useEffect(() => {
@@ -234,24 +208,39 @@ function SearchWorkspace({ text, setText }: { text: string; setText: (value: str
     return () => window.removeEventListener('keydown', onKey)
   }, [])
 
+  const aggregate = action === 'data.aggregate'
+  const noteSearch = action === 'search.notes'
+  const canSubmit = (q: string) => aggregate || Boolean(q.trim() || (noteSearch && (tag.trim() || linkedTo.trim())))
   const externalConfigured = discover.data?.data?.external ?? caps.external
   const queriesExternal = action === 'search.external' || (action === '+ask' && includeExternal)
+  const allowsRange = (a: SearchAction) => a !== 'search.semantic' && a !== 'search.external'
   const unavailable = (a: SearchAction) => {
+    if (!actions.some(s => s.action === a)) return '当前服务不支持此动作'
     if (a === 'search.semantic' && !caps.embedding) return '未配置向量模型'
+    if (!allowsRange(a) && filters.some(f => rangeFilter(f.op))) return '此动作不支持区间，请先修改字段筛选'
     if (a === 'search.external' || (a === '+ask' && includeExternal)) {
       if (!externalConfigured) return '未登记外部检索服务'
       if (discover.loading || discover.error) return '请先确认外部服务配置'
       if (provider && !targets.length) return '当前服务不可用，请重新选择'
       if (targets.length > 32) return '外部服务超过 32 个，请指定要查询的服务'
       if (scope) return '外部服务无法使用本库范围，请先清除范围或只查本库'
-      if (Object.keys(filters).length && targets.some(p => p.kind !== 'xrag')) return '所选服务不支持字段筛选，请清除筛选或更换服务'
+      if (filters.length && targets.some(p => p.kind !== 'xrag')) return '所选服务不支持字段筛选，请清除筛选或更换服务'
     }
     return undefined
   }
 
   function buildBody(q: string): Record<string, unknown> {
     const body: Record<string, unknown> = { kbs: [kb] }
-    body[action === 'files.grep' ? 'pattern' : 'q'] = q
+    if (aggregate) {
+      if (groups.length) body.group_by = groups
+      if (distinct) body.distinct_by = distinct
+    } else if (noteSearch) {
+      if (q.trim()) body.q = q.trim()
+      if (tag.trim()) body.tag = tag.trim()
+      if (linkedTo.trim()) body.linked_to = linkedTo.trim()
+    } else {
+      body[action === 'files.grep' ? 'pattern' : 'q'] = q
+    }
     body.limit = limit
     if (trace) body.trace = true
     if (scope) body.within = scope.handle
@@ -260,35 +249,35 @@ function SearchWorkspace({ text, setText }: { text: string; setText: (value: str
     if (action === '+ask' && includeExternal) body.external = true
     if (queriesExternal && targets.length) body.external_providers = targets.map(p => p.id)
     if (action === '+ask' && rerank) body.rerank = true
-    const f = Object.entries(filters)
-    if (f.length) {
-      body.filters = f.map(([field, value]) => ({
-        field: field.startsWith('fields.') || ['path', 'kb', 'title'].includes(field) ? field : `fields.${field}`,
-        op: 'eq',
-        value
-      }))
-    }
+    if (filters.length) body.filters = filters.map(toFilter)
     return body
   }
 
-  const preview = spec ? invocation(spec, buildBody(text || '…'), profile).cli : ''
+  const preview = spec ? invocation(spec, buildBody(text || (noteSearch ? '' : '…')), profile).cli : ''
 
   async function search(q = text) {
-    if (!q.trim() || !spec || busy || unavailable(action)) return
+    if (!canSubmit(q) || !spec || busy || paging || unavailable(action)) return
     const body = buildBody(q)
     setBusy(true)
     setError('')
     try {
       const r = await api.query(spec.path, body)
       setPages([r])
-      setSubmitted({ action, body, text: q })
+      let label = q
+      if (aggregate) label = groups.length ? groups.join('、') : '文件合计'
+      if (noteSearch) label = [q, tag.trim() && '#' + tag.trim().replace(/^#/, ''), linkedTo.trim()].filter(Boolean).join(' ')
+      setSubmitted({ action, body, text: label })
       setSelected(0)
+      setSupport(0)
       setTab('read')
     } catch (err) {
       setPages([])
+      setSubmitted(null)
       // 会话过期交给 run 处理（回到登录页）；其他错误留在检索框下方，便于对照修改查询
       if (err instanceof ApiError && err.status === 401) await run(() => Promise.reject(err))
-      else setError(errorText(err))
+      else if (aggregate && err instanceof ApiError && err.code === 'FILTER_UNSUPPORTED' && err.message.includes('nonempty scalar')) {
+        setError('每个匹配文件都需要有值，且分组或去重字段不能是列表。请筛选文件或选择其他字段。')
+      } else setError(errorText(err))
     } finally {
       setBusy(false)
     }
@@ -300,23 +289,29 @@ function SearchWorkspace({ text, setText }: { text: string; setText: (value: str
   }
 
   async function nextPage() {
-    if (!response?.result_id || !response.next_cursor) return
+    if (!response?.result_id || !response.next_cursor || busy || paging) return
+    setPaging(true)
     const r = await run(() => api.page(kb, response.result_id!, response.next_cursor!, limit))
+    setPaging(false)
     if (r) {
       setPages(p => [...p, r])
       setSelected(0)
+      setSupport(0)
     }
   }
 
-  function select(index: number) {
+  function select(index: number, refIndex = 0) {
     setSelected(index)
+    setSupport(refIndex)
+    if (items[index]?.kind === 'group') setTab('read')
     if (!desktop) setSheetOpen(true)
   }
 
   function cite(item: Item) {
-    if (!item.ref || item.kind === 'external') return
+    if (!item.ref || item.kind === 'external' || item.kind === 'group') return
     const v = itemView(item)
-    addCite({ ref: item.ref, kb, label: `${item.path ?? v.title}${item.line_start ? `:${lineRange(item.line_start, item.line_end)}` : ''}` })
+    const ref = submitted?.action === 'search.notes' ? item.support_refs?.[0] ?? item.ref : item.ref
+    addCite({ ref, kb, label: `${item.path ?? v.title}${item.line_start ? `:${lineRange(item.line_start, item.line_end)}` : ''}` })
   }
 
   function onListKey(event: KeyboardEvent<HTMLOListElement>) {
@@ -325,7 +320,10 @@ function SearchWorkspace({ text, setText }: { text: string; setText: (value: str
       event.preventDefault()
       const next = Math.min(items.length - 1, Math.max(0, selected + move))
       setSelected(next)
-      listRef.current?.querySelector<HTMLElement>(`[data-row="${next}"]`)?.focus()
+      setSupport(0)
+      listRef.current?.querySelector<HTMLElement>(`[data-row="${offset + next}"]`)?.focus()
+    } else if (current?.kind === 'group') {
+      return
     } else if (event.key === 'Enter' && !desktop) {
       setSheetOpen(true)
     } else if ((event.key === 'f' || event.key === 'F') && current?.ref && current.kind !== 'external' && may('contributor')) {
@@ -336,20 +334,27 @@ function SearchWorkspace({ text, setText }: { text: string; setText: (value: str
   }
 
   const calls = submitted && submittedSpec ? invocation(submittedSpec, submitted.body, profile) : null
-  const selectedView = current && itemView(current)
-  const readTarget = current?.ref && selectedView
-    ? {
-        ref: current.ref,
-        kb,
-        path: current.path,
-        title: selectedView.title + (selectedView.section ? ` › ${selectedView.section}` : ''),
-        lineStart: current.line_start,
-        lineEnd: current.line_end,
-        external: current.kind === 'external',
-        chunkOnly: current.external?.kind === 'weknora' || current.external?.kind === 'graphrag',
-        generated: current.kind === 'external' && (current.fields?.evidence_kind === 'generated' || (current.external?.kind === 'weknora' && current.fields?.chunk_type === 'summary'))
-      }
-    : null
+  let readTarget: ReadTarget | null = null
+  if (current?.kind === 'group') {
+    // 组的 ref 只能回读结构化统计，抽查原文必须使用本组的样本引用。
+    const ref = current.support_refs?.[support]
+    if (ref) readTarget = { ref, kb, path: describeRef(ref)?.path, title: `第 ${offset + selected + 1} 组 · 原文 ${support + 1}`, chunkOnly: Boolean(submitted?.body.within) }
+  } else if (current?.ref) {
+    const view = itemView(current)
+    const noteRef = submitted?.action === 'search.notes' ? current.support_refs?.[0] : undefined
+    readTarget = {
+      ref: noteRef ?? current.ref,
+      kb,
+      path: current.path,
+      title: view.title + (view.section ? ` › ${view.section}` : ''),
+      lineStart: current.line_start,
+      lineEnd: current.line_end,
+      external: current.kind === 'external',
+      chunkOnly: current.external?.kind === 'weknora' || current.external?.kind === 'graphrag' ||
+        (submitted?.action === 'search.notes' && Boolean(submitted.body.within) && !noteRef),
+      generated: current.kind === 'external' && (current.fields?.evidence_kind === 'generated' || (current.external?.kind === 'weknora' && current.fields?.chunk_type === 'summary'))
+    }
+  }
   const disc = discover.data?.data
   const emptyKb = disc?.documents === 0 && !scope
   const disabledReason = unavailable(action)
@@ -376,11 +381,12 @@ function SearchWorkspace({ text, setText }: { text: string; setText: (value: str
           <Menu>
             <MenuTrigger asChild>
               <button type="button" className="inline-flex shrink-0 items-center gap-1 rounded-md border border-line-strong bg-raised px-2 py-0.5 font-semibold text-fg hover:bg-hover" aria-label="切换检索动作">
-                {spec?.cli ?? action}
+                <span className="hidden sm:inline">{spec?.cli ?? action}</span>
+                <span className="sm:hidden">{actionLabels[action].label}</span>
                 <ChevronDown className="h-3 w-3 text-faint" />
               </button>
             </MenuTrigger>
-            <MenuContent align="start" className="min-w-80">
+            <MenuContent align="start" className="max-h-[var(--radix-dropdown-menu-content-available-height)] w-[min(25rem,calc(100vw-1.5rem))] overflow-y-auto">
               <MenuLabel>检索动作</MenuLabel>
               {(Object.keys(actionLabels) as SearchAction[]).map(a => {
                 const s = actions.find(x => x.action === a)
@@ -396,21 +402,38 @@ function SearchWorkspace({ text, setText }: { text: string; setText: (value: str
               })}
             </MenuContent>
           </Menu>
-          <input
-            ref={inputRef}
-            value={text}
-            onChange={e => setText(e.target.value)}
-            placeholder={action === 'files.grep' ? '正则，例如 E20[0-9]' : '编号、术语或问题'}
-            aria-label={action === 'files.grep' ? '正则表达式' : '查询'}
-            autoComplete="off"
-            spellCheck={false}
-            className="min-w-0 flex-1 bg-transparent text-fg outline-none placeholder:text-faint"
-          />
-          <Button type="submit" variant="primary" size="lg" disabled={busy || !text.trim() || Boolean(disabledReason)}>
-            {busy ? '检索中…' : '检索'}
+          {aggregate ? (
+            <span className="min-w-0 flex-1 truncate font-sans text-[13px] text-dim">{scope ? '仅统计已选范围' : '统计已发布文件'}</span>
+          ) : (
+            <input
+              ref={inputRef}
+              value={text}
+              onChange={e => setText(e.target.value)}
+              placeholder={action === 'files.grep' ? '正则，例如 E20[0-9]' : noteSearch ? '标题、别名、文件名、小节或 ^块ID' : '编号、术语或问题'}
+              aria-label={action === 'files.grep' ? '正则表达式' : '查询'}
+              autoComplete="off"
+              spellCheck={false}
+              className="min-w-0 flex-1 bg-transparent text-fg outline-none placeholder:text-faint"
+            />
+          )}
+          <Button type="submit" variant="primary" size="lg" aria-label={aggregate ? '统计' : '检索'} disabled={busy || paging || !canSubmit(text) || Boolean(disabledReason)}>
+            {busy ? (aggregate ? '统计中…' : '检索中…') : (aggregate ? '统计' : '检索')}
             {!busy && <Kbd className="border-bg/20 bg-bg/10 text-bg/70">↵</Kbd>}
           </Button>
         </div>
+
+        {noteSearch && (
+          <div className="grid gap-2 border-t px-3.5 py-2.5 sm:grid-cols-2">
+            <Field label="标签">
+              <Input aria-label="标签" value={tag} onChange={e => setTag(e.target.value)} placeholder="例如 项目/设计" />
+            </Field>
+            <Field label="反向链接 · 哪些笔记指向此处">
+              <Input aria-label="链接目标" value={linkedTo} onChange={e => setLinkedTo(e.target.value)} placeholder="笔记名、路径或 目标#小节" />
+            </Field>
+            <p className="text-xs text-dim sm:col-span-2">查询词、标签和链接目标至少填一项，填写的条件需同时满足。</p>
+          </div>
+        )}
+        {aggregate && <GroupOptions fields={fields} groups={groups} setGroups={setGroups} distinct={distinct} setDistinct={setDistinct} />}
 
         <div className="flex flex-wrap items-center gap-1.5 border-t px-3.5 py-2">
           <span className="mr-0.5 text-xs text-faint">选项</span>
@@ -446,14 +469,14 @@ function SearchWorkspace({ text, setText }: { text: string; setText: (value: str
               {providers.map(p => <option key={p.id} value={p.id}>{serviceNames[p.kind] ?? p.kind} · {p.id}</option>)}
             </Select>
           )}
-          {((action !== 'files.grep' && action !== 'search.external') || Object.keys(filters).length > 0) && (
-            <Chip pressed={Object.keys(filters).length > 0} onClick={() => setFilterOpen(true)}>
-              <Filter className="h-3 w-3" />
-              字段{Object.keys(filters).length ? ` ${Object.entries(filters).map(([k, v]) => `${k}=${v}`).join(' ')}` : ''}
+          {(action !== 'search.external' || filters.length > 0) && (
+            <Chip pressed={filters.length > 0} onClick={() => setFilterOpen(true)} className="max-w-full" title={filters.map(describeFilter).join('，')}>
+              <Filter className="h-3 w-3 shrink-0" />
+              <span className="truncate">字段{filters.length ? ' ' + filters.map(describeFilter).join('，') : ''}</span>
             </Chip>
           )}
           {scope && (
-            <span className="inline-flex h-[26px] items-center gap-1.5 rounded-md border border-line-strong bg-raised pl-2.5 pr-1 text-[12.5px] text-fg" title={scope.label}>
+            <span className="inline-flex h-[26px] max-w-full items-center gap-1.5 rounded-md border border-line-strong bg-raised pl-2.5 pr-1 text-[12.5px] text-fg" title={scope.label}>
               <code className="text-[12px]">--within</code>
               <span className="font-mono text-[12px]">{tail(scope.handle, 10)}</span>
               <span className="max-w-[220px] truncate text-dim">{scope.label}</span>
@@ -466,15 +489,16 @@ function SearchWorkspace({ text, setText }: { text: string; setText: (value: str
 
         <div className="flex flex-wrap items-center gap-x-4 gap-y-1 border-t px-3.5 py-1.5 text-xs text-faint">
           {disabledReason ? <span className="text-warn">{disabledReason}</span> : queriesExternal && (
-            <span className="break-all text-dim">提交后将问题{Object.keys(filters).length ? '及筛选条件' : ''}发送到 {targets.map(p => p.id).join('、') || '已登记的外部服务'}</span>
+            <span className="break-all text-dim">提交后将问题{filters.length ? '及筛选条件' : ''}发送到 {targets.map(p => p.id).join('、') || '已登记的外部服务'}</span>
           )}
+          {scope && (aggregate || noteSearch) && <span className="text-warn">仅查当前范围，清除范围后可查所选知识库。</span>}
           {action !== 'search.external' && (disc ? (
             <>
               <span>
-                <b className="font-medium text-dim">{kb}</b> {disc.documents} 个文件 · {disc.chunks} 块
+                <b className="font-medium text-dim">{kb}</b> {scope ? '库内共 ' : ''}{disc.documents} 个文件 · {disc.chunks} 块
               </span>
-              {disc.fields?.length > 0 && (
-                <span>
+              {!aggregate && disc.fields?.length > 0 && (
+                <span className="max-w-full truncate">
                   字段 <b className="font-medium text-dim">{disc.fields.join(' · ')}</b>
                 </span>
               )}
@@ -493,16 +517,16 @@ function SearchWorkspace({ text, setText }: { text: string; setText: (value: str
         </div>
       </form>
 
-      <FilterDialog
-        open={filterOpen}
-        onOpenChange={setFilterOpen}
+      {filterOpen && <FilterDialog
+        allowRange={allowsRange(action)}
+        onClose={() => setFilterOpen(false)}
         fields={fields}
         value={filters}
         onApply={f => {
           setFilters(f)
           setFilterOpen(false)
         }}
-      />
+      />}
 
       {response?.trace && response.trace.length > 0 && (
         <Pipeline
@@ -539,7 +563,7 @@ function SearchWorkspace({ text, setText }: { text: string; setText: (value: str
                       统计作依据
                     </Button>
                   )}
-                  {response.handle && (
+                  {response.handle && submitted?.action !== 'data.aggregate' && (
                     <span
                       className="inline-flex h-7 items-center gap-2 rounded-md border border-line-strong pl-2.5 pr-1 text-xs"
                       title={candidateHandle ? '仅保存本次候选集合（有效期 24 小时），后续筛选将限定在这些候选中。' : '保存本次检索范围（有效期 24 小时），可在其中继续筛选。'}
@@ -565,8 +589,17 @@ function SearchWorkspace({ text, setText }: { text: string; setText: (value: str
               )
             }
           />
+          {submitted?.action === 'data.aggregate' && response && <AggregateSummary response={pages[0]} />}
           {!response && !busy && !error && emptyKb && emptyLibrary}
-          {!response && !busy && !emptyKb && (
+          {!response && !busy && !emptyKb && (aggregate ? (
+            <Empty mark title="按文件统计">
+              不选分组时统计匹配的文件总数，最多可按三个字段分组。要统计不同编号的数量，请选择对应的去重字段。
+            </Empty>
+          ) : noteSearch ? (
+            <Empty mark title="查找笔记或反向链接">
+              查标题、别名和小节时在上方输入查询词。只填链接目标可以找出引用该笔记的文件。
+            </Empty>
+          ) : (
             <Empty mark title="从一个编号、术语或问题开始" action={
                 kb === 'demo'
                   ? examples.map(x => (
@@ -585,13 +618,21 @@ function SearchWorkspace({ text, setText }: { text: string; setText: (value: str
               }
             >
               每条结果带文件路径、行号和版本。按 <Kbd>/</Kbd> 回到检索框，<Kbd>⌘K</Kbd> 查看全部动作。
+              <div className="mt-2 flex gap-2">
+                {(['search.notes', 'data.aggregate'] as const).map(a => actions.some(s => s.action === a) && (
+                  <Button key={a} size="sm" onClick={() => setAction(a)}>{actionLabels[a].label}</Button>
+                ))}
+              </div>
             </Empty>
-          )}
+          ))}
           {response && items.length === 0 && (emptyKb && !response.coverage.execution_partial && !response.strategy.external && submitted?.action !== 'search.external'
             ? emptyLibrary : <Empty title={emptyCopy?.title ?? '未找到匹配结果'}>{emptyCopy?.detail}</Empty>)}
           {items.length > 0 && (
             <ol ref={listRef} onKeyDown={onListKey} aria-label="结果列表">
-              {items.map((item, index) => (
+              {items.map((item, index) => item.kind === 'group' ? (
+                <GroupRow key={index} item={item} index={offset + index} active={index === selected} support={support}
+                  distinct={String(submitted?.body.distinct_by ?? '')} onSelect={i => select(index, i)} />
+              ) : (
                 <ResultRow
                   key={item.ref ?? `${item.path}-${index}`}
                   item={item}
@@ -610,11 +651,11 @@ function SearchWorkspace({ text, setText }: { text: string; setText: (value: str
           )}
           {response && (pages.length > 1 || response.next_cursor || !response.cache_complete) && (
             <div className="flex flex-wrap items-center gap-2 border-b px-3.5 py-2 text-xs text-faint">
-              <Button size="sm" variant="ghost" disabled={pages.length < 2} onClick={() => (setPages(p => p.slice(0, -1)), setSelected(0))}>
+              <Button size="sm" variant="ghost" disabled={pages.length < 2 || busy || paging} onClick={() => (setPages(p => p.slice(0, -1)), setSelected(0), setSupport(0))}>
                 <ChevronLeft />
                 上一页
               </Button>
-              <Button size="sm" variant="ghost" disabled={!response.next_cursor} onClick={() => void nextPage()}>
+              <Button size="sm" variant="ghost" disabled={!response.next_cursor || busy || paging} onClick={() => void nextPage()}>
                 下一页
                 <ChevronRight />
               </Button>
@@ -640,7 +681,7 @@ function SearchWorkspace({ text, setText }: { text: string; setText: (value: str
               {response && <span className="ml-auto self-center pr-2 font-mono text-xs text-faint">{tail(response.query_id, 12)}</span>}
             </TabsList>
             <TabsContent value="read" className="flex min-h-0 flex-1 flex-col">
-              {readTarget ? (
+              {desktop && readTarget ? (
                 <Reader key={readTarget.ref} target={readTarget} terms={terms} className="min-h-[360px] flex-1" />
               ) : (
                 <Empty title={response && items.length === 0 ? '没有可显示的原文' : '选择结果查看原文'} />

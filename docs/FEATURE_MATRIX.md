@@ -1,6 +1,6 @@
 # 当前功能索引
 
-沿用 F01–F67 编号。表格描述当前源码的功能和使用边界。与发行版 `0.12.3` 的差异、测试环境与已知问题见[当前状态](STATUS.md)。
+表格描述当前源码的功能和使用边界。与发行版 `0.12.3` 的差异、测试环境与已知问题见[当前状态](STATUS.md)。
 
 ## 资料与构建
 
@@ -87,5 +87,8 @@
 | F65 | 构建交付 | Linux amd64 完整包、4 个纯 Client 包、源码、校验和、GHCR/HF workflow |
 | F66 | Research/Recipe | 单 KB 有界任务、依据/数字绑定、检查点、明确续跑与任务 SSE |
 | F67 | 图片描述 | 专用 HTTP、CLI 与 MCP；单 KB 权限、大小校验与预算用量见图片指南 |
+| F68 | 笔记 | Server 和 local 支持[名称、标签、块 ID 与反向链接](NOTES_AND_COUNTS.md) |
+| F69 | 分组统计 | 文件级筛选，按属性分组与去重，区分文件数、去重值数和组数 |
+| F70 | 本地表 | Client [只读查表或导出新目录](LOCAL_DATA.md)，支持 CSV、JSONL、SQLite、DuckDB、Parquet |
 
 操作见 [知识生命周期](LIFECYCLE_AND_SOURCES.md)、[日常管理](PRODUCT_OPERATIONS.md)、[数据恢复](DATA_RECOVERY.md)、[历史维护](HISTORY_MAINTENANCE.md)、[调查](RESEARCH.md) 和 [图片描述](IMAGE_DESCRIBE.md)。

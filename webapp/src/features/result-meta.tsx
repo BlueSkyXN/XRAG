@@ -5,6 +5,10 @@ import { cn } from '../lib/utils'
 
 // 执行过程里的阶段名（trace.stage）→ 中文与路线色。未登记的阶段原样显示。
 const stageNames: Record<string, { label: string; route?: Stage['route']; unit?: string }> = {
+  note_metadata: { label: '笔记匹配', unit: '个文件' },
+  file_catalog: { label: '匹配文件', unit: '个文件' },
+  exact_name: { label: '名称精确匹配', unit: '块', route: 'kw' },
+  group_documents: { label: '文件分组', unit: '组' },
   published_view: { label: '已发布视图', unit: '块' },
   query_projection: { label: '元数据投影' },
   indexed_scope: { label: '索引范围', unit: '文件' },
@@ -107,6 +111,7 @@ export function translateNote(note: string) {
 }
 
 export const unitLabels: Record<string, string> = {
+  groups: '组',
   chunks: '块',
   files: '个文件',
   matches: '处匹配',
@@ -184,6 +189,14 @@ export function canCiteSummary(response: QueryResponse): boolean {
 }
 
 export function summaryCiteLabel(response: QueryResponse, query: string): string {
+  const data = response.data as { matched_files?: number; distinct_by?: string; distinct_count?: number } | undefined
+  if (response.action === 'data.aggregate' && typeof data?.matched_files === 'number') {
+    const counts = [`${data.matched_files} 个文件`]
+    if (data.distinct_by && data.distinct_count != null) {
+      counts.push(`${data.distinct_by.replace(/^fields\./, '')} 去重后 ${data.distinct_count} 个值`)
+    }
+    return `统计（${scopeLabel(response.total.scope)}）：${query} · ${counts.join(' · ')}`
+  }
   return `统计（${scopeLabel(response.total.scope)}）：${query} · ${totalText(response.total)}`
 }
 
@@ -212,6 +225,12 @@ export function emptyResultCopy(response: QueryResponse, hasScope: boolean, hasF
   }
   if (response.total.value === 0 && response.total.accuracy === 'exact' && response.total.calculation_complete) {
     const scopeName = scopeLabel(response.total.scope)
+    if (response.action === 'data.aggregate') {
+      return { title: `当前${scopeName}内没有匹配的文件`, detail: hasScope ? '清除范围或放宽字段筛选后再统计。' : '请核对字段的类型、筛选值和资料的发布状态。' }
+    }
+    if (response.action === 'search.notes') {
+      return { title: `当前${scopeName}内没有匹配的笔记`, detail: '多项条件需同时满足。请核对标签或链接目标，也可以减少条件后再试。' }
+    }
     const hint = response.action === 'files.grep'
       ? '调整正则表达式后重试。'
       : hasScope
@@ -299,6 +318,11 @@ export function itemRoutes(item: Item, action: string): Route[] {
 export const rankingLabels: Record<string, string> = {
   upstream_rank: '上游排序',
   rrf_exact_heading: '编号标题优先',
+  exact_title: '标题完全匹配',
+  exact_path: '文件名完全匹配',
+  exact_alias: '别名完全匹配',
+  exact_record_id: '记录编号完全匹配',
+  exact_heading: '小节完全匹配',
   rrf: 'rrf',
   bm25: 'bm25',
   reranker: '重排',

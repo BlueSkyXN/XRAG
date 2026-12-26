@@ -7,7 +7,7 @@ drives the actual pages in Chromium through scripts/workbench_browser.py.
 No model, Qdrant or Neo4j is configured; nothing is mocked.
 """
 from pathlib import Path
-import argparse, json, socket, subprocess, sys, tempfile, time, urllib.error, urllib.request
+import argparse, json, shutil, socket, subprocess, sys, tempfile, time, urllib.error, urllib.request
 
 ROOT = Path(__file__).resolve().parents[1]
 CHECKS = ROOT / 'checks/workbench'
@@ -35,7 +35,11 @@ def main(browser):
     with tempfile.TemporaryDirectory(prefix='xrag-workbench-') as temp:
         data = Path(temp) / 'data'
         base = f'http://127.0.0.1:{free_port()}'
-        subprocess.run([str(server_bin), 'init', '--data', str(data), '--examples', str(ROOT / 'examples/docs')], check=True, capture_output=True)
+        examples = Path(temp) / 'examples'
+        shutil.copytree(ROOT / 'examples/docs', examples)
+        shutil.copytree(ROOT / 'examples/notes', examples / 'notes')
+        expected_files = sum(p.suffix in {'.md', '.txt'} for p in examples.rglob('*'))
+        subprocess.run([str(server_bin), 'init', '--data', str(data), '--examples', str(examples)], check=True, capture_output=True)
         key = (data / 'admin.key').read_text().strip()
         log = (CHECKS / 'server.log').open('w')
         server = subprocess.Popen([str(server_bin), 'serve', '--data', str(data), '--listen', base.split('://')[1], '--build', 'demo'], stdout=log, stderr=log)
@@ -63,7 +67,7 @@ def main(browser):
         try:
             for _ in range(200):
                 try:
-                    if api('/healthz')[0] == 200 and op('/v1/kbs')['items'][0]['files'] >= 7:
+                    if api('/healthz')[0] == 200 and op('/v1/kbs')['items'][0]['files'] >= expected_files:
                         break
                 except (OSError, AssertionError, IndexError, KeyError):
                     pass
@@ -178,6 +182,57 @@ def browser_checks(base, key, op, data):
         inspector.get_by_role('tab', name='调用').click()
         ck('file count can be repeated from the CLI', '--count-by files' in inspector.inner_text(), None, 'browser')
         p.screenshot(path=str(CHECKS / 'file-count.png'))
+
+        go(p, origin, '/search?action=search.notes')
+        p.get_by_label('查询', exact=True).fill('潮汐入口')
+        with p.expect_response(lambda r: r.url.endswith('/v1/search/notes')) as matched:
+            p.get_by_role('button', name='检索', exact=True).click()
+        notes = matched.value.json()
+        results.get_by_text('别名', exact=True).first.wait_for()
+        ck('note alias finds one pinned file', notes['items'][0]['path'].endswith('gateway.md')
+           and notes['saved_scope']['unit'] == 'files' and notes['total']['value'] == 1, None, 'browser')
+        p.get_by_label('查询', exact=True).fill('')
+        p.get_by_label('标签', exact=True).fill('交接')
+        p.get_by_label('链接目标', exact=True).fill('gateway#切换步骤')
+        with p.expect_response(lambda r: r.url.endswith('/v1/search/notes')) as matched:
+            p.get_by_role('button', name='检索', exact=True).click()
+        hit = matched.value.json()['items'][0]
+        inspector.get_by_text('切换说明', exact=False).first.wait_for(timeout=10000)
+        ck('nested tag and backlink lead to the original source line',
+           hit['path'].endswith('duty.md') and hit['routes'] == ['tag', 'backlink'] and hit['line_start'] == 9, None, 'browser')
+        p.screenshot(path=str(CHECKS / 'notes.png'))
+
+        go(p, origin, '/search?action=data.aggregate')
+        p.get_by_label('分组字段 1', exact=True).select_option('fields.team')
+        p.get_by_label('去重字段', exact=True).select_option('fields.record_id')
+        p.get_by_role('button', name='字段', exact=True).click()
+        p.get_by_label('筛选字段 1', exact=True).select_option('fields.minutes')
+        p.get_by_label('比较方式 1', exact=True).select_option('gte')
+        p.get_by_label('筛选值 1', exact=True).fill('20')
+        p.get_by_role('button', name='应用', exact=True).click()
+        with p.expect_response(lambda r: r.url.endswith('/v1/data/aggregate')) as counted:
+            p.get_by_role('button', name='统计', exact=True).click()
+        groups = counted.value.json()
+        summary = p.get_by_role('region', name='统计摘要')
+        summary.wait_for(timeout=10000)
+        ck('group totals keep file and distinct record counts separate', groups['total']['value'] == 2
+           and '匹配 3 个文件' in summary.inner_text() and '去重后 2 个值' in summary.inner_text(), None, 'browser')
+        group = next(i for i, row in enumerate(groups['items'], 1) if row['fields']['files'] == 2)
+        with p.expect_response(lambda r: r.url.endswith('/v1/files/read')) as sample:
+            p.get_by_role('button', name=f'第 {group} 组原文 2').click()
+        doc = sample.value.json()['data']
+        inspector.get_by_text('切换说明', exact=False).first.wait_for(timeout=10000)
+        ck('a sample opens its source rather than the group result', doc['ref'] == groups['items'][group - 1]['support_refs'][1]
+           and doc['path'].endswith('/duty.md'), None, 'browser')
+        p.screenshot(path=str(CHECKS / 'aggregate.png'))
+        p.set_viewport_size({'width': 390, 'height': 844})
+        p.get_by_role('button', name=f'第 {group} 组原文 1').click()
+        p.get_by_role('dialog').get_by_text('归档副本', exact=False).first.wait_for(timeout=10000)
+        ck('a mobile sample shows the original in the reader drawer',
+           p.evaluate('document.documentElement.scrollWidth <= innerWidth'), None, 'browser')
+        p.screenshot(path=str(CHECKS / 'aggregate-mobile.png'))
+        p.keyboard.press('Escape')
+        p.set_viewport_size({'width': 1440, 'height': 1050})
 
         # 只查此文件 → 带范围回到检索
         go(p, origin, '/sources')

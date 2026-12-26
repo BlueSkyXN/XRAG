@@ -62,6 +62,10 @@ type Filter struct {
 	Value any    `json:"value"`
 }
 type Request struct {
+	Tag             string   `json:"tag,omitempty"`
+	LinkedTo        string   `json:"linked_to,omitempty"`
+	GroupBy         []string `json:"group_by,omitempty"`
+	DistinctBy      string   `json:"distinct_by,omitempty"`
 	Kbs             []string `json:"kbs,omitempty"`
 	Q               string   `json:"q,omitempty"`
 	Name            string   `json:"name,omitempty"`
@@ -446,6 +450,7 @@ type Chunk struct {
 	GraphState   string         `json:"graph_state,omitempty"`
 }
 type Document struct {
+	Note              *NoteMetadata  `json:"query_note,omitempty"`
 	SourceHash        string         `json:"source_hash,omitempty"`
 	Dictionary        []string       `json:"dictionary,omitempty"`
 	KB                string         `json:"kb"`
@@ -514,9 +519,18 @@ func DecodeRef(s string) (Ref, error) {
 	}
 	return r, nil
 }
+
+func documentRef(origin string, d Document) Ref {
+	return Ref{Origin: origin, KB: d.KB, Path: d.Path, Edition: d.Edition, FileHash: d.FileHash}
+}
+
+func chunkRef(origin string, c Chunk) Ref {
+	return Ref{Origin: origin, KB: c.KB, Path: c.Path, Edition: c.Edition, FileHash: c.FileHash, ChunkID: c.ID, Generation: c.Generation}
+}
+
 func ChunkItem(c Chunk, origin string) Item {
 	available := !c.TextMissing
-	return Item{TextAvailable: &available, Kind: "chunk", KB: c.KB, Path: c.Path, Edition: c.Edition, ChunkID: c.ID, ChunkKey: c.Key, FileHash: c.FileHash, Title: c.Title, Text: c.Text, Fields: c.Fields, LineStart: c.LineStart, LineEnd: c.LineEnd, Ref: EncodeRef(Ref{Origin: origin, KB: c.KB, Path: c.Path, Edition: c.Edition, ChunkID: c.ID, FileHash: c.FileHash, Generation: c.Generation})}
+	return Item{TextAvailable: &available, Kind: "chunk", KB: c.KB, Path: c.Path, Edition: c.Edition, ChunkID: c.ID, ChunkKey: c.Key, FileHash: c.FileHash, Title: c.Title, Text: c.Text, Fields: c.Fields, LineStart: c.LineStart, LineEnd: c.LineEnd, Ref: EncodeRef(chunkRef(origin, c))}
 }
 
 type Ranked struct {

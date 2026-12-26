@@ -18,6 +18,24 @@
     "input": "search_keyword.json"
   },
   {
+    "action": "search.notes",
+    "path": "/v1/search/notes",
+    "cli": "search notes",
+    "tool": "search_notes",
+    "group": "core",
+    "description": "按笔记标题、别名、路径、章节或 ^块ID 找 Markdown，或用 tag 查层级标签、linked_to 查反向链接。条件可叠加，每份文件只列一次。正文检索用 search_keyword 或 +ask。",
+    "input": "search_notes.json"
+  },
+  {
+    "action": "data.aggregate",
+    "path": "/v1/data/aggregate",
+    "cli": "data aggregate",
+    "tool": "data_aggregate",
+    "group": "core",
+    "description": "对可见文件分组计数，可按业务字段去重。总文件数看 data.matched_files，全局去重数看 data.distinct_count，total 计组数。每组 support_refs 可回读至多 3 份样本。",
+    "input": "data_aggregate.json"
+  },
+  {
     "action": "search.semantic",
     "path": "/v1/search/semantic",
     "cli": "search semantic",

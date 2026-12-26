@@ -5,6 +5,7 @@ import { shellArg } from './utils'
 
 const positional: Record<string, string> = {
   'search.keyword': 'q',
+  'search.notes': 'q',
   'search.semantic': 'q',
   'search.external': 'q',
   '+ask': 'q',
@@ -18,6 +19,9 @@ const positional: Record<string, string> = {
 
 const flags: Record<string, string> = {
   limit: 'limit',
+  tag: 'tag',
+  linked_to: 'linked-to',
+  distinct_by: 'distinct-by',
   max_chars: 'max-chars',
   count_by: 'count-by',
   include_evidence: 'include-evidence',
@@ -52,7 +56,9 @@ export function invocation(spec: ActionSpec, body: Record<string, unknown>, prof
   for (const [key, value] of Object.entries(body)) {
     if (key === 'kbs' || key === posKey || value === undefined) continue
     const flag = spec.action === 'graph.path' && key === 'max_hops' ? 'hops' : key === 'hops' && spec.action !== 'graph.path' ? 'hops' : flags[key]
-    if (flag && typeof value === 'boolean') {
+    if (key === 'group_by' && Array.isArray(value) && value.every(item => typeof item === 'string' && !item.includes(',') && item.trim() === item)) {
+      parts.push('--group-by', shellArg(value.join(',')))
+    } else if (flag && typeof value === 'boolean') {
       if (value) parts.push(`--${flag}`)
     } else if (flag && (typeof value === 'string' || typeof value === 'number')) {
       parts.push(`--${flag}`, shellArg(String(value)))

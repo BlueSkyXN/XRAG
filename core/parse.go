@@ -1,12 +1,11 @@
 package core
 
 import (
-	"encoding/json"
 	"fmt"
 	"path"
 	"regexp"
+	"slices"
 	"sort"
-	"strconv"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -56,50 +55,21 @@ func ParseWithLimit(kb, p, body, edition, source string, maxChars int) (Document
 		return d, e
 	}
 	lines := strings.SplitAfter(body, "\n")
-	startLine := 0
-	if len(lines) > 0 && strings.TrimSpace(lines[0]) == "---" {
-		end := -1
-		for i := 1; i < len(lines); i++ {
-			if strings.TrimSpace(lines[i]) == "---" {
-				end = i
-				break
-			}
+	startLine, err := frontmatter(lines, d.Fields)
+	if err != nil {
+		return d, err
+	}
+	title, hasTitle := d.Fields["title"]
+	if !hasTitle {
+		for _, key := range noteFieldKeys(d.Fields, "title") {
+			title, hasTitle = d.Fields[key], true
+			break
 		}
-		if end < 0 {
-			return d, Err("INVALID_FRONTMATTER", "unterminated frontmatter", 400)
-		}
-		for _, line := range lines[1:end] {
-			line = strings.TrimSpace(line)
-			if line == "" || strings.HasPrefix(line, "#") {
-				continue
-			}
-			k, v, ok := strings.Cut(line, ":")
-			k = strings.TrimSpace(k)
-			v = strings.TrimSpace(v)
-			if !ok || k == "" || v == "" {
-				return d, Err("INVALID_FRONTMATTER", "front matter accepts scalar keys and single-line lists only", 400)
-			}
-			var value any
-			if json.Unmarshal([]byte(v), &value) != nil {
-				if strings.HasPrefix(v, "[") && strings.HasSuffix(v, "]") {
-					ss := strings.Split(strings.Trim(v, "[]"), ",")
-					a := []any{}
-					for _, s := range ss {
-						a = append(a, strings.Trim(strings.TrimSpace(s), "\"'"))
-					}
-					value = a
-				} else if n, e := strconv.ParseFloat(v, 64); e == nil {
-					value = n
-				} else {
-					value = strings.Trim(v, "\"'")
-				}
-			}
-			d.Fields[k] = value
-		}
-		startLine = end + 1
-		if t, ok := d.Fields["title"].(string); ok {
-			d.Title = t
-		}
+	}
+	if t, ok := title.(string); ok && strings.TrimSpace(t) != "" {
+		d.Title = t
+	} else {
+		hasTitle = false
 	}
 	heading := []string{}
 	starts := make([]int, len(lines)+1)
@@ -155,7 +125,7 @@ func ParseWithLimit(kb, p, body, edition, source string, maxChars int) (Document
 			}
 			heading = append(heading, strings.TrimSpace(t[level:]))
 			if level == 1 {
-				if _, ok := d.Fields["title"]; !ok {
+				if !hasTitle {
 					d.Title = heading[len(heading)-1]
 				}
 			}
@@ -163,8 +133,19 @@ func ParseWithLimit(kb, p, body, edition, source string, maxChars int) (Document
 		}
 	}
 	add(blockStart, len(lines))
+	var prose []rune
+	if len(d.Chunks) > 1 && strings.Contains(body, "[[") &&
+		(strings.ContainsAny(body, "`~<%\\\t") || strings.Contains(body, "    ")) {
+		prose = proseChunks(d)
+	}
 	for i := range d.Chunks {
-		d.Chunks[i].Title = d.Title
+		c := &d.Chunks[i]
+		c.Title = d.Title
+		if prose != nil && strings.Contains(c.Text, "[[") {
+			if names := wikiMentions(chunkProse(*c, prose)); !slices.Equal(names, Mentions(*c)) {
+				c.MentionNames = names
+			}
+		}
 	}
 	return d, nil
 }
@@ -201,6 +182,33 @@ func Terms(s string, query bool) []string {
 	}
 	return out
 }
+// HanSupportTerms 只拆已有的中文双字词。原查询已有的单字不重复加权。
+// 这些单字仅用于候选内排序，不能单独召回文档或影响严格匹配。
+func HanSupportTerms(terms []string) []string {
+	seen := make(map[string]bool, len(terms))
+	for _, term := range terms {
+		seen[term] = true
+	}
+	var out []string
+	for _, term := range terms {
+		a, size := utf8.DecodeRuneInString(term)
+		if !unicode.Is(unicode.Han, a) {
+			continue
+		}
+		b, n := utf8.DecodeRuneInString(term[size:])
+		if size+n != len(term) || !unicode.Is(unicode.Han, b) {
+			continue
+		}
+		for _, ch := range []string{term[:size], term[size:]} {
+			if !seen[ch] {
+				seen[ch] = true
+				out = append(out, ch)
+			}
+		}
+	}
+	return out
+}
+
 func FTSQuery(q string) (string, error) {
 	terms := Unique(Terms(q, true))
 	if len(terms) == 0 || len(terms) > 48 {
@@ -214,14 +222,26 @@ func FTSQuery(q string) (string, error) {
 }
 
 var relationRE = regexp.MustCompile(`\[\[([^\]\n]+)\]\]\s*--([^\n>]+)-->\s*\[\[([^\]\n]+)\]\]`)
-var mentionRE = regexp.MustCompile(`\[\[([^\]\n]+)\]\]`)
 
 func ExplicitSupports(d Document) []Support {
 	out := []Support{}
 	seen := map[string]bool{}
+	var prose []rune
 	for _, c := range d.Chunks {
-		for _, m := range relationRE.FindAllStringSubmatch(c.Text, -1) {
-			a, rel, b := strings.TrimSpace(m[1]), strings.TrimSpace(m[2]), strings.TrimSpace(m[3])
+		if !strings.Contains(c.Text, "-->") {
+			continue
+		}
+		if prose == nil {
+			prose = proseChunks(d)
+		}
+		for _, m := range relationRE.FindAllStringSubmatch(chunkProse(c, prose), -1) {
+			if strings.ContainsRune(m[0], 0) {
+				continue
+			}
+			a, rel, b := mentionName(m[1]), strings.TrimSpace(m[2]), mentionName(m[3])
+			if a == "" || rel == "" || b == "" {
+				continue
+			}
 			id := "sp_" + Hash([]any{c.ID, "explicit-v1", a, rel, b})[:32]
 			if seen[id] {
 				continue
@@ -234,13 +254,24 @@ func ExplicitSupports(d Document) []Support {
 }
 func Mentions(c Chunk) []string {
 	if c.MentionNames != nil {
+		// 旧版紧凑投影可能含原始的“目标#章节|显示文字”，无需为此重读正文。
+		for _, value := range c.MentionNames {
+			if mentionName(value) != value {
+				var names []string
+				for _, raw := range c.MentionNames {
+					if name := mentionName(raw); name != "" {
+						names = append(names, name)
+					}
+				}
+				return Unique(names)
+			}
+		}
 		return c.MentionNames
 	}
-	xs := []string{}
-	for _, m := range mentionRE.FindAllStringSubmatch(c.Text, -1) {
-		xs = append(xs, strings.TrimSpace(m[1]))
+	if !strings.Contains(c.Text, "[[") {
+		return nil
 	}
-	return Unique(xs)
+	return wikiMentions(markdownProse(c.Text, false))
 }
 func EntityID(kb, name string) string {
 	return "en_" + Hash([]string{kb, strings.ToLower(strings.TrimSpace(name))})[:24]
@@ -264,6 +295,8 @@ func MatchFilter(c Chunk, f Filter) (bool, error) {
 		actual = c.Fields[strings.TrimPrefix(f.Field, "fields.")]
 	}
 	switch f.Op {
+	case "gt", "gte", "lt", "lte":
+		return rangeFilter(actual, f)
 	case "eq", "in":
 		vals, ok := actual.([]any)
 		if !ok {

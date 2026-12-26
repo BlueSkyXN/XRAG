@@ -155,7 +155,9 @@ export function Reader({ target, terms = [], className }: { target: ReadTarget; 
         {loading && !data && <Loading label="正在读取原文…" />}
         <ErrorLine className="m-4">{error}</ErrorLine>
         {read && isText && window && <Lines text={window.text} first={window.line_start} cite={[window.cite_start, window.cite_end]} terms={terms} scrollRoot={scrollRef} />}
-        {read && isText && !window && <Lines text={read.text} first={1} numbered={!target.external && offset === 0} terms={terms} scrollRoot={scrollRef} />}
+        {read && isText && !window && <Lines text={read.text} first={1} numbered={!target.external && offset === 0}
+          cite={read.kind === 'document' && !offset && target.lineStart ? [target.lineStart, target.lineEnd ?? target.lineStart] : undefined}
+          terms={terms} scrollRoot={scrollRef} />}
         {read && !isText && (
           <div className="p-4">
             <p className="mb-3 text-[13px] text-dim">这是一条结构化依据（{String((read as Record<string, unknown>).kind ?? '归档结果')}），没有正文行。</p>
