@@ -1057,7 +1057,7 @@ func (e *Engine) runBoundedSchedule(ctx context.Context, in scheduleInput) ([]It
 			report.FollowUpAction = ScheduleActionContextReadback
 			report.Trigger = "causal_query_on_phenomenon_hit"
 
-			// 行窗口限制补读，不限制对同一文件版已有证据的保护。
+			// 行窗口只限制补读，同一案例在窗口外已命中的依据也要保留。
 			var targetCues []string
 			existing := -1
 			for _, cues := range targets {
@@ -1544,13 +1544,22 @@ func mergeCodeVariantItems(baseline, variantItems []Item, exactMatchedKeys map[s
 	return merged, added, promoted, extraChars, targetRefs, budgetClipped
 }
 
+// 忽略末级的“现象”“原因”等标题。只有双方都提供的上级标题不同，才判定属于不同案例。
+func differentSectionParents(a, b []string) bool {
+	n := min(len(a), len(b)) - 1
+	return n > 0 && !slices.Equal(a[:n], b[:n])
+}
+
 func baselineSectionIndex(baseline []Item, topChunk Chunk, allowed map[string]Chunk, targetCues []string) int {
 	for i, it := range baseline {
 		c, ok := allowed[it.ChunkID]
 		if !ok || it.External != nil || c.ID == topChunk.ID || c.KB != topChunk.KB || c.Path != topChunk.Path || c.Edition != topChunk.Edition {
 			continue
 		}
-		if len(c.Heading) > 0 && containsAnyCue(c.Heading[len(c.Heading)-1], targetCues) {
+		if len(c.Heading) == 0 || differentSectionParents(topChunk.Heading, c.Heading) {
+			continue
+		}
+		if containsAnyCue(c.Heading[len(c.Heading)-1], targetCues) {
 			return i
 		}
 	}
@@ -1565,7 +1574,10 @@ func pendingNeighbors(view View, top Chunk, allowed map[string]Chunk, baseline [
 			continue
 		}
 		for _, c := range d.Chunks {
-			if _, ok := allowed[c.ID]; ok && c.LineEnd >= top.LineStart-lines && c.LineStart <= top.LineEnd+lines {
+			if _, ok := allowed[c.ID]; !ok || c.LineEnd < top.LineStart-lines || c.LineStart > top.LineEnd+lines {
+				continue
+			}
+			if !differentSectionParents(top.Heading, c.Heading) {
 				pending[c.ID] = true
 			}
 		}

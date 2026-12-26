@@ -159,6 +159,55 @@ func TestScheduleKeepsEvidenceOutsideNeighborWindow(t *testing.T) {
 	}
 }
 
+func TestScheduleSeparatesCasesInOneManual(t *testing.T) {
+	const body = "# 运维手册\n\n## 甲机\n\n### 现象\n甲机运行中断。\n\n### 原因\n电源松脱。\n\n## 乙机\n\n### 现象\n设备报警。\n\n### 原因\n乙机运行期间风扇停转。\n"
+	for _, e := range retrievalEngines(t, map[string]string{"manual.md": body}) {
+		t.Run(e.Mode, func(t *testing.T) {
+			req := core.Request{Q: "为什么甲机运行中断", Semantic: boolP(false), PerFile: 2}
+			base := run(t, e, "+ask", req)
+			if len(base.Items) != 2 || base.Items[0].LineStart != 5 || base.Items[1].LineStart != 16 {
+				t.Fatal("关闭补查时，首轮应命中甲机现象和乙机原因")
+			}
+			req.Schedule = boolP(true)
+			req.ScheduleBudget = &core.ScheduleBudget{MaxCalls: intP(0)}
+			limited := run(t, e, "+ask", req)
+			rep, _ := core.ExtractScheduleReport(limited.Strategy)
+			if rep.CallsUsed != 0 || !slices.Equal(extractIDs(limited.Items), extractIDs(base.Items)) {
+				t.Fatal("零调用预算应保留首轮结果")
+			}
+			req.ScheduleBudget = nil
+			got := run(t, e, "+ask", req)
+			rep, _ = core.ExtractScheduleReport(got.Strategy)
+			if rep.StopReason != core.ScheduleStopCompleted || rep.CallsUsed != 1 || rep.AddedCandidates != 1 || rep.Readback == nil {
+				t.Fatalf("乙机原因不应阻止补查甲机原因：stop=%s calls=%d", rep.StopReason, rep.CallsUsed)
+			}
+			if len(got.Items) != 2 || got.Items[0].Ref != base.Items[0].Ref || got.Items[1].LineStart != 8 || got.Items[1].Ref != rep.Readback.AddedChunkRef {
+				t.Fatal("两个名额应留给甲机的现象和原因")
+			}
+			read := run(t, e, "files.read", core.Request{Ref: rep.Readback.AddedChunkRef}).Data.(core.ReadData)
+			if read.Ref != got.Items[1].Ref || read.Edition != got.Items[0].Edition || read.FileHash != got.Items[0].FileHash || read.Text != "### 原因\n电源松脱。\n\n" {
+				t.Fatal("补入的引用应读回同一版本的甲机原因")
+			}
+		})
+	}
+}
+
+func TestScheduleSkipsNeighborFromAnotherCase(t *testing.T) {
+	const body = "# 运维手册\n\n## 甲机\n\n### 现象\n甲机运行中断。\n\n## 乙机\n\n### 原因\n风扇停转。\n"
+	for _, e := range retrievalEngines(t, map[string]string{"manual.md": body}) {
+		t.Run(e.Mode, func(t *testing.T) {
+			req := core.Request{Q: "为什么甲机运行中断", Semantic: boolP(false)}
+			base := run(t, e, "+ask", req)
+			req.Schedule = boolP(true)
+			got := run(t, e, "+ask", req)
+			rep, _ := core.ExtractScheduleReport(got.Strategy)
+			if rep.StopReason != core.ScheduleStopNoNewEvidence || rep.Readback != nil || !slices.Equal(extractIDs(base.Items), extractIDs(got.Items)) {
+				t.Fatalf("甲机缺少原因时不应补入窗口内的乙机原因：stop=%s", rep.StopReason)
+			}
+		})
+	}
+}
+
 func TestScheduleSkipsReadWhenWindowAlreadyCovered(t *testing.T) {
 	s, e := setup(t)
 	pub(t, s, "gap.md", "## 现象\n运行中断。\n\n## 联系人\n运行维护部门。")
