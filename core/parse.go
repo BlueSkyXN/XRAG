@@ -152,36 +152,51 @@ func ParseWithLimit(kb, p, body, edition, source string, maxChars int) (Document
 
 // Terms uses an explicitly documented bigram fallback, not gse or model semantics.
 func Terms(s string, query bool) []string {
-	out := []string{}
-	r := []rune(strings.ToLower(s))
-	for i := 0; i < len(r); {
-		if unicode.Is(unicode.Han, r[i]) {
-			j := i
-			for j < len(r) && unicode.Is(unicode.Han, r[j]) {
-				j++
+	// 以 UTF-8 字节区间切词，避免为每个单字和双字重复分配字符串。
+	// 持久化的稀疏投影和 FTS 共享既有顺序：每段中文先单字，再双字。
+	s = strings.ToLower(s)
+	out := make([]string, 0, min(len(s)/2, 256))
+	for start := 0; start < len(s); {
+		r, width := utf8.DecodeRuneInString(s[start:])
+		end := start + width
+		switch {
+		case unicode.Is(unicode.Han, r):
+			if !query {
+				out = append(out, s[start:end])
 			}
-			if !query || j-i == 1 {
-				for k := i; k < j; k++ {
-					out = append(out, string(r[k]))
+			for end < len(s) {
+				next, n := utf8.DecodeRuneInString(s[end:])
+				if !unicode.Is(unicode.Han, next) {
+					break
 				}
+				if !query {
+					out = append(out, s[end:end+n])
+				}
+				end += n
 			}
-			for k := i; k+1 < j; k++ {
-				out = append(out, string(r[k:k+2]))
+			if query && start+width == end {
+				out = append(out, s[start:end])
 			}
-			i = j
-		} else if unicode.IsLetter(r[i]) || unicode.IsDigit(r[i]) {
-			j := i + 1
-			for j < len(r) && (unicode.IsLetter(r[j]) && !unicode.Is(unicode.Han, r[j]) || unicode.IsDigit(r[j]) || r[j] == '_' || r[j] == '-' || r[j] == '.') {
-				j++
+			for a, b := start, start+width; b < end; {
+				_, n := utf8.DecodeRuneInString(s[b:])
+				out = append(out, s[a:b+n])
+				a, b = b, b+n
 			}
-			out = append(out, string(r[i:j]))
-			i = j
-		} else {
-			i++
+		case unicode.IsLetter(r) || unicode.IsDigit(r):
+			for end < len(s) {
+				next, n := utf8.DecodeRuneInString(s[end:])
+				if !(unicode.IsLetter(next) && !unicode.Is(unicode.Han, next) || unicode.IsDigit(next) || next == '_' || next == '-' || next == '.') {
+					break
+				}
+				end += n
+			}
+			out = append(out, s[start:end])
 		}
+		start = end
 	}
 	return out
 }
+
 // HanSupportTerms 只拆已有的中文双字词。原查询已有的单字不重复加权。
 // 这些单字仅用于候选内排序，不能单独召回文档或影响严格匹配。
 func HanSupportTerms(terms []string) []string {

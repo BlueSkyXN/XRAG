@@ -74,7 +74,8 @@ func (idx *localIndex) frequencies(c core.Chunk) *localWords {
 	w.once.Do(func() {
 		tokens := localTerms(c.Title+" "+c.Text, false)
 		w.length = len(tokens)
-		w.counts = make(map[string]int)
+		// 预留一部分词频槽以减少扩容。长文档不按全文词数分配。
+		w.counts = make(map[string]int, min(len(tokens)/2+1, 64))
 		for _, token := range tokens {
 			w.counts[token]++
 		}
