@@ -502,6 +502,94 @@ func TestV5ExternalReferenceRejectsBindingRetarget(t *testing.T) {
 	_, e := (&adapters.External{Configs: []adapters.ExternalConfig{p}}).ReadExternal(ctx, ref)
 	code(t, e, "REF_ORIGIN_MISMATCH")
 }
+
+func TestPeerReadKeepsLocalRefAndHonorsRange(t *testing.T) {
+	up, _ := setup(t)
+	pub(t, up, "up.md", "前文\n## 结果\nE203🙂核查日志。\n## 后续\n处理措施")
+	key, err := up.CreateKey(ctx, "peer", "reader", []string{"demo"})
+	must(t, err)
+	t.Setenv("XRAG_TEST_WINDOW_PEER", key)
+	upstream := server.New(up, &build.Builder{Store: up}, nil)
+	var peerReads atomic.Int32
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/files/read" {
+			peerReads.Add(1)
+		}
+		upstream.ServeHTTP(w, r)
+	}))
+	defer ts.Close()
+	s, _ := setup(t)
+	cfg := adapters.ExternalConfig{ID: "remote", URL: ts.URL, Key: "env:XRAG_TEST_WINDOW_PEER", Kbs: []string{"demo"}}
+	setopts(t, s, store.KBSettings{Providers: &adapters.Config{External: []adapters.ExternalConfig{cfg}}})
+	app, localKey := server.New(s, &build.Builder{Store: s}, nil), admin5(t, s)
+	request := func(path string, args map[string]any) map[string]any {
+		t.Helper()
+		args["kbs"] = []string{"demo"}
+		status, res := call5(t, app, localKey, "POST", path, args)
+		if status != 200 {
+			t.Fatalf("%s: %d %v", path, status, res["error"])
+		}
+		return res
+	}
+	search := request("/v1/search/external", map[string]any{"q": "E203", "max_chars": 3})
+	ref := search["items"].([]any)[0].(map[string]any)["ref"]
+	eng, err := (&build.Builder{Store: s}).EngineFor(ctx, []string{"demo"})
+	must(t, err)
+	for _, invalid := range []core.Request{{Length: 100001}, {ContextLines: 501}, {ContextLines: -1}} {
+		invalid.Ref, invalid.Kbs = ref.(string), []string{"demo"}
+		_, err := eng.Run(ctx, "files.read", invalid, "tester")
+		code(t, err, "INVALID_ARGUMENT")
+	}
+	if peerReads.Load() != 0 {
+		t.Fatal("invalid bounds were sent upstream")
+	}
+	pub(t, up, "up.md", "当前版本已改变")
+	read := request("/v1/files/read", map[string]any{"ref": ref, "offset": 6, "length": 5, "context_lines": 1})
+	data := read["data"].(map[string]any)
+	if data["text"] != "E203🙂" || data["next_offset"] != float64(11) || data["ref"] != ref || read["coverage"].(map[string]any)["display_truncated"] != true {
+		t.Fatalf("external range was not preserved: %v", data)
+	}
+	if win, ok := data["window"].(map[string]any); !ok || !strings.Contains(win["text"].(string), "前文") {
+		t.Fatal("missing context from the pinned edition")
+	}
+	// 另一个库可独立使用同名的 peer，不能改变已签发引用的回读目标。
+	must(t, s.CreateKB(ctx, "other", "Other"))
+	cfg.URL = "http://127.0.0.1:1"
+	_, err = s.SetKBSettings(ctx, "other", store.KBSettings{Providers: &adapters.Config{External: []adapters.ExternalConfig{cfg}}}, 0)
+	must(t, err)
+	next := request("/v1/files/read", map[string]any{"ref": data["ref"], "offset": data["next_offset"]})
+	rest := next["data"].(map[string]any)
+	if rest["text"] != "核查日志。\n" || rest["next_offset"] != nil || rest["ref"] != ref || rest["freshness"] != "historical" || next["coverage"].(map[string]any)["display_truncated"] != false || peerReads.Load() != 2 {
+		t.Fatalf("continuation lost its source: %v", rest)
+	}
+	checkFailure := func(offset, status int, want string) {
+		t.Helper()
+		n, reply := call5(t, app, localKey, "POST", "/v1/files/read", map[string]any{"kbs": []string{"demo"}, "ref": ref, "offset": offset})
+		if n != status || reply["error"].(map[string]any)["code"] != want {
+			t.Errorf("external read: want %d %s, got %d %v", status, want, n, reply["error"])
+		}
+	}
+	checkFailure(100000, 400, "INVALID_ARGUMENT")
+	// 禁用的同名配置不能覆盖可用的绑定，调用者选择库的顺序也不影响回读。
+	cfg.URL, cfg.Disabled = ts.URL, true
+	_, err = s.SetKBSettings(ctx, "other", store.KBSettings{Providers: &adapters.Config{External: []adapters.ExternalConfig{cfg}}}, 1)
+	must(t, err)
+	for _, kbs := range [][]string{{"demo", "other"}, {"other", "demo"}} {
+		eng, err := (&build.Builder{Store: s}).EngineFor(ctx, kbs)
+		must(t, err)
+		got := run(t, eng, "search.external", core.Request{Kbs: kbs, Q: "当前版本"})
+		if got.Returned != 1 || got.Items[0].External == nil || got.Items[0].External.BindingKB != "demo" {
+			t.Fatalf("unexpected binding for %v: %+v", kbs, got.Items)
+		}
+		r := run(t, eng, "files.read", core.Request{Kbs: kbs, Ref: got.Items[0].Ref})
+		if r.Data.(map[string]any)["text"] != "当前版本已改变" {
+			t.Fatal(r.Data)
+		}
+	}
+	must(t, up.Withdraw(ctx, "demo", "up.md"))
+	checkFailure(0, 410, "REF_WITHDRAWN")
+}
+
 func TestV5DirectNeoOnlyExplicitNoText(t *testing.T) {
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var req map[string]any

@@ -92,7 +92,7 @@
       "type": "boolean"
     },
     "q": {
-      "description": "关键词或编号，所有词都须出现（AND），最多 48 个词。自然语言问题先提取关键词再传，整句传入通常 0 条。",
+      "description": "关键词或编号，所有词都须出现（AND），最多 48 个词。Server 和 Local 区分 API_KEY、API-KEY 等写法。自然语言问题先提取关键词。",
       "type": "string",
       "minLength": 1,
       "maxLength": 1000

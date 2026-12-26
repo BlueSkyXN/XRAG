@@ -472,13 +472,15 @@ func Main(args []string, out, errout io.Writer) error {
 			m.Graph = engine.Graph != nil
 		}
 		if p.Type == "server" {
-			// Semantic search is listed when kb.discover reports it for the default knowledge
-			// bases, including knowledge-base-level embedding settings. A failed discovery
-			// leaves it unlisted; kb_discover then reports the error.
+			// 旧版 Server 可能没有 external 字段。缺少能力信息时保留显式选择的外部工具组。
+			m.External = true
 			if v, e := Remote(ctx, p, "POST", "/v1/discover", map[string]any{"kbs": p.KBs}, ""); e == nil {
 				if r, ok := v.(map[string]any); ok {
 					data, _ := r["data"].(map[string]any)
 					m.Semantic = data["semantic"] == true
+					if available, ok := data["external"].(bool); ok {
+						m.External = available
+					}
 				}
 			}
 		}
@@ -1103,6 +1105,7 @@ func table(out io.Writer, v any) error {
 		fmt.Fprintf(out, "matched chunks: %d\n", *r.MatchedChunks)
 	}
 	if r.NextCursor != "" {
+		fmt.Fprintf(out, "result_id: %s\n", r.ResultID)
 		fmt.Fprintf(out, "next_cursor: %s\n", r.NextCursor)
 	}
 	for _, note := range r.Notes {
@@ -1159,6 +1162,12 @@ func table(out io.Writer, v any) error {
 		}
 		if text, ok := data["text"].(string); ok {
 			fmt.Fprintf(out, "%s (%s, %s)\n%s\n", data["path"], data["edition_id"], data["freshness"], text)
+			if next, ok := data["next_offset"].(float64); ok {
+				fmt.Fprintf(out, "ref: %s\nnext_offset: %d\n", data["ref"], int(next))
+			}
+			if window, ok := data["window"].(map[string]any); ok {
+				fmt.Fprintf(out, "L%.0f–%.0f: %s\n", window["line_start"], window["line_end"], window["text"])
+			}
 			return nil
 		}
 	}

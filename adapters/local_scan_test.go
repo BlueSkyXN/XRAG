@@ -132,6 +132,35 @@ func TestLocalScanFailureAndIsolation(t *testing.T) {
 	}
 }
 
+func TestLocalReferenceBatchIsolation(t *testing.T) {
+	ctx := context.Background()
+	l := &Local{Root: t.TempDir(), Origin: "test", KB: "demo"}
+	path := filepath.Join(l.Root, "one.md")
+	writeLocal(t, path, "---\nstate: ok\n---\n# First\noriginal")
+	d := scanLocal(t, l).Documents[0]
+	idx := l.index.Load()
+	idx.started = time.Now().Add(2 * time.Second) // 命中可复用的元数据路径
+	ref := core.Ref{Origin: l.Origin, KB: d.KB, Path: d.Path, Edition: d.Edition, FileHash: d.FileHash, ChunkID: d.Chunks[0].ID}
+	read := l.BatchReader()
+	got, c, _, err := read(ctx, ref)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.Heading[0] = "changed"
+	got.Fields["state"] = "changed"
+	writeLocal(t, path, "new edition")
+	again, same, _, err := read(ctx, ref)
+	if err != nil || again.Fields["state"] != "ok" || same.Heading[0] != "First" {
+		t.Fatal("同批回读未保留原文，或调用方改写了缓存", err)
+	}
+	if _, _, _, err := l.Read(ctx, ref); err == nil || core.AsError(err).Code != "SCOPE_CHANGED" {
+		t.Fatal("新批次应拒绝已变化的版本", err)
+	}
+	if l.index.Load() != idx || idx.files[d.Path].doc.Fields["state"] != "ok" {
+		t.Fatal("局部回读污染了全库索引")
+	}
+}
+
 func TestLocalConcurrentSearch(t *testing.T) {
 	l := &Local{Root: t.TempDir(), Origin: "test", KB: "demo"}
 	for _, path := range []string{"d.md", "a.md", "e.md", "b.md", "c.md"} {

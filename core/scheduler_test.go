@@ -368,6 +368,28 @@ func TestScheduleGuardLoopAndStopScenarios(t *testing.T) {
 		}
 	})
 
+	t.Run("rollback_discards_unverified_evidence", func(t *testing.T) {
+		changed := causeChunk
+		changed.Edition = "ed-changed"
+		repo := &mockSchedRepo{view: view, readDoc: doc, readChunk: &phenChunk, readFresh: "current"}
+		eng := &Engine{Repo: repo, Mode: "server"}
+		got, rep, _, _ := eng.runBoundedSchedule(ctx, scheduleInput{
+			Plan:          basePlan,
+			Request:       Request{Kbs: []string{"demo"}, Q: "为什么后台看不到新的运行记录", Limit: 5, Schedule: boolPtr(true)},
+			View:          view,
+			Chunks:        map[string]Chunk{phenChunk.ID: phenChunk, causeChunk.ID: changed},
+			BaselineItems: []Item{topItem},
+			RankedRoutes:  1,
+		})
+		if rep.StopReason != ScheduleStopOutOfScope || !rep.FallbackToBaseline || rep.CallsUsed != 1 || len(got) != 1 || got[0].Ref != topItem.Ref {
+			t.Fatalf("expected verification fallback, got %+v", rep)
+		}
+		step := rep.Steps[0]
+		if rep.AddedCandidates != 0 || rep.ExtraCharsUsed != 0 || rep.Readback != nil || step.Decision != "fallback" || step.AddedHits != 0 || step.CharsUsed != 0 || len(step.TargetRefs) != 0 {
+			t.Fatalf("unverified evidence leaked into report: %+v", rep)
+		}
+	})
+
 	// 4. Out-of-scope: Direct mode chunks-only cannot perform line-window readback.
 	t.Run("out_of_scope_direct_mode", func(t *testing.T) {
 		repo := &mockSchedRepo{view: view, readDoc: doc, readChunk: &phenChunk, readFresh: "current"}

@@ -1,5 +1,7 @@
 package core
 
+import "context"
+
 // Baseline query defaults and candidate window bounds preserved by the baseline planner.
 const (
 	DefaultLimit              = 10
@@ -162,6 +164,9 @@ func PlanQuery(action string, q Request, caps PlanCapabilities, capacity int) (Q
 	if q.CountBy == "files" && caps.Mode == "direct" {
 		return QueryPlan{}, Err("CAPABILITY_UNAVAILABLE", "direct mode cannot count files; use Server or local", 422)
 	}
+	if action == "files.read" && (q.Length > 100000 || q.ContextLines < 0 || q.ContextLines > 500) {
+		return QueryPlan{}, Err("INVALID_ARGUMENT", "length must be at most 100000 and context_lines between 0 and 500", 400)
+	}
 	if q.Refs != nil && (action != "files.read" || len(q.Refs) == 0 || len(q.Refs) > MaxBatchRefs || q.Ref != "" || q.Path != "" || q.Within != "") {
 		return QueryPlan{}, Err("INVALID_ARGUMENT", "provide 1 to 32 source refs without ref, path or within", 400)
 	}
@@ -319,6 +324,42 @@ func PlanQuery(action string, q Request, caps PlanCapabilities, capacity int) (Q
 	}
 
 	return plan, nil
+}
+
+// 只有全局确定不能执行的路线才提前拒绝。部分库缺重排配置时，
+// 仍要等到取得候选，按实际命中的库做检查。
+func (e *Engine) checkAskRoutes(ctx context.Context, p QueryPlan, obs *ExecutionObserver) error {
+	var route, reason string
+	var err error
+	switch {
+	case p.External.Enabled && e.External == nil:
+		route, reason = "external", "not_configured"
+		err = Err("CAPABILITY_UNAVAILABLE", "no external search provider configured", 422)
+	case p.External.Enabled && p.Request.Within != "":
+		route, reason = "external", "within_conflict"
+		err = Err("FILTER_UNSUPPORTED", "within is a local scope; external federation cannot widen it", 422)
+	case p.Rerank.Enabled && e.Rerank == nil:
+		route, reason = "rerank", "not_configured"
+		err = Err("CAPABILITY_UNAVAILABLE", "reranker is not configured", 422)
+	case p.External.Enabled:
+		if checker, ok := e.External.(interface {
+			CheckExternal(context.Context, []string) error
+		}); ok {
+			err = checker.CheckExternal(ctx, p.Request.Kbs)
+			route, reason = "external", "preflight_failed"
+		}
+	}
+	if err == nil {
+		return nil
+	}
+	for _, kb := range Unique(p.Request.Kbs) {
+		obs.RecordRoute(kb, RouteExecution{Route: "keyword", Status: ExecStatusSkipped, Reason: "preflight_aborted"})
+		if p.Semantic.Enabled {
+			obs.RecordRoute(kb, RouteExecution{Route: "semantic", Status: ExecStatusSkipped, Reason: "preflight_aborted"})
+		}
+		obs.RecordRoute(kb, RouteExecution{Route: route, Status: ExecStatusFailed, Reason: reason, Code: AsError(err).Code})
+	}
+	return err
 }
 
 // CanDirectNativeSelect reports whether a Direct Qdrant binding can execute the

@@ -17,6 +17,7 @@ type Server struct {
 	AllowTasks bool
 	AllowImage bool
 	Semantic   bool
+	External   bool
 	Graph      bool
 	// ChunksOnly hides files.tree and files.grep, which need whole files (direct mode).
 	ChunksOnly bool
@@ -71,6 +72,8 @@ func (s Server) available(a contracts.Action) bool {
 		return s.AllowImage
 	case a.Action == "search.semantic":
 		return s.Semantic
+	case a.Action == "search.external":
+		return s.External
 	case strings.HasPrefix(a.Action, "graph.") || a.Action == "+context":
 		return s.Graph
 	case a.Action == "files.tree" || a.Action == "files.grep":

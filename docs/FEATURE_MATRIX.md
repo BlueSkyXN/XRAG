@@ -1,6 +1,6 @@
 # 当前功能索引
 
-沿用 F01–F67 编号。表格描述 `0.12.2` 的功能和使用边界。版本、测试环境与已知问题见[当前状态](STATUS.md)。
+沿用 F01–F67 编号。表格描述 `0.12.3` 的功能和使用边界。版本、测试环境与已知问题见[当前状态](STATUS.md)。
 
 ## 资料与构建
 
@@ -37,15 +37,15 @@
 
 | ID | 功能 | 当前行为 |
 |---|---|---|
-| F25 | 关键词/编号 | 严格匹配，默认按块计数。Server 和 Local 支持 `count_by=files`，另报 `matched_chunks` |
+| F25 | 关键词/编号 | 严格匹配，默认按块计数。Server 和 Local 区分 `API_KEY` 和 `API-KEY`，支持 `count_by=files`，另报 `matched_chunks` |
 | F26 | 文件树与原文 | 按 path 读当前文件，按 ref 读固定版本。`refs` 一次读取 1–32 个原文引用，共享字符预算，逐项报告状态 |
-| F27 | grep | 完整原文 RE2，可跨块；total 单位 matches |
+| F27 | grep | 在整文件或入选块范围内进行 RE2 匹配，可跨相邻块。total 单位为 matches。命中未分块内容时可读原文引用，无法保存完整的块范围 |
 | F28 | within/字段 | 固定引用范围与请求过滤，不能隐式扩域 |
 | F29 | scope.expand | 显式扩大实体提及范围，继续应用 filters |
 | F30 | handle/result/cursor | 按原版本翻页，检查身份、期限和撤回。`saved_scope` 给出句柄实际保存的成员数、单位和范围属性 |
 | F31 | +ask | 宽松词法、可选语义/图/重排、RRF 融合。可选一次有界补查。分别检查原因与措施，并对追加整块校验预算 |
 | F32 | +context | 实体、关系、出处与相关已发布 Wiki |
-| F33 | 外部搜索 | 具名 XRAG peer 的实时检索和引用阅读 |
+| F33 | 外部搜索 | 在已登记的 XRAG peer 中检索，沿用原连接的引用按偏移续读和查看上下文 |
 | F34 | Discover | 当前配置与资料能力说明；无模型健康探测调用 |
 | F35 | Trace/资源 | 实际路线与候选摘要；索引/compact/原生 direct 读取路径 |
 | F36 | Embedding | OpenAI 兼容 embeddings；SQLite 精确余弦或 Qdrant。SQLite 可在同一查询中读取新建的二进制向量和旧版 JSON 向量 |

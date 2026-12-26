@@ -6,6 +6,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -36,6 +37,31 @@ type localWords struct {
 	length int
 }
 
+var markupWord = regexp.MustCompile(`[a-zA-Z0-9_][a-zA-Z0-9_.-]*`)
+
+// Local 两侧都忽略词尾的点和连接符，保留标识符内部的连接符。
+// core.Terms 的文档词元还用于持久化稀疏向量，不能在这里改动其格式。
+func localTerms(text string, query bool) []string {
+	terms := core.Terms(text, query)
+	checkMarkup := false
+	for i, term := range terms {
+		terms[i] = strings.TrimRight(term, ".-")
+		checkMarkup = checkMarkup || strings.HasSuffix(terms[i], "_")
+	}
+	if !query && checkMarkup {
+		// 保留原词，同时让 _API_KEY_ 和 __API_KEY__ 可按强调内容命中。
+		for _, word := range markupWord.FindAllString(text, -1) {
+			word = strings.TrimRight(word, ".-")
+			body := strings.Trim(word, "_")
+			n := len(word) - len(strings.TrimLeft(word, "_"))
+			if (n == 1 || n == 2) && len(body) > 0 && len(word)-len(body) == 2*n {
+				terms = append(terms, strings.ToLower(body))
+			}
+		}
+	}
+	return terms
+}
+
 func (idx *localIndex) frequencies(c core.Chunk) *localWords {
 	var w *localWords
 	if idx != nil {
@@ -46,7 +72,7 @@ func (idx *localIndex) frequencies(c core.Chunk) *localWords {
 		w = &localWords{}
 	}
 	w.once.Do(func() {
-		tokens := core.Terms(c.Title+" "+c.Text, false)
+		tokens := localTerms(c.Title+" "+c.Text, false)
 		w.length = len(tokens)
 		w.counts = make(map[string]int)
 		for _, token := range tokens {
@@ -56,22 +82,22 @@ func (idx *localIndex) frequencies(c core.Chunk) *localWords {
 	return w
 }
 
-func (l *Local) Snapshot(ctx context.Context, kbs []string) (core.View, error) {
-	v := core.View{Origin: l.Origin, Mode: "local", At: time.Now(), Documents: []core.Document{}}
-	if !core.Subset(kbs, []string{l.KB}) {
-		return v, core.Err("PERMISSION_DENIED", "local profile has a different KB namespace", 403)
-	}
-	prev := l.index.Load()
-	old := prev
+type localInput struct {
+	path, rel string
+	file      *localFile
+	err       error
+}
+
+func (l *Local) usableIndex(old *localIndex) *localIndex {
 	if old == nil || old.root != l.Root || old.origin != l.Origin || old.kb != l.KB {
-		old = &localIndex{}
+		return &localIndex{}
 	}
-	type input struct {
-		path, rel string
-		file      *localFile
-		err       error
-	}
-	var files []input
+	return old
+}
+
+// 全库检索和按引用读取共享目录边界、文件类型和容量检查。此处只收集元数据。
+func (l *Local) listFiles(ctx context.Context, old *localIndex) ([]localInput, []int, error) {
+	var files []localInput
 	var pending []int
 	var total int64
 	err := filepath.WalkDir(l.Root, func(p string, d fs.DirEntry, err error) error {
@@ -112,9 +138,20 @@ func (l *Local) Snapshot(ctx context.Context, kbs []string) (core.View, error) {
 			pending = append(pending, len(files))
 			file = &localFile{info: info}
 		}
-		files = append(files, input{path: p, rel: rel, file: file})
+		files = append(files, localInput{path: p, rel: rel, file: file})
 		return nil
 	})
+	return files, pending, err
+}
+
+func (l *Local) Snapshot(ctx context.Context, kbs []string) (core.View, error) {
+	v := core.View{Origin: l.Origin, Mode: "local", At: time.Now(), Documents: []core.Document{}}
+	if !core.Subset(kbs, []string{l.KB}) {
+		return v, core.Err("PERMISSION_DENIED", "local profile has a different KB namespace", 403)
+	}
+	prev := l.index.Load()
+	old := l.usableIndex(prev)
+	files, pending, err := l.listFiles(ctx, old)
 	if err != nil {
 		return v, err
 	}
@@ -176,6 +213,38 @@ func (l *Local) Snapshot(ctx context.Context, kbs []string) (core.View, error) {
 	}
 	l.index.CompareAndSwap(prev, next)
 	return v, nil
+}
+
+// 一次续查或批量回读共用一份目录清单。只有实际引用的文件才加载正文，
+// 局部读取也不会替换全库索引。按路径查找时只使用遍历得到的文件。
+func (l *Local) batchDocuments() func(context.Context, string) (core.Document, error) {
+	var old *localIndex
+	var byPath map[string]*localInput
+	return func(ctx context.Context, path string) (core.Document, error) {
+		if err := ctx.Err(); err != nil {
+			return core.Document{}, err
+		}
+		if byPath == nil {
+			old = l.usableIndex(l.index.Load())
+			files, _, err := l.listFiles(ctx, old)
+			if err != nil {
+				return core.Document{}, err
+			}
+			byPath = make(map[string]*localInput, len(files))
+			for i := range files {
+				byPath[files[i].rel] = &files[i]
+			}
+		}
+		f := byPath[path]
+		if f == nil {
+			return core.Document{}, core.Err("REF_GONE", "local file no longer exists", 410)
+		}
+		// 已发布的 localFile 总有版本号。只有本批新建的记录需要加载。
+		if f.file.doc.Edition == "" && f.err == nil {
+			f.file.doc, f.err = l.loadFile(f.path, f.rel, f.file.info, old.files[path])
+		}
+		return f.file.doc, f.err
+	}
 }
 
 // 返回给调用者的切片和可变字段不能影响后续查询。

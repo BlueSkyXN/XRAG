@@ -2,6 +2,8 @@
 
 目标库、字段或可用能力尚未确定时，先用 `kb discover` 核对。带 `--profile team` 的命令假定已按 [README](../README.md#第一次查询) 连接默认演示库 `demo`。带 `--local` 的命令直接读取指定目录。要串起多个动作，见 [Agent 检索实战](AGENT_WORKFLOWS.md)。
 
+从 `0.12.3` 开始，Server 严格统计会区分 `count_by` 和 `--count-by` 等不同写法。使用较早版本的 Server 时，建议用 `files.grep` 核对原文。
+
 ## 按问题选择动作
 
 | 目的 | 动作 | 返回含义 |
@@ -24,9 +26,11 @@
 
 `+ask` 返回检索候选。传 `semantic=false` 可跳过本次查询向量生成。关系、重排和外部检索由各自的选项控制。只有在 `kb discover` 确认已配置 Embedding 后，才使用独立的 `search semantic`。实际采用的路线、候选数与回退原因见 `strategy`、`notes` 和 `trace`。
 
+组合检索会在生成查询向量前检查明确不可用的重排和外部服务、跨库同名外部服务的配置冲突，以及 `external=true` 与 `within` 的冲突。只想在原范围内继续检索时，请省略 `external`。
+
 ## 查询选项
 
-本节使用 `0.12.2`。MCP 客户端先检查 `tools/list` 中对应工具的 `inputSchema`。使用 Server profile 时，Client 与 Server 都需支持这些参数。旧版的文件统计方法见[兼容旧服务](API_MCP.md#兼容旧服务)。
+本节使用 `0.12.3`。MCP 客户端先检查 `tools/list` 中对应工具的 `inputSchema`。使用 Server profile 时，Client 与 Server 都需支持这些参数。旧版的文件统计方法见[兼容旧服务](API_MCP.md#兼容旧服务)。
 
 ### 数文件并保留匹配原文
 
@@ -83,6 +87,8 @@
 
 在演示库里，这条路径有两跳。它们来自同一个块，因此两个 `edges[].evidence_index` 都是 `0`，共享 `data.evidence.reads[0]` 的原文。用各条边的 `evidence` 核对其中不同的摘录。
 
+`graph.neighbors` 按有向关系去重，自环和指回已访问实体的关系各有出处，都会保留。每个实体最多展开一次。`graph.path` 仍只返回不重复经过同一实体的路径。
+
 `graph_neighbors` 和 `graph_path` 可传 `include_evidence=true`。每页最多回读 32 个不同的范围内支撑块，超出数量见 `data.evidence.omitted`。缺少索引或读取不完整时，检查逐项状态，用 `support_refs` 分批补读。翻页继承原查询的取证选择，每页重新分配索引和字符预算。
 
 工作台的“关系”页选择“附上逐跳原文”后，每条关系会显示对应摘录。点击摘录可在原版本中核对上下文。图中只包含已登记关系，任务需要覆盖未标注的现场记录时，还应在原范围内查正文。
@@ -112,13 +118,15 @@
 | `schedule_budget` 字段 | 默认值 | 可选范围与作用 |
 |---|---|---|
 | `max_steps` | 1 | 0 或 1，允许追加的步骤数 |
-| `max_calls` | 1 | 0–4，追加步骤的底层调用上限 |
+| `max_calls` | 1 | 0–4，编号补查或相邻原文回读各计一次，当前最多追加一步 |
 | `max_chars` | 1,200 | 0–20,000，额外字符上限 |
 | `context_lines` | 4 | 1–20，在命中块上下各查多少行 |
 | `max_model_calls` | 0 | 只能为 0 |
 | `allow_hyphen_variants` | 自动 | 省略时仅在检查的首轮候选中未找到原写法才放宽连字符匹配 |
 
 用 `calls_used`、`extra_chars_used` 和 `model_calls_used` 核对实际用量。需要排查时先读 `stop_reason`，再看 `stop_detail` 和可用的 `next_step`。
+
+`max_steps`、`max_calls` 或 `max_chars` 设为 0 时，调度器跳过额外的正文加载、检索和回读。`calls_used` 统计补查动作，单次动作内部可能分批加载候选。编号补查只对最终保留的新增块计算字符数。首轮已找到的原因或措施即使排在下一页，也会参与补查判断；没有名额同时保留已有依据和新增段落时，沿用首轮结果。
 
 | 停止原因 | 下一步 |
 |---|---|
@@ -136,6 +144,10 @@
 | Server | SQLite FTS5 严格匹配与 BM25 排序；支持中文回退规则 | 剥离问句词，以 OR 召回并按 BM25 排序 |
 | local | 本机 MD/TXT 的严格文本扫描与启发式排序 | 共用问句词处理，OR 召回、BM25，最多 500 个词法候选 |
 | direct | Qdrant payload 文本过滤，排序及总数能力有限 | 新集合的 `xrag_terms` 稀疏向量与 Qdrant IDF 提供 BM25 词法排序 |
+
+Server 和 Local 的严格查询按标题和正文中的词元核对编号及带连接符的标识符，忽略大小写和句末点号。例如 `API_KEY` 可以命中 `_API_KEY_`，不会计入 `API-KEY`、`API KEY` 或 `API_KEY_BACKUP`；`E203` 也不会计入 `PRE_E203`、`E203.1` 或 `E203-1`。要区分大小写、核对不同写法或逐处统计出现次数，用 `files.grep`。
+
+`+ask` 清理英文问句词时保留 `A-203`、`in-cluster` 和 `is.valid` 等完整写法，后续仍按宽松规则召回。
 
 问句词处理最多使用 48 个查询词元。Server/direct 的组合路线保留有界候选；重排前最多装配 200 个候选正文。direct 稀疏词法使用固定平均块长度常数，效果需用自己的语料评估。旧集合回退到文本过滤，并返回“集合缺少稀疏词法索引，需要重建”，升级步骤见 [连接说明](CONNECTIONS.md)。
 
@@ -175,11 +187,15 @@ Server 上的原文 `ref` 固定文件版本。普通更新后可继续读仍保
 
 字符区间按规范化文本的 Unicode 码点计算。列表条目带 `content_truncated=true` 时，用该条目的 `ref` 读原文。单条回读如有 `data.next_offset`，继续用同一 `ref` 并把它传给 `offset`，直到返回空值。
 
-`files.grep` 按完整原文执行 RE2 匹配，可跨分块；不把不连续的 `within` 区间拼成一段文本：
+外部 XRAG 的结果请在原连接上用单条 `ref` 回读。`offset`、`length` 和 `context_lines` 由原服务按对应版本处理。返回的 `data.ref` 仍可在本机续读，依赖原结果缓存和外部服务可用。
+
+`files.grep` 在整文件范围内读取完整原文，包括文件头。传入块范围时只扫描入选块，可跨相邻块匹配，跳过文件头等未分块内容，也不拼接有间隔的区段。
 
 ```bash
 ./bin/xrag files grep --profile team --data '{"pattern":"E20[0-9]"}'
 ```
+
+匹配引用指向原文区间，续查句柄则保存这些区间所在的块。如果有命中落在块外，默认返回全部匹配和说明，省略句柄。`save_scope=required` 会返回 `CAPABILITY_UNAVAILABLE`。此时可直接读命中引用，或用 `files.tree` 建立文件范围后再查。
 
 ## 范围与分页
 
@@ -192,6 +208,8 @@ Server 上的原文 `ref` 固定文件版本。普通更新后可继续读仍保
 ```
 
 `within` 绑定文件版本/片段范围，后续过滤继续缩小它。`scope.expand` 才会显式扩大到相关实体提及块，并继续应用请求 filters。`files.tree` 的 handle 是否完整取决于整个结果是否能装入缓存窗口。
+
+Local 续查和按引用回读时仍检查目录及文件大小、数量上限，只加载范围或引用涉及的文件正文。其他文件的内容改动、编码错误不影响这次读取。入选文件发生变化时需要重新检索。整文件范围可以包含空文件和只有文件头的文件。
 
 ```mermaid
 sequenceDiagram

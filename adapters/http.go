@@ -155,6 +155,10 @@ func Secret(ref string) (string, error) {
 var HTTP = &http.Client{Timeout: 45 * time.Second, CheckRedirect: func(r *http.Request, via []*http.Request) error { return http.ErrUseLastResponse }}
 
 func Call(ctx context.Context, method, uri string, headers map[string]string, body, out any) error {
+	return callWithErrorDecoder(ctx, method, uri, headers, body, out, nil)
+}
+
+func callWithErrorDecoder(ctx context.Context, method, uri string, headers map[string]string, body, out any, decode func(int, []byte) error) error {
 	var reader io.Reader
 	if body != nil {
 		b, e := json.Marshal(body)
@@ -194,6 +198,11 @@ func Call(ctx context.Context, method, uri string, headers map[string]string, bo
 		return core.Err("BACKEND_UNAVAILABLE", "backend response exceeds 16 MiB", 503)
 	}
 	if res.StatusCode < 200 || res.StatusCode >= 300 {
+		if decode != nil {
+			if err := decode(res.StatusCode, b); err != nil {
+				return err
+			}
+		}
 		return core.Err("BACKEND_UNAVAILABLE", fmt.Sprintf("backend returned HTTP %d", res.StatusCode), 503)
 	}
 	if meter != nil {

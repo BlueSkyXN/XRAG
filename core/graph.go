@@ -202,6 +202,7 @@ func GraphQuery(action string, q Request, v View, chunks map[string]Chunk, ss []
 	front := []walk{{from, []string{from}, nil}}
 	out := []Item{}
 	seenEdges := map[string]bool{}
+	visited := map[string]bool{from: true}
 	expansions := 0
 	complete := true
 	for depth := 0; depth < hops && len(front) > 0; depth++ {
@@ -219,10 +220,25 @@ func GraphQuery(action string, q Request, v View, chunks map[string]Chunk, ss []
 				if dest == "" {
 					continue
 				}
+				if action == "graph.neighbors" && seenEdges[key] {
+					continue
+				}
 				expansions++
 				if expansions > budget {
 					complete = false
 					break
+				}
+				if action == "graph.neighbors" {
+					// 关系按有向边去重。自环和指向已访问节点的边仍有独立出处，
+					// 只需避免重复展开终点，不能像路径查询一样跳过整条边。
+					seenEdges[key] = true
+					names := ed.s[0]
+					out = append(out, Item{Kind: "relation", KB: names.KB, From: names.From, To: names.To, Relation: names.Relation, Supports: len(ed.s), Edges: ed.s, Refs: refsOf(ed.s)})
+					if !visited[dest] {
+						visited[dest] = true
+						next = append(next, walk{node: dest})
+					}
+					continue
 				}
 				cycle := false
 				for _, n := range w.nodes {
@@ -237,12 +253,6 @@ func GraphQuery(action string, q Request, v View, chunks map[string]Chunk, ss []
 				nodes := append(append([]string{}, w.nodes...), dest)
 				if action == "graph.path" && dest == target {
 					out = append(out, Item{Kind: "path", Nodes: nodes, Edges: edges, Refs: refsOf(edges), Supports: len(edges)})
-				}
-				// A relation cites its own supports; the hops that reached it are listed as their own relations.
-				if action == "graph.neighbors" && !seenEdges[key] {
-					seenEdges[key] = true
-					names := ed.s[0]
-					out = append(out, Item{Kind: "relation", KB: names.KB, From: names.From, To: names.To, Relation: names.Relation, Supports: len(ed.s), Edges: ed.s, Refs: refsOf(ed.s)})
 				}
 				next = append(next, walk{dest, nodes, edges})
 			}

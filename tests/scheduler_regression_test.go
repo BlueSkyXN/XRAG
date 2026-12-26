@@ -1,0 +1,172 @@
+package tests
+
+import (
+	"context"
+	"slices"
+	"testing"
+	"unicode/utf8"
+
+	"github.com/BlueSkyXN/XRAG/core"
+	"github.com/BlueSkyXN/XRAG/internal/store"
+)
+
+func TestScheduleOriginalCodeSpelling(t *testing.T) {
+	for _, spelling := range []string{"Ｍ－１０", "M‑10"} {
+		for _, e := range retrievalEngines(t, map[string]string{"module.md": "模块 " + spelling + " 用于隔离。", "bolt.md": "M10 螺栓。"}) {
+			t.Run(e.Mode+"/"+spelling, func(t *testing.T) {
+				req := core.Request{Q: spelling, Schedule: boolP(true), Semantic: boolP(false)}
+				got := run(t, e, "+ask", req)
+				rep, _ := core.ExtractScheduleReport(got.Strategy)
+				if len(got.Items) != 1 || got.Items[0].Path != "module.md" || rep.CodeVariantMode != "fullwidth_only" {
+					t.Fatalf("原写法已命中仍放宽连字符限制：%+v", rep)
+				}
+				req.ScheduleBudget = &core.ScheduleBudget{AllowHyphenVariants: boolP(true)}
+				loose := run(t, e, "+ask", req)
+				if len(loose.Items) != 2 || loose.Items[0].Path != "module.md" || loose.Items[1].Path != "bolt.md" {
+					t.Fatalf("显式放宽时应保留原写法优先级：%+v", loose.Items)
+				}
+			})
+		}
+	}
+}
+
+func TestScheduleVariantBudgetAfterPerFile(t *testing.T) {
+	for _, e := range retrievalEngines(t, map[string]string{"a.md": "## 甲\nＥ２０３\n\n## 乙\nＥ２０３", "b.md": "## 丙\nＥ２０３ 备件。"}) {
+		t.Run(e.Mode, func(t *testing.T) {
+			req := core.Request{Q: "E203", Schedule: boolP(true), Semantic: boolP(false), PerFile: 1, ScheduleBudget: &core.ScheduleBudget{MaxChars: intP(24)}}
+			got := run(t, e, "+ask", req)
+			rep, _ := core.ExtractScheduleReport(got.Strategy)
+			if len(got.Items) != 2 || got.Items[0].Path == got.Items[1].Path || rep.StopReason != core.ScheduleStopCompleted || rep.AddedCandidates != 2 || rep.CallsUsed != 1 {
+				t.Fatalf("同文件被裁剪的块挤占了其他文件的预算：%+v", rep)
+			}
+			n := utf8.RuneCountInString(got.Items[0].Text) + utf8.RuneCountInString(got.Items[1].Text)
+			step := rep.Steps[0]
+			if n > 24 || rep.ExtraCharsUsed != n || step.CharsUsed != n || !slices.Equal(step.TargetRefs, []string{got.Items[0].Ref, got.Items[1].Ref}) {
+				t.Fatalf("预算和引用应只统计保留块：n=%d step=%+v", n, step)
+			}
+			if e.Mode == "server" {
+				e.MaxItems, req.Limit = 1, 1
+				one := run(t, e, "+ask", req)
+				rep, _ = core.ExtractScheduleReport(one.Strategy)
+				if one.Returned != 1 || rep.StopReason != core.ScheduleStopCompleted || rep.AddedCandidates != 1 || rep.ExtraCharsUsed != utf8.RuneCountInString(one.Items[0].Text) ||
+					rep.Steps[0].AddedHits != 1 || !slices.Equal(rep.Steps[0].TargetRefs, []string{one.Items[0].Ref}) {
+					t.Fatalf("容量为 1 时应保留一条已核实的变体：%+v", rep)
+				}
+			}
+		})
+	}
+}
+
+func TestSchedulePreservesLaterPageEvidence(t *testing.T) {
+	const body = "## 现象\n运行中断。\n\n## 原因\n运行过程中设备掉电。\n\n## 联系人\n技术支持部门。"
+	for _, e := range retrievalEngines(t, map[string]string{"gap.md": body}) {
+		t.Run(e.Mode, func(t *testing.T) {
+			req := core.Request{Q: "为什么运行中断", Limit: 1, PerFile: 2, Semantic: boolP(false)}
+			base := run(t, e, "+ask", req)
+			page := run(t, e, "results.page", core.Request{ResultID: base.ResultID, Cursor: base.NextCursor})
+			if len(page.Items) != 1 || !hasAgentHitText(page.Items, "设备掉电") {
+				t.Fatal("复现条件要求第二页已有原因")
+			}
+			req.Schedule = boolP(true)
+			got := run(t, e, "+ask", req)
+			rep, _ := core.ExtractScheduleReport(got.Strategy)
+			next := run(t, e, "results.page", core.Request{ResultID: got.ResultID, Cursor: got.NextCursor})
+			if rep.StopReason != core.ScheduleStopNotTriggered || rep.CallsUsed != 0 || rep.AddedCandidates != 0 || len(next.Items) != 1 || next.Items[0].Ref != page.Items[0].Ref {
+				t.Fatalf("已有原因应保留且无需回读：%+v", rep)
+			}
+		})
+	}
+}
+
+// 用真实的 compact 仓储对照关调度时的 I/O，排除正常分页读取。
+type scheduleCountingStore struct {
+	*store.Store
+	hydrates, lexical, reads int
+}
+
+func (s *scheduleCountingStore) HydrateItems(ctx context.Context, items []core.Item) ([]core.Item, error) {
+	s.hydrates++
+	return s.Store.HydrateItems(ctx, items)
+}
+func (s *scheduleCountingStore) RelaxedLexical(ctx context.Context, v core.View, q string) ([]core.Ranked, error) {
+	s.lexical++
+	return s.Store.RelaxedLexical(ctx, v, q)
+}
+func (s *scheduleCountingStore) Read(ctx context.Context, ref core.Ref) (core.Document, *core.Chunk, string, error) {
+	s.reads++
+	return s.Store.Read(ctx, ref)
+}
+
+func TestScheduleZeroBudgetSkipsExtraIO(t *testing.T) {
+	s, e := setup(t)
+	pub(t, s, "gap.txt", "现象：运行中断。")
+	pub(t, s, "code.md", "模块 M-10。")
+	for _, q := range []string{"为什么运行中断", "M-10"} {
+		req := core.Request{Q: q, Semantic: boolP(false)}
+		base := &scheduleCountingStore{Store: s}
+		e.Repo = base
+		initial := run(t, e, "+ask", req)
+		for _, budget := range []*core.ScheduleBudget{{MaxCalls: intP(0)}, {MaxSteps: intP(0)}, {MaxChars: intP(0)}} {
+			counts := &scheduleCountingStore{Store: s}
+			e.Repo = counts
+			req.Schedule, req.ScheduleBudget = boolP(true), budget
+			got := run(t, e, "+ask", req)
+			rep, _ := core.ExtractScheduleReport(got.Strategy)
+			if *counts != *base || rep.StopReason != core.ScheduleStopBudgetExhausted || !rep.FallbackToBaseline || rep.CallsUsed != 0 || rep.StepsExecuted != 0 || !slices.Equal(extractIDs(initial.Items), extractIDs(got.Items)) {
+				t.Fatalf("%s 零预算下回填、检索、回读次数从 (%d,%d,%d) 变为 (%d,%d,%d)，报告为 %+v", q,
+					base.hydrates, base.lexical, base.reads, counts.hydrates, counts.lexical, counts.reads, rep)
+			}
+		}
+	}
+}
+
+func TestScheduleOnlyAddsMissingSection(t *testing.T) {
+	const body = "## 现象\n运行中断。\n\n## 原因\n运行过程中设备掉电。\n\n## 联系人\n技术支持部门。"
+	for _, e := range retrievalEngines(t, map[string]string{"gap.md": body}) {
+		t.Run(e.Mode, func(t *testing.T) {
+			req := core.Request{Q: "为什么运行中断，怎么办", PerFile: 2, Semantic: boolP(false)}
+			base := run(t, e, "+ask", req)
+			if len(base.Items) != 2 || !hasAgentHitText(base.Items, "设备掉电") {
+				t.Fatal("复现条件要求仅有现象和原因")
+			}
+			req.Schedule = boolP(true)
+			got := run(t, e, "+ask", req)
+			rep, _ := core.ExtractScheduleReport(got.Strategy)
+			if rep.StopReason != core.ScheduleStopBudgetExhausted || !rep.FallbackToBaseline || rep.CallsUsed != 0 || !slices.Equal(extractIDs(base.Items), extractIDs(got.Items)) {
+				t.Fatalf("每文件仅有两个名额，应保留已有原因：%+v", rep)
+			}
+			req.PerFile = 3
+			got = run(t, e, "+ask", req)
+			rep, _ = core.ExtractScheduleReport(got.Strategy)
+			if rep.StopReason != core.ScheduleStopNoNewEvidence || !rep.FallbackToBaseline || rep.CallsUsed != 1 || rep.AddedCandidates != 0 || rep.Readback != nil || rep.ExtraCharsUsed != 0 || rep.Steps[0].CharsUsed != 0 || !slices.Equal(extractIDs(base.Items), extractIDs(got.Items)) {
+				t.Fatalf("缺措施时不应拿联系人充数：%+v", rep)
+			}
+		})
+	}
+}
+
+func TestScheduleKeepsEvidenceOutsideNeighborWindow(t *testing.T) {
+	const body = "## 现象\n运行中断。\n\n## 处理\n重启应用。\n如仍异常请联系值班人员。\n\n## 原因\n运行过程中设备掉电。"
+	for _, e := range retrievalEngines(t, map[string]string{"gap.md": body}) {
+		req := core.Request{Q: "为什么运行中断，怎么办", PerFile: 2, Semantic: boolP(false)}
+		base := run(t, e, "+ask", req)
+		req.Schedule = boolP(true)
+		got := run(t, e, "+ask", req)
+		rep, _ := core.ExtractScheduleReport(got.Strategy)
+		if !hasAgentHitText(base.Items, "设备掉电") || !slices.Equal(extractIDs(base.Items), extractIDs(got.Items)) || rep.CallsUsed != 0 || rep.StopReason != core.ScheduleStopBudgetExhausted {
+			t.Fatalf("%s: 首轮命中的原因被相邻处理段替换：%+v", e.Mode, rep)
+		}
+	}
+}
+
+func TestScheduleSkipsReadWhenWindowAlreadyCovered(t *testing.T) {
+	s, e := setup(t)
+	pub(t, s, "gap.md", "## 现象\n运行中断。\n\n## 联系人\n运行维护部门。")
+	counts := &scheduleCountingStore{Store: s}
+	e.Repo = counts
+	got := run(t, e, "+ask", core.Request{Q: "为什么运行中断", Schedule: boolP(true), Semantic: boolP(false)})
+	rep, _ := core.ExtractScheduleReport(got.Strategy)
+	if got.Returned != 2 || counts.reads != 0 || rep.CallsUsed != 0 || rep.StopReason != core.ScheduleStopNoNewEvidence {
+		t.Fatalf("窗口内已无新块，仍回读 %d 次：%+v", counts.reads, rep)
+	}
+}

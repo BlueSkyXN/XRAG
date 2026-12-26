@@ -32,6 +32,14 @@ func TestLexicalSparseCollision(t *testing.T) {
 }
 
 func TestLexicalSparseQueryTerms(t *testing.T) {
+	for _, term := range []string{"E203.", "README.md.", "A-203."} {
+		if !reflect.DeepEqual(LexicalSparse(term, true).Indices, LexicalSparse(term, false).Indices) {
+			t.Errorf("question stripping changed a v1 token: %s", term)
+		}
+	}
+	if !reflect.DeepEqual(LexicalSparse("What is A-203?", true).Indices, LexicalSparse("A-203", false).Indices) {
+		t.Fatal("question must keep the identifier indexed by the v1 document tokenizer")
+	}
 	if !reflect.DeepEqual(LexicalSparse("如何排查日志丢失", true), LexicalSparse("排查日志丢失", true)) {
 		t.Fatal("question stripping")
 	}

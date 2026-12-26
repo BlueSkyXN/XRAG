@@ -352,10 +352,15 @@ func (s *Store) RelaxedLexical(ctx context.Context, v core.View, q string) ([]co
 
 func (s *Store) lexical(ctx context.Context, v core.View, q string, relaxed bool) ([]core.Ranked, error) {
 	query := core.DictionaryQuery
-	sql := "SELECT chunk_id,bm25(fts) AS score FROM fts WHERE fts MATCH ? AND chunk_id IN(SELECT value FROM json_each(?)) ORDER BY score,chunk_id LIMIT 50001"
+	sql := "SELECT chunk_id,bm25(fts) AS score FROM fts WHERE fts MATCH ? AND chunk_id IN(SELECT value FROM json_each(?))"
+	var guardArgs []any
 	if relaxed {
 		query = core.RelaxedDictionaryQuery
-		sql = "SELECT chunk_id,bm25(fts) AS score FROM fts WHERE fts MATCH ? AND chunk_id IN(SELECT value FROM json_each(?)) ORDER BY score,chunk_id LIMIT 500"
+		sql += " ORDER BY score,chunk_id LIMIT 500"
+	} else {
+		var guard string
+		guard, guardArgs = strictIdentifierFilter(q)
+		sql += guard + " ORDER BY score,chunk_id LIMIT 50001"
 	}
 	groups := map[string]map[string]bool{}
 	words := map[string][]string{}
@@ -382,7 +387,8 @@ func (s *Store) lexical(ctx context.Context, v core.View, q string, relaxed bool
 			return nil, e
 		}
 		e = s.DB.Do(ctx, func(c *db.Conn) error {
-			rows, e := c.Query(sql, expression, core.JSON(sortedMapIDs(ids)))
+			args := append([]any{expression, core.JSON(sortedMapIDs(ids))}, guardArgs...)
+			rows, e := c.Query(sql, args...)
 			if e != nil {
 				return e
 			}

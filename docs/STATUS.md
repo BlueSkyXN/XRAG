@@ -1,5 +1,11 @@
 # 当前版本、验证范围与已知问题
 
+## 从 0.12.2 升级
+
+`0.12.3` 修正了编号和字段名的严格统计、范围内检索和原文续读。存储格式、引用编码和调度默认值保持不变，无需重建索引。升级 Server 和 Client 后重启已有的 stdio MCP 进程。要按新规则统计标识符，请重新查询，旧结果的翻页仍沿用原来的结果集。
+
+使用 `files.grep` 匹配文件头等未分块内容时，命中引用仍可读取。若需要后续范围，请先用 `files.tree` 建立文件范围。具体行为见[检索与取证](RETRIEVAL.md#阅读原文)。
+
 ## 从 0.12.1 升级
 
 `0.12.2` 优化了[本地目录连续查询](CONNECTIONS.md#serverlocaldirect)和 [SQLite 向量读取](OPERATIONS.md#构建模式)。升级 Client 后，重启对应的 MCP 进程即可使用新的本地检索逻辑。升级 Server 后，旧库可以直接查询，新构建的 SQLite 向量会多占用一份二进制存储空间。无需修改配置或手工迁移数据。
@@ -22,9 +28,9 @@
 
 | 项目 | 当前值 / 含义 |
 |---|---|
-| 发行版本 | [v0.12.2](https://github.com/BlueSkyXN/XRAG/releases/tag/v0.12.2)，发布日期与 7 个附件以 Release 为准 |
-| 源码版本常量 | `core.Version=0.12.2`；构建提交另由 `core.Commit` 标识 |
-| 本版图片功能 | HTTP/CLI/MCP 路径与预算用量，见 [IMAGE_DESCRIBE.md](IMAGE_DESCRIBE.md) |
+| 发行版本 | [v0.12.3](https://github.com/BlueSkyXN/XRAG/releases/tag/v0.12.3)，发布日期与 7 个附件以 Release 为准 |
+| 源码版本常量 | `core.Version=0.12.3`；构建提交另由 `core.Commit` 标识 |
+| 图片描述 | HTTP/CLI/MCP 路径与预算用量，见 [IMAGE_DESCRIBE.md](IMAGE_DESCRIBE.md) |
 | SQLite 存储标记 | `store_schema=demo9`；更早 Demo 存储无自动迁移 |
 | 常规检索响应 | `schema_version=0.7-demo`，用于识别响应格式 |
 | MCP 协议 | 2025-11-25 / 2025-06-18 / 2025-03-26 的已实现能力 |
@@ -47,6 +53,7 @@
 
 | 对象 | 可核验依据 | 覆盖边界 |
 |---|---|---|
+| 0.12.3 检索与回读（2026-12-26） | 使用 0.12.2 创建的临时库验证了旧引用、游标和句柄。可复查[标识符](../tests/retrieval_boundaries_test.go)、[范围和原文](../tests/query_scope_regression_test.go)以及[补查预算](../tests/scheduler_regression_test.go) | 使用项目文档和合成语料，外部回读使用两个本机测试服务。未测生产并发和商业模型效果 |
 | 0.12.0 查询与取证（2026-12-20） | 本地 Go 竞态测试通过 498 项，跳过 3 项。Python 通过 75 项。工作台通过 7 项 HTTP 与 55 项 Chromium 检查。可复查[范围与补查](../tests/agent_query_test.go)、[原文取证](../tests/source_reads_test.go)、[输出契约](../tests/agent_output_test.go)和[工作台检查](../scripts/smoke_workbench.py) | macOS arm64，基于 `c064a0a` 的本地候选构建。跳过 Linux 原生文件监听与两个可选资源实验。Direct 使用受控后端 |
 | 0.12.0 检索对照（2026-12-20） | [路线评测](../scripts/route_eval.py)与 `0.11.0` 逐项比较，610 条记录的判分一致。[Agent 对照](DEVELOPMENT.md#agent-工具开销与任务对照)另外使用 20 道合成题，每题重复两次 | 使用固定策略和本机模拟模型。真实 Agent 自主选工具、商业模型效果与费用、生产语料表现及真实 Neo4j / Qdrant 联调仍需单独验证 |
 | 查询内核与 Agent 契约合并前基线（2026-12-16） | [ci，45399bd](https://github.com/BlueSkyXN/XRAG/actions/runs/49778685141)、[image，45399bd](https://github.com/BlueSkyXN/XRAG/actions/runs/49778685104)、[direct-recall，45399bd](https://github.com/BlueSkyXN/XRAG/actions/runs/49778685084) 均核查为成功 | CI Linux（Go `-race`/vet、71 项 Python、Chromium 工作台、源码/Linux 打包解包、容器冒烟、Qdrant 1.13.6 + 固定 hash 向量基线）；未覆盖真实商业模型与真实 Neo4j |

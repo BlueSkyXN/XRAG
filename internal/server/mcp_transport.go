@@ -86,9 +86,10 @@ func (a *App) serveMCP(w http.ResponseWriter, r *http.Request, p store.Principal
 	}
 	// Tools follow read-only query capability, as kb.discover does. Capabilities also
 	// checks build plugins and remains the system-page build diagnostic.
-	semantic := false
+	semantic, external := false, false
 	if assembly, er := a.queryAssembler().Assemble(r.Context(), visible); er == nil {
 		semantic = assembly.Semantic
+		external = assembly.External
 	}
 	groups := r.URL.Query().Get("toolsets")
 	if groups == "" {
@@ -100,7 +101,7 @@ func (a *App) serveMCP(w http.ResponseWriter, r *http.Request, p store.Principal
 		writeOK = writeOK && id.Scopes["xrag:write"]
 		tasksOK = id.Scopes["xrag:research"]
 	}
-	s := mcp.Server{Assets: true, AllowImage: true, AllowTasks: tasksOK, AllowWrite: writeOK, Semantic: semantic, Graph: true, Toolsets: groups,
+	s := mcp.Server{Assets: true, AllowImage: true, AllowTasks: tasksOK, AllowWrite: writeOK, Semantic: semantic, External: external, Graph: true, Toolsets: groups,
 		Execute: func(ctx context.Context, action string, b []byte) (any, error) {
 			if id != nil && !id.Scopes[mcpRequiredScope(action)] {
 				return nil, core.Err("INSUFFICIENT_SCOPE", mcpRequiredScope(action)+" scope required", 403)

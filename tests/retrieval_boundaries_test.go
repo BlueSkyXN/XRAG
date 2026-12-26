@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -62,5 +63,110 @@ func TestSyntheticRetrievalBoundaries(t *testing.T) {
 				})
 			}
 		})
+	}
+}
+
+func retrievalEngines(t *testing.T, docs map[string]string) []*core.Engine {
+	t.Helper()
+	s, server := setup(t)
+	root := t.TempDir()
+	for path, body := range docs {
+		pub(t, s, path, body)
+		must(t, os.WriteFile(filepath.Join(root, path), []byte(body), 0600))
+	}
+	local := &core.Engine{Mode: "local", Repo: &adapters.Local{Root: root, KB: "demo", Origin: "local-test", CacheDir: t.TempDir()}}
+	return []*core.Engine{server, local}
+}
+
+func TestIdentifierQuestionsAndSentenceEnd(t *testing.T) {
+	for _, e := range retrievalEngines(t, map[string]string{
+		"goal.md":  "A-203. Use in-cluster. Check is.valid. See README.md. Retry E203.",
+		"noise.md": "B-203. Error number 203. Check cluster and valid.",
+	}) {
+		for action, queries := range map[string][]string{
+			"+ask":           {"A-203 是什么", "What is A-203?", "in-cluster", "is.valid.", "README.md", "E203"},
+			"search.keyword": {"A-203", "in-cluster", "is.valid", "README.md", "E203", "E203."},
+		} {
+			for _, q := range queries {
+				got := run(t, e, action, core.Request{Q: q})
+				if got.Returned != 1 || got.Items[0].Path != "goal.md" {
+					t.Errorf("%s %s %q: expected only goal.md, got %v", e.Mode, action, q, got.Items)
+				}
+			}
+		}
+	}
+}
+
+func TestStrictIdentifierCountsBeforeSelection(t *testing.T) {
+	s, server := setup(t)
+	root := t.TempDir()
+	for path, body := range map[string]string{
+		"one.md":   "# First\nAPI_KEY. search.keyword... A-203.\n## Second\nAPI_KEY search.keyword A-203",
+		"two.md":   "api_key SEARCH.KEYWORD a-203",
+		"dict.md":  "API_KEY search.keyword A-203",
+		"alias.md": "API KEY API.KEY API-KEY search.keyword A-203",
+		"part.md":  "API_KEY search keyword search.keyword.extra A-203",
+		"code.md":  "API_KEY search.keyword A-203-1 A.203 A 203",
+		"long.md":  "PRE_API_KEY API_KEY_BACKUP search.keyword A-203",
+	} {
+		var dict []string
+		if path == "dict.md" || path == "long.md" {
+			dict = []string{"API_KEY"}
+		}
+		pubInKBWithDict(t, s, "demo", path, body, dict)
+		must(t, os.WriteFile(filepath.Join(root, path), []byte(body), 0600))
+	}
+	local := &core.Engine{Mode: "local", Repo: &adapters.Local{Root: root, KB: "demo", Origin: "strict", CacheDir: t.TempDir()}}
+	req := core.Request{Q: "api_key search.keyword A-203.", CountBy: "files", RequireComplete: true, PerFile: 1}
+	check := func(e *core.Engine, q core.Request, returned int) {
+		t.Helper()
+		got := run(t, e, "search.keyword", q)
+		if got.Total.Value == nil || *got.Total.Value != 3 || got.MatchedChunks == nil || *got.MatchedChunks != 4 || got.Returned != returned {
+			t.Fatalf("%s: expected 3 files / 4 chunks and %d results, got %+v", e.Mode, returned, got)
+		}
+		for _, it := range got.Items {
+			if it.Path != "one.md" && it.Path != "two.md" && it.Path != "dict.md" {
+				t.Errorf("%s: identifier mismatch in %s", e.Mode, it.Path)
+			}
+		}
+	}
+	for _, e := range []*core.Engine{server, local} {
+		check(e, req, 3)
+		scoped := req
+		scoped.Within = run(t, e, "files.tree", core.Request{SaveScope: "required"}).Handle
+		if scoped.Within == "" {
+			t.Fatal("missing tree scope")
+		}
+		check(e, scoped, 3)
+	}
+	// 缓存窗口小于命中数，索引路径另行聚合，必须与完整选择使用同一过滤条件。
+	server.MaxItems = 1
+	check(server, req, 1)
+}
+
+func TestStrictIdentifierBoundaries(t *testing.T) {
+	docs := map[string]string{
+		"plain.md":  "E203. API_KEY",
+		"anchor.md": "统计提到-e203-的文件",
+		"em.md":     "_API_KEY_",
+		"bold.md":   "__API_KEY__.",
+		"long.md":   "PRE_E203 E203.1 E203-1 E203_1 PRE_API_KEY API_KEY_BACKUP API_KEY_",
+		"split.md":  "API-KEY API.KEY API KEY E-203",
+	}
+	for _, e := range retrievalEngines(t, docs) {
+		scope := run(t, e, "files.tree", core.Request{SaveScope: "required"})
+		for _, within := range []string{"", scope.Handle} {
+			for q, want := range map[string][]string{"E203": {"plain.md", "anchor.md"}, "API_KEY": {"plain.md", "em.md", "bold.md"}} {
+				got := run(t, e, "search.keyword", core.Request{Q: q, Within: within, CountBy: "files", RequireComplete: true})
+				if got.Returned != len(want) || *got.Total.Value != len(want) || *got.MatchedChunks != len(want) {
+					t.Errorf("%s %s: want %v, got %d files and %d chunks", e.Mode, q, want, *got.Total.Value, *got.MatchedChunks)
+				}
+				for _, hit := range got.Items {
+					if !slices.Contains(want, hit.Path) {
+						t.Errorf("%s %s: unexpected hit in %s", e.Mode, q, hit.Path)
+					}
+				}
+			}
+		}
 	}
 }
