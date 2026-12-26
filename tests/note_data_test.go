@@ -113,6 +113,83 @@ func TestNoteMetadataAndBacklinks(t *testing.T) {
 	})
 }
 
+func TestNoteBacklinksResolveWithinSourceMount(t *testing.T) {
+	root := t.TempDir()
+	wiki, markdown := "[[ops/gate#Reset]]", "[入口](../ops/gate.md#Reset)"
+	for p, body := range map[string]string{
+		"ops/gate.md":     "# 新手册\n## Reset\n步骤一",
+		"ops-old/gate.md": "# 旧手册\n## Reset\n步骤二",
+		"log/a.md":        "---\nrecord_id: A1\n---\n见 " + wiki,
+		"log/b.md":        "---\nrecord_id: A2\n---\n见 " + markdown,
+		"log/c.md":        "---\nrecord_id: A3\n---\n见 [[ops-old/gate#Reset]]",
+		"log/out.md":      "[越出来源](../../outside.md#Reset)\n[[manual/ops/gate#Explicit]]",
+	} {
+		name := filepath.Join(root, p)
+		must(t, os.MkdirAll(filepath.Dir(name), 0700))
+		must(t, os.WriteFile(name, []byte(body), 0600))
+	}
+	s, _ := setup(t)
+	server := compactEngine7(s)
+	local := &core.Engine{Repo: &adapters.Local{KB: "demo", Root: root, Origin: "notes", CacheDir: t.TempDir()}, Mode: "local"}
+	mount := func(id, prefix string) {
+		t.Helper()
+		must(t, s.AddSource(ctx, store.Source{KB: "demo", ID: id, Kind: "path", Root: root, Mount: prefix}))
+		j := claim(t, s, "build", map[string]any{"mode": "incremental"})
+		(&build.Builder{Store: s}).Execute(ctx, j)
+		job, err := s.Job(ctx, j.ID)
+		must(t, err)
+		if job.State != "succeeded" {
+			t.Fatal(job.Error)
+		}
+	}
+	check := func(e *core.Engine, target, prefix string) {
+		t.Run(e.Mode+"/"+target, func(t *testing.T) {
+			r := run(t, e, "search.notes", core.Request{LinkedTo: target, RequireComplete: true, SaveScope: "required"})
+			if r.Returned != 2 || r.Total.Value == nil || *r.Total.Value != 2 || r.SavedScope == nil || r.SavedScope.Members != 2 || r.SavedScope.Unit != "files" || r.Handle == "" {
+				t.Fatalf("期望两份反链笔记，命中 %d 份，范围 %+v", r.Returned, r.SavedScope)
+			}
+			for i, want := range []struct{ path, mark string }{{"log/a.md", wiki}, {"log/b.md", markdown}} {
+				it := r.Items[i]
+				if it.Path != prefix+want.path || it.LineStart != 4 || it.LineEnd != 4 || len(it.Refs) != 1 {
+					t.Fatalf("期望 %s 第 4 行，实际 %s 第 %d 行", prefix+want.path, it.Path, it.LineStart)
+				}
+				read := run(t, e, "files.read", core.Request{Ref: it.Refs[0]}).Data.(core.ReadData)
+				if read.Path != it.Path || read.Text != want.mark {
+					t.Fatalf("回读得到 %s %q", read.Path, read.Text)
+				}
+			}
+			count := run(t, e, "data.aggregate", core.Request{Within: r.Handle, DistinctBy: "fields.record_id", RequireComplete: true}).Data.(map[string]any)
+			if count["matched_files"] != 2 || count["distinct_count"] != 2 {
+				t.Fatalf("反链范围统计有误：%+v", count)
+			}
+			again := run(t, e, "search.notes", core.Request{Within: r.Handle, LinkedTo: "ops/gate#Reset", RequireComplete: true})
+			if again.Returned != 2 {
+				t.Fatalf("范围内按来源相对路径只找回 %d 份", again.Returned)
+			}
+		})
+	}
+	check(local, "ops/gate#Reset", "")
+	mount("primary", "manual")
+	check(server, "ops/gate#Reset", "manual/")
+	for target, want := range map[string]int{
+		"gate#Reset": 3, "ops-old/gate#Reset": 1, "outside#Reset": 0,
+		"manual/gate#Reset": 0, "ops/gate#Other": 0, "manual/ops/gate#Explicit": 1,
+	} {
+		if got := run(t, server, "search.notes", core.Request{LinkedTo: target}).Returned; got != want {
+			t.Errorf("%s 命中 %d 份，期望 %d 份", target, got, want)
+		}
+	}
+	// 相对链接中恰好也有名为 manual 的子目录。它不能被当成另一来源的挂载。
+	must(t, os.WriteFile(filepath.Join(root, "log/nested.md"), []byte("[其他手册](../manual/ops/gate.md#Reset)"), 0600))
+	mount("secondary", "manual-old/team")
+	check(server, "manual/ops/gate#Reset", "manual/")
+	check(server, "manual-old/team/ops/gate.md#Reset", "manual-old/team/")
+	nested := run(t, server, "search.notes", core.Request{LinkedTo: "manual-old/team/manual/ops/gate#Reset"})
+	if nested.Returned != 1 || nested.Items[0].Path != "manual-old/team/log/nested.md" {
+		t.Fatal("嵌套目录的完整路径未准确命中")
+	}
+}
+
 func TestAskRecoversAnExactSectionOutsideThe500CandidateWindow(t *testing.T) {
 	log := "# 维修记录\n" + strings.Repeat("## 摘录\nZX-713 ZX-713 ZX-713\n", 520)
 	guide := "# 手册\ncoveronly\n## ZX-713\n" + strings.Repeat("先确认开关状态。", 80)

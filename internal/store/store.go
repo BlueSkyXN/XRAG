@@ -269,6 +269,24 @@ func (s *Store) Sources(ctx context.Context, kb string) ([]Source, error) {
 	})
 	return out, e
 }
+
+// SourceMounts 只取查询所选库的挂载关系。来源 ID 在库内唯一，不能用它猜挂载路径。
+func (s *Store) SourceMounts(ctx context.Context, kbs []string) (map[string]map[string]string, error) {
+	mounts := map[string]map[string]string{}
+	err := s.DB.Do(ctx, func(c *db.Conn) error {
+		const query = "SELECT kb,id,mount FROM source WHERE mount<>'' AND kb IN (SELECT value FROM json_each(?))"
+		return c.Each(query, []any{core.JSON(kbs)}, func(row db.Row) error {
+			kb := db.String(row, "kb")
+			if mounts[kb] == nil {
+				mounts[kb] = map[string]string{}
+			}
+			mounts[kb][db.String(row, "id")] = db.String(row, "mount")
+			return nil
+		})
+	})
+	return mounts, err
+}
+
 func (s *Store) Snapshot(ctx context.Context, kbs []string) (core.View, error) {
 	v := core.View{Origin: s.Origin, Mode: "server", At: time.Now(), Documents: []core.Document{}}
 	e := s.DB.Tx(ctx, false, func(c *db.Conn) error {

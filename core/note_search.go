@@ -52,26 +52,76 @@ func noteStem(p string) string {
 	return p
 }
 
+type backlinkTarget struct {
+	name, anchor string
+	mounts       map[string]map[string]string // 知识库 → 来源 ID → 挂载路径
+	published    map[string]bool              // 查询是否已写明该库的挂载前缀
+}
+
+func (e *Engine) backlinkTarget(ctx context.Context, q Request) (backlinkTarget, error) {
+	name, anchor, _ := strings.Cut(q.LinkedTo, "#")
+	target := backlinkTarget{name: noteStem(strings.TrimSpace(name)), anchor: strings.TrimSpace(anchor)}
+	reader, ok := e.Repo.(interface {
+		SourceMounts(context.Context, []string) (map[string]map[string]string, error)
+	})
+	if !ok {
+		return target, nil
+	}
+	mounts, err := reader.SourceMounts(ctx, q.Kbs)
+	if err != nil {
+		return target, err
+	}
+	target.mounts, target.published = mounts, map[string]bool{}
+	lower := strings.ToLower(target.name)
+	for kb, sources := range mounts {
+		for _, mount := range sources {
+			if strings.HasPrefix(lower, strings.ToLower(mount)+"/") {
+				target.published[kb] = true
+				break
+			}
+		}
+	}
+	return target, nil
+}
+
+// 相对链接先在来源内解析。查询写明挂载时，只按发布路径比较相对链接，
+// 避免把其他来源中同名的子目录误当成这个挂载。
+func (t backlinkTarget) location(d Document) (source, prefix string) {
+	mount := t.mounts[d.KB][d.Source]
+	rel, ok := strings.CutPrefix(d.Path, mount+"/")
+	if mount == "" || !ok {
+		return d.Path, ""
+	}
+	if t.published[d.KB] {
+		return rel, mount + "/"
+	}
+	return rel, ""
+}
+
 // 只比较源笔记中实际写下的目标，不从显示名推测目标，也不读取链接指向的文件。
-// 有目录时按完整相对路径消歧；裸名允许命中不同目录下的同名目标。
-func matchesDestination(source string, link NoteLink, query string) bool {
-	name, anchor, hasAnchor := strings.Cut(query, "#")
-	if hasAnchor && !strings.EqualFold(link.Anchor, strings.TrimSpace(anchor)) {
+func (t backlinkTarget) matchesDestination(source, prefix string, link NoteLink) bool {
+	if t.anchor != "" && !strings.EqualFold(link.Anchor, t.anchor) {
 		return false
 	}
 	dest := link.Target
+	relative := link.Markdown || strings.HasPrefix(dest, "./") || strings.HasPrefix(dest, "../")
 	if dest == "" {
 		dest = source
-	} else if link.Markdown || strings.HasPrefix(dest, "./") || strings.HasPrefix(dest, "../") {
+	} else if relative {
 		dest = path.Join(path.Dir(source), dest)
 	}
 	if _, err := CleanPath(dest); err != nil {
 		return false
 	}
-	if !strings.Contains(name, "/") {
-		dest = path.Base(dest)
+	if !strings.Contains(t.name, "/") {
+		return strings.EqualFold(noteStem(path.Base(dest)), t.name)
 	}
-	return strings.EqualFold(noteStem(dest), noteStem(strings.TrimSpace(name)))
+	dest = noteStem(dest)
+	// Wiki 链接明确写出的完整目标仍能直接匹配。
+	if prefix != "" && !relative && link.Target != "" && strings.EqualFold(dest, t.name) {
+		return true
+	}
+	return strings.EqualFold(prefix+dest, t.name)
 }
 
 // 英文编号按完整标识符匹配，避免搜索 E203 时命中 E2030；中文仍可按子串定位标题。
@@ -222,7 +272,7 @@ func (e *Engine) prepareNotes(ctx context.Context, origin string, files map[stri
 	return nil
 }
 
-func matchNote(q Request, origin string, fg *fileGroup, chunks map[string]Chunk, fileScope bool) (Item, bool) {
+func matchNote(q Request, target backlinkTarget, origin string, fg *fileGroup, chunks map[string]Chunk, fileScope bool) (Item, bool) {
 	d := fg.doc
 	if !IsNotePath(d.Path) {
 		return Item{}, false
@@ -305,9 +355,10 @@ func matchNote(q Request, origin string, fg *fileGroup, chunks map[string]Chunk,
 		routes = append(routes, "tag")
 	}
 	if q.LinkedTo != "" {
+		source, prefix := target.location(d)
 		found := false
 		for _, link := range note.Links {
-			if !matchesDestination(d.Path, link, q.LinkedTo) {
+			if !target.matchesDestination(source, prefix, link) {
 				continue
 			}
 			if pos, ok := visible(link.Line, link.Start, link.End); ok {

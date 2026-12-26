@@ -397,12 +397,19 @@ func (e *Engine) Run(ctx context.Context, action string, q Request, owner string
 				return resp, err
 			}
 		}
+		var target backlinkTarget
+		if action == "search.notes" && q.LinkedTo != "" && len(keys) > 0 {
+			target, err = e.backlinkTarget(ctx, q)
+			if err != nil {
+				return resp, err
+			}
+		}
 		allComplete := fileScope
 		for _, k := range keys {
 			fg := files[k]
 			var item Item
 			if action == "search.notes" {
-				hit, found := matchNote(q, view.Origin, fg, chunks, fileScope)
+				hit, found := matchNote(q, target, view.Origin, fg, chunks, fileScope)
 				if !found {
 					continue
 				}
