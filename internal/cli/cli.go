@@ -220,6 +220,16 @@ func LocalEngine(p Profile, cacheDir string) (*core.Engine, error) {
 	return nil, core.Err("INVALID_ARGUMENT", "unknown profile type", 400)
 }
 func Main(args []string, out, errout io.Writer) error {
+	if len(args) > 0 && args[0] == "data" && (len(args) == 1 || args[1] == "--help" || args[1] == "help") {
+		fmt.Fprintln(out, dataHelp)
+		return nil
+	}
+	if len(args) >= 2 && args[0] == "data" {
+		switch args[1] {
+		case "inspect", "query", "export":
+			return localData(args[1:], out)
+		}
+	}
 	home, _ := os.UserHomeDir()
 	f := flag.NewFlagSet("xrag", flag.ContinueOnError)
 	f.SetOutput(errout)
@@ -254,6 +264,10 @@ func Main(args []string, out, errout io.Writer) error {
 	resultID := f.String("result", "", "result id")
 	saveScope := f.String("save-scope", "auto", "auto|required|none")
 	countBy := f.String("count-by", "", "keyword total unit: chunks (default) or files")
+	tag := f.String("tag", "", "note tag including nested tags")
+	linkedTo := f.String("linked-to", "", "backlinks to a note or note#heading")
+	groupBy := f.String("group-by", "", "comma-separated document fields for grouping")
+	distinctBy := f.String("distinct-by", "", "field identifying a unique record")
 	compact := f.Bool("compact", false, "omit redundant identifiers and routine diagnostics in query responses")
 	includeEvidence := f.Bool("include-evidence", false, "read this page's graph supports within the text budget")
 	wait := f.Bool("wait", false, "wait for server job")
@@ -275,6 +289,8 @@ func Main(args []string, out, errout io.Writer) error {
 	}
 	if len(rest) == 0 || rest[0] == "help" {
 		fmt.Fprintln(out, "XRAG "+core.Version+" — Server builds, Client reads\n\n  xrag profile add team --server http://127.0.0.1:8765 --key-file .xrag/admin.key --kb demo\n  xrag search keyword E203 --profile team\n  xrag +ask 日志 --profile team --graph\n  xrag files tree --local ./examples/docs --kb demo\n  xrag build run demo --profile team --wait\n  xrag mcp --profile team\n  xrag source add --kind git --root /repo --git-ref main --id project --mount project --profile team\n  xrag source policy --id project --data @examples/source-policy.json --profile team\n  xrag eval import --data @examples/eval-demo.json --profile team\n  xrag eval run SET_ID --wait --profile team\n  xrag trace list --profile team\n  xrag jobs details JOB_ID --profile team\n\nProduct operations:\n  xrag overview --profile team\n  xrag settings show --profile team\n  xrag keys list --profile team\n  xrag feedback list --profile team\n  xrag backup create --confirm --profile team\n  xrag backup download BACKUP_ID --out snapshot.sqlite --profile team\n  xrag kb export demo --out published.zip --profile team\n  xrag maintenance preview --profile team\n  xrag profile rename OLD NEW\n\nNew lifecycle operations:\n  xrag wiki regenerate ITEM_ID --data @examples/wiki-regenerate.json --wait --profile team\n  xrag knowledge revisions ITEM_ID --profile team\n  xrag sync-target add --data @examples/sync-target-path.json --confirm --profile team\n  xrag knowledge sync ITEM_ID --data @examples/knowledge-sync.json --confirm --wait --profile team\n  xrag source add --data @examples/source-s3.json --profile team\n\nCurrent KB operations:\n  xrag kb settings demo --profile team --data @examples/kb-settings.json\n  xrag build run demo --mode vectors_only --wait --profile team\n  xrag build run demo --mode graph_only --wait --profile team\n  xrag usage show --profile team\n  xrag search external 日志 --profile team\n  xrag source edit SOURCE_ID --data @examples/source-edit.json --profile team\n\nMaintenance and evaluation workflows:\n  xrag maintenance policy --profile team\n  xrag maintenance policy --profile team --data @examples/maintenance-policy.json\n  xrag maintenance run --profile team --data @examples/maintenance-run.json --confirm\n  xrag feedback test-case FEEDBACK_ID --profile team --data @examples/feedback-test-case.json\n  xrag eval drafts --profile team\n  xrag eval approve DRAFT_ID --profile team --data @examples/eval-approval.json\n  xrag eval from-drafts --profile team --data @examples/eval-from-drafts.json\n  xrag trace diagnose QUERY_ID --profile team --data @examples/query-diagnose.json\n\nInvestigation:\n  xrag research run --profile team --data @examples/research-task.json --wait\n  xrag recipe run --profile team --data @examples/recipe-run.json --wait\n  xrag research resume JOB_ID --profile team --wait\n  xrag jobs watch JOB_ID --profile team --timeout 10m\n\nUse --data @request.json for all action arguments. Use --dry-run to inspect without a request.")
+		fmt.Fprintln(out, "\n  xrag search notes --tag 交接 --local ./examples/notes --kb demo")
+		fmt.Fprintln(out, dataHelp)
 		return nil
 	}
 	if rest[0] == "version" {
@@ -452,8 +468,8 @@ func Main(args []string, out, errout io.Writer) error {
 				return nil, e
 			}
 		}
-		if p.Type == "direct" && (action == "files.tree" || action == "files.grep") {
-			return nil, core.Err("MODE_UNSUPPORTED", "direct mode has chunks only; this operation needs the Server", 422)
+		if p.Type == "direct" && (action == "files.tree" || action == "files.grep" || action == "search.notes" || action == "data.aggregate") {
+			return nil, core.Err("MODE_UNSUPPORTED", "direct mode has chunks only; use Server or local for this operation", 422)
 		}
 		result, err := engine.Run(ctx, action, req, p.ID)
 		return result.ForOutput(req.Compact && !req.Trace), err
@@ -474,9 +490,11 @@ func Main(args []string, out, errout io.Writer) error {
 		if p.Type == "server" {
 			// 旧版 Server 可能没有 external 字段。缺少能力信息时保留显式选择的外部工具组。
 			m.External = true
+			m.LegacyQueries = true
 			if v, e := Remote(ctx, p, "POST", "/v1/discover", map[string]any{"kbs": p.KBs}, ""); e == nil {
 				if r, ok := v.(map[string]any); ok {
 					data, _ := r["data"].(map[string]any)
+					m.LegacyQueries = data["document_queries"] != true
 					m.Semantic = data["semantic"] == true
 					if available, ok := data["external"].(bool); ok {
 						m.External = available
@@ -542,6 +560,16 @@ func Main(args []string, out, errout io.Writer) error {
 		set("schedule", *schedule, "schedule")
 		set("compact", *compact, "compact")
 		set("count_by", *countBy, "count-by")
+		set("tag", *tag, "tag")
+		set("linked_to", *linkedTo, "linked-to")
+		set("distinct_by", *distinctBy, "distinct-by")
+		if visited["group-by"] {
+			fields := strings.Split(*groupBy, ",")
+			for i := range fields {
+				fields[i] = strings.TrimSpace(fields[i])
+			}
+			opts["group_by"] = fields
+		}
 		set("include_evidence", *includeEvidence, "include-evidence")
 		set("save_scope", *saveScope, "save-scope")
 		set("within", *within, "within")
@@ -561,8 +589,10 @@ func Main(args []string, out, errout io.Writer) error {
 		set("result_id", *resultID, "result")
 		if len(args) > 0 {
 			switch a.Action {
-			case "search.keyword", "search.semantic", "search.external", "+ask":
+			case "search.keyword", "search.semantic", "search.external", "search.notes", "+ask":
 				opts["q"] = strings.Join(args, " ")
+			case "data.aggregate":
+				return core.Err("INVALID_ARGUMENT", "use --group-by, --distinct-by or --data for document counts", 400)
 			case "files.grep":
 				opts["pattern"] = strings.Join(args, " ")
 			case "graph.entity", "graph.neighbors", "graph.chunks", "+context":
@@ -1104,6 +1134,12 @@ func table(out io.Writer, v any) error {
 	if r.MatchedChunks != nil {
 		fmt.Fprintf(out, "matched chunks: %d\n", *r.MatchedChunks)
 	}
+	if data["matched_files"] != nil {
+		fmt.Fprintf(out, "matched files: %v\n", data["matched_files"])
+		if data["distinct_count"] != nil {
+			fmt.Fprintf(out, "distinct %v: %v\n", data["distinct_by"], data["distinct_count"])
+		}
+	}
 	if r.NextCursor != "" {
 		fmt.Fprintf(out, "result_id: %s\n", r.ResultID)
 		fmt.Fprintf(out, "next_cursor: %s\n", r.NextCursor)
@@ -1173,7 +1209,22 @@ func table(out io.Writer, v any) error {
 	}
 	hasEvidence := data["evidence"] != nil && (r.Action == "graph.path" || r.Action == "graph.neighbors")
 	for i, it := range r.Items {
-		fmt.Fprintf(out, "%d. %s %s\n   %s\n", i+1, it.Path, it.Name, it.Ref)
+		switch {
+		case it.Kind == "group":
+			fmt.Fprintf(out, "%d. %s | count %v | files %v\n", i+1, core.JSON(it.Fields["group"]), it.Fields["count"], it.Fields["files"])
+			for _, ref := range it.Refs {
+				fmt.Fprintf(out, "   %s\n", ref)
+			}
+			continue
+		case r.Action == "search.notes":
+			line := ""
+			if it.LineStart > 0 {
+				line = fmt.Sprintf(":%d", it.LineStart)
+			}
+			fmt.Fprintf(out, "%d. %s%s %s [%s]\n   %s\n", i+1, it.Path, line, it.Title, strings.Join(it.Routes, ", "), it.Ref)
+		default:
+			fmt.Fprintf(out, "%d. %s %s\n   %s\n", i+1, it.Path, it.Name, it.Ref)
+		}
 		for _, edge := range it.Edges {
 			if edge.EvidenceIndex != nil {
 				fmt.Fprintf(out, "   %s --%s--> %s [%d]\n", edge.From, edge.Relation, edge.To, *edge.EvidenceIndex+1)

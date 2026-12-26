@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "title": "search.semantic",
+  "title": "search.external",
   "type": "object",
   "properties": {
     "compact": {
@@ -16,6 +16,14 @@
       },
       "minItems": 1,
       "maxItems": 50
+    },
+    "external_providers": {
+      "description": "只向这些服务 ID 发送查询。可从 kb_discover 的 data.by_kb 中查看。省略时使用所选库中全部已启用服务，指定的服务若不存在或停用则整次拒绝。",
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 32,
+      "uniqueItems": true,
+      "items": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_-]*$" }
     },
     "within": {
       "description": "不支持：外部服务无法使用本地 handle，传入会报 FILTER_UNSUPPORTED。",

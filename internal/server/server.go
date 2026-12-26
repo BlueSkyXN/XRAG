@@ -229,6 +229,7 @@ func (a *App) Execute(ctx context.Context, p store.Principal, action string, b [
 	}
 	if action == "kb.discover" && e == nil {
 		if data, ok := result.Data.(map[string]any); ok {
+			assembly.ExtendDiscovery(data)
 			data["service_operations"] = map[string]any{"research": true, "requires_configured_chat": true, "recipe": true, "checkpoint_resume": "explicit"}
 		}
 	}
@@ -423,7 +424,12 @@ func (a *App) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		for _, id := range ids {
 			c, err := a.Builder.Capabilities(r.Context(), id)
 			if err != nil {
-				c = map[string]any{"configuration_error": err.Error(), "embedding": false, "wiki": false, "qdrant": false, "rerank": false, "graph_backend": "configuration incomplete"}
+				// 解析或抽取插件缺失会阻塞构建，已发布资料与外部检索仍按查询配置提供。
+				c, _ = a.queryAssembler().QueryCapabilities(r.Context(), id)
+				if c == nil {
+					c = map[string]any{"embedding": false, "wiki": false, "qdrant": false, "rerank": false, "graph_backend": "configuration incomplete"}
+				}
+				c["configuration_error"] = err.Error()
 			}
 			byKB[id] = c
 		}

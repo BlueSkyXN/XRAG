@@ -1,0 +1,12 @@
+{
+  "source_id": "sample-issues",
+  "id": "id",
+  "title": "title",
+  "body": "body",
+  "fields": {
+    "team": {"column": "team", "type": "string"},
+    "priority": {"column": "priority", "type": "number"},
+    "closed": {"column": "closed", "type": "boolean"},
+    "opened": {"column": "opened", "type": "date"}
+  }
+}

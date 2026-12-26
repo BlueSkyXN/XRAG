@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+
 	"github.com/BlueSkyXN/XRAG/adapters"
 	"github.com/BlueSkyXN/XRAG/core"
 	"github.com/BlueSkyXN/XRAG/internal/oplock"
@@ -20,6 +21,7 @@ import (
 type Builder struct {
 	Store     *store.Store
 	Config    adapters.Config
+	PGVector  map[string]string // Startup-only KB to read-only libpq service bindings.
 	Logger    *log.Logger
 	Options   store.KBSettings
 	BuildMode string

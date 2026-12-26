@@ -1,6 +1,6 @@
 import { Fragment, SyntheticEvent, useEffect, useState } from 'react'
 import { ArrowRight, DatabaseBackup, Download, Eraser, Eye, RefreshCw, Save } from 'lucide-react'
-import { api, download, downloadJSON, KbSettings, MaintenancePolicy, ProviderConfig, ProviderState } from '../lib/api'
+import { api, download, downloadJSON, ExternalProvider, KBDiscovery, KbSettings, MaintenancePolicy, ProviderConfig, ProviderState } from '../lib/api'
 import { useData, useFeedback, useRun } from '../lib/feedback'
 import { navigate, useLocation } from '../lib/router'
 import { useSession } from '../lib/session'
@@ -27,10 +27,15 @@ function graphModeLabel(mode: string | undefined) {
 function Capabilities() {
   const { system, caps, kb, may } = useSession()
   const discover = useData(() => (kb ? api.discover(kb) : Promise.resolve(null)), [kb])
-  const d = discover.data?.data
+  const d = discover.data?.kbs?.[0] === kb ? discover.data?.data : undefined
+  const catalog: KBDiscovery | undefined = d?.by_kb?.[kb]
+  const labels: Record<string, string> = { path: '服务器目录', weknora: 'WeKnora 解析文本', git: 'Git', builtin: '上传资料', s3: 'S3', published: '已发布内容' }
+  const sources = Object.entries(catalog?.published_sources ?? {}).map(([kind, count]) => `${labels[kind] || kind} ${count} 份`)
+  const services = catalog?.external_providers.map(p => `${p.id}（${p.kind}）`)
   const rows: { name: string; on: boolean; state: string; desc: string; toProviders?: boolean }[] = [
     { name: '关键词', on: true, state: '已启用', desc: system.keyword ?? 'FTS5 BM25' },
-    { name: '语义 / 向量', on: Boolean(caps.embedding), state: caps.embedding ? '已配置' : '未配置', desc: caps.qdrant ? 'Qdrant 后端' : caps.embedding ? '本地向量检索' : '配置 Embedding 后启用', toProviders: !caps.embedding },
+    { name: '外部检索', on: Boolean(caps.external), state: caps.external ? '已配置' : '未配置', desc: '按需向已登记的服务提问，无需先导入本库', toProviders: !caps.external },
+    { name: '语义 / 向量', on: Boolean(caps.embedding), state: caps.embedding ? '已配置' : '未配置', desc: !caps.embedding ? '配置 Embedding 后启用' : caps.pgvector ? 'pgvector · 按库绑定' : caps.qdrant ? 'Qdrant 后端' : 'SQLite 本地向量检索', toProviders: !caps.embedding },
     { name: '重排', on: Boolean(caps.rerank), state: caps.rerank ? '已配置' : '未配置', desc: '组合检索的可选重排步骤', toProviders: !caps.rerank },
     { name: '关系', on: true, state: graphModeLabel(caps.graph_mode), desc: caps.graph_backend || system.graph_backend },
     { name: 'Chat / Wiki', on: Boolean(caps.wiki), state: caps.wiki ? '已配置' : '未配置', desc: '生成 Wiki 草稿与执行委托调查', toProviders: !caps.wiki },
@@ -38,7 +43,7 @@ function Capabilities() {
   ]
   return (
     <div className="space-y-3">
-      {caps.configuration_error && <ErrorLine>本库配置不完整：{caps.configuration_error}</ErrorLine>}
+      {caps.configuration_error && <ErrorLine>构建配置检查失败：{caps.configuration_error}</ErrorLine>}
       <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-3">
         {rows.map(r => (
           <Panel key={r.name} className="px-4 py-3">
@@ -64,6 +69,8 @@ function Capabilities() {
             <KeyValues
               rows={[
                 ['文件 / 块', `${d.documents} / ${d.chunks}`],
+                ['已发布来源', sources.join('、') || '—'],
+                ['外部服务', services?.join('、') || '—'],
                 ['字段', (d.fields ?? []).join('、') || '—'],
                 ['关系类型', (d.relation_types ?? []).join('、') || '—'],
                 ['调查', d.service_operations?.requires_configured_chat ? '委托调查需要 Chat；固定配方不需要' : '—'],
@@ -71,7 +78,7 @@ function Capabilities() {
               ]}
             />
           ) : (
-            <Loading />
+            discover.error ? <ErrorLine>{discover.error}</ErrorLine> : <Loading />
           )}
         </PanelBody>
       </Panel>
@@ -102,6 +109,64 @@ const providerSpecs: { id: keyof ProviderConfig & string; name: string; fields: 
   { id: 'neo4j', name: 'Neo4j 关系后端', fields: [{ key: 'url', label: '服务地址' }, { key: 'database', label: '数据库', placeholder: 'neo4j' }, { key: 'user', label: '用户', placeholder: 'neo4j' }, { key: 'password', label: '密码引用', placeholder: 'env:NEO4J_PASSWORD' }] }
 ]
 
+function ExternalServices({ services, editable, onChange }: {
+  services: ExternalProvider[]
+  editable: boolean
+  onChange: (services: ExternalProvider[]) => void
+}) {
+  const update = (index: number, change: Partial<ExternalProvider>) =>
+    onChange(services.map((service, i) => i === index ? { ...service, ...change } : service))
+  return (
+    <Panel>
+      <PanelHeader title="外部检索服务" meta={
+        editable && <Button size="sm" onClick={() => onChange([...services, { id: '', url: '', kbs: [] }])}>添加服务</Button>
+      } />
+      <PanelBody className="space-y-3">
+        <p className="text-xs leading-relaxed text-dim">继承默认配置的知识库都可使用这些服务。只想开放给某个库时，请在该库的设置中配置。读者提交外部检索后，Server 将使用这里的身份向所选服务提问。</p>
+        {services.map((service, index) => (
+          <fieldset key={index} disabled={!editable} aria-label={'外部服务 ' + (index + 1)} className="min-w-0 space-y-3 border-t border-line pt-3">
+            <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-3">
+              <Field label="服务类型">
+                <Select value={service.kind ?? ''} onChange={e => update(index, { kind: e.target.value as ExternalProvider['kind'], auth_header: undefined })}>
+                  <option value="">XRAG</option>
+                  <option value="weknora">WeKnora 原生混合检索</option>
+                  <option value="graphrag">Microsoft GraphRAG 查询服务</option>
+                </Select>
+              </Field>
+              <Field label="服务 ID">
+                <Input mono required maxLength={64} value={service.id} placeholder="manual-search" onChange={e => update(index, { id: e.target.value })} />
+              </Field>
+              <Field label="服务根地址">
+                <Input mono required type="url" value={service.url} placeholder="https://knowledge.example" onChange={e => update(index, { url: e.target.value })} />
+              </Field>
+              <Field label="上游知识库 ID">
+                <Input mono required value={service.kbs.join(',')} placeholder={service.kind ? '单个库 ID' : '多个 ID 用逗号分隔'}
+                  onChange={e => update(index, { kbs: e.target.value.split(/[,，]/) })} />
+              </Field>
+              <Field label="凭据引用">
+                <Input mono required={service.kind === 'weknora'} pattern="(env|file):.+" autoComplete="off" title="请填写 env: 或 file: 引用" value={service.key ?? ''}
+                  placeholder="env:SEARCH_KEY" onChange={e => update(index, { key: e.target.value })} />
+              </Field>
+              {service.kind === 'weknora' && (
+                <Field label="认证方式">
+                  <Select value={service.auth_header || 'X-API-Key'} onChange={e => update(index, { auth_header: e.target.value as ExternalProvider['auth_header'] })}>
+                    <option value="X-API-Key">X-API-Key</option>
+                    <option value="Authorization">Authorization · Bearer</option>
+                  </Select>
+                </Field>
+              )}
+            </div>
+            <div className="flex items-center justify-between">
+              <Check label="启用此服务" checked={!service.disabled} onChange={e => update(index, { disabled: !e.target.checked })} />
+              {editable && <Button size="sm" variant="ghost" onClick={() => onChange(services.filter((_, i) => i !== index))}>移除服务</Button>}
+            </div>
+          </fieldset>
+        ))}
+      </PanelBody>
+    </Panel>
+  )
+}
+
 function Providers() {
   const run = useRun()
   const { toast } = useFeedback()
@@ -126,7 +191,11 @@ function Providers() {
   function clean(): ProviderConfig {
     const out: ProviderConfig = {}
     for (const [id, ep] of Object.entries(cfg)) {
-      if (!ep || typeof ep !== 'object') {
+      if (id === 'external' && cfg.external) {
+        out.external = cfg.external.map(p => ({ ...p, kbs: p.kbs.map(k => k.trim()) }))
+        continue
+      }
+      if (!ep || typeof ep !== 'object' || Array.isArray(ep)) {
         out[id] = ep
         continue
       }
@@ -182,6 +251,7 @@ function Providers() {
           )
         })}
       </div>
+      <ExternalServices services={cfg.external ?? []} editable={s.editable} onChange={external => setCfg(c => ({ ...c, external }))} />
       <div className="flex flex-wrap items-center gap-2">
         <Button type="submit" variant="primary" disabled={!s.editable}>
           <Save />
@@ -191,7 +261,7 @@ function Providers() {
           <RefreshCw />
           重新载入
         </Button>
-        <Button variant="ghost" onClick={() => downloadJSON(clean(), 'providers.references.json')}>
+        <Button variant="ghost" onClick={e => { if (e.currentTarget.form?.reportValidity()) downloadJSON(clean(), 'providers.references.json') }}>
           <Download />
           导出引用配置
         </Button>

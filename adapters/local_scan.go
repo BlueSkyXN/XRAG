@@ -15,8 +15,8 @@ import (
 	"github.com/BlueSkyXN/XRAG/core"
 )
 
-// 每个 Local 实例只保留最近一次成功扫描。并发查询可继续使用旧视图，
-// 目录变化和取消都不会让一次未完成的扫描覆盖它。
+// 首次全库扫描前可以复用最近一次局部扫描。全库缓存建立后只保留全库缓存。
+// 并发查询继续使用自己的旧视图，失败或取消的扫描不发布缓存。
 type localIndex struct {
 	root, origin, kb string
 	started          time.Time
@@ -74,7 +74,8 @@ func (idx *localIndex) frequencies(c core.Chunk) *localWords {
 	w.once.Do(func() {
 		tokens := localTerms(c.Title+" "+c.Text, false)
 		w.length = len(tokens)
-		w.counts = make(map[string]int)
+		// 预留一部分词频槽以减少扩容。长文档不按全文词数分配。
+		w.counts = make(map[string]int, min(len(tokens)/2+1, 64))
 		for _, token := range tokens {
 			w.counts[token]++
 		}
@@ -88,6 +89,13 @@ type localInput struct {
 	err       error
 }
 
+func (l *Local) cachedIndex() *localIndex {
+	if full := l.index.Load(); full != nil {
+		return full
+	}
+	return l.filtered.Load()
+}
+
 func (l *Local) usableIndex(old *localIndex) *localIndex {
 	if old == nil || old.root != l.Root || old.origin != l.Origin || old.kb != l.KB {
 		return &localIndex{}
@@ -96,10 +104,11 @@ func (l *Local) usableIndex(old *localIndex) *localIndex {
 }
 
 // 全库检索和按引用读取共享目录边界、文件类型和容量检查。此处只收集元数据。
-func (l *Local) listFiles(ctx context.Context, old *localIndex) ([]localInput, []int, error) {
+func (l *Local) listFiles(ctx context.Context, old *localIndex, accept func(string) bool) ([]localInput, []int, error) {
 	var files []localInput
 	var pending []int
 	var total int64
+	count := 0
 	err := filepath.WalkDir(l.Root, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
@@ -125,7 +134,8 @@ func (l *Local) listFiles(ctx context.Context, old *localIndex) ([]localInput, [
 			return nil
 		}
 		total += info.Size()
-		if len(files) >= 20000 || info.Size() > 5<<20 || total > 50<<20 {
+		count++
+		if count > 20000 || info.Size() > 5<<20 || total > 50<<20 {
 			return core.Err("SOURCE_LIMIT", "local scan exceeds 20000 files, 5 MiB per file, or 50 MiB total", 422)
 		}
 		rel, err := filepath.Rel(l.Root, p)
@@ -133,6 +143,10 @@ func (l *Local) listFiles(ctx context.Context, old *localIndex) ([]localInput, [
 			return err
 		}
 		rel = filepath.ToSlash(rel)
+		// 先对整个目录执行容量检查。只从真实遍历结果中筛选，不直接打开请求中的路径。
+		if accept != nil && !accept(rel) {
+			return nil
+		}
 		file := old.files[rel]
 		if file == nil || !canReuseLocalFile(file.info, info, old.started) {
 			pending = append(pending, len(files))
@@ -144,14 +158,88 @@ func (l *Local) listFiles(ctx context.Context, old *localIndex) ([]localInput, [
 	return files, pending, err
 }
 
-func (l *Local) Snapshot(ctx context.Context, kbs []string) (core.View, error) {
-	v := core.View{Origin: l.Origin, Mode: "local", At: time.Now(), Documents: []core.Document{}}
-	if !core.Subset(kbs, []string{l.KB}) {
-		return v, core.Err("PERMISSION_DENIED", "local profile has a different KB namespace", 403)
+// 仅在所有条件都能单凭相对路径判断时提前筛选。字段是否存在仍需检查全库。
+func localPathFilter(filters []core.Filter) func(string) bool {
+	if len(filters) == 0 {
+		return nil
 	}
-	prev := l.index.Load()
+	valid := func(path string) bool {
+		clean, err := core.CleanPath(path)
+		return err == nil && clean == path
+	}
+	var matchers []func(string) bool
+	for _, filter := range filters {
+		if filter.Field != "path" {
+			return nil
+		}
+		switch filter.Op {
+		case "eq":
+			want, _ := filter.Value.(string)
+			if !valid(want) {
+				return nil
+			}
+			matchers = append(matchers, func(path string) bool { return path == want })
+		case "in":
+			values, _ := filter.Value.([]any)
+			if len(values) == 0 {
+				return nil
+			}
+			allowed := make(map[string]bool, len(values))
+			for _, value := range values {
+				path, _ := value.(string)
+				if !valid(path) {
+					return nil
+				}
+				allowed[path] = true
+			}
+			matchers = append(matchers, func(path string) bool { return allowed[path] })
+		case "prefix":
+			prefix, _ := filter.Value.(string)
+			if !valid(strings.TrimSuffix(prefix, "/")) {
+				return nil
+			}
+			matchers = append(matchers, func(path string) bool { return core.PathMatch(path, prefix) })
+		default:
+			return nil
+		}
+	}
+	return func(path string) bool {
+		for _, match := range matchers {
+			if !match(path) {
+				return false
+			}
+		}
+		return true
+	}
+}
+
+func (l *Local) Snapshot(ctx context.Context, kbs []string) (core.View, error) {
+	return l.SnapshotFiltered(ctx, kbs, nil)
+}
+
+// ResultOrigin 只核对本地配置的库和来源。已保存的统计结果不依赖下一次目录扫描。
+func (l *Local) ResultOrigin(kbs []string) (string, error) {
+	if !core.Subset(kbs, []string{l.KB}) {
+		return "", core.Err("PERMISSION_DENIED", "local profile has a different KB namespace", 403)
+	}
+	return l.Origin, nil
+}
+
+// SnapshotFiltered 只读入路径范围内的正文。局部结果可以复用全库缓存，但不能覆盖它。
+func (l *Local) SnapshotFiltered(ctx context.Context, kbs []string, filters []core.Filter) (core.View, error) {
+	origin, err := l.ResultOrigin(kbs)
+	if err != nil {
+		return core.View{}, err
+	}
+	v := core.View{Origin: origin, Mode: "local", At: time.Now(), Documents: []core.Document{}}
+	accept := localPathFilter(filters)
+	full := l.index.Load()
+	prev := full
+	if full == nil {
+		prev = l.filtered.Load()
+	}
 	old := l.usableIndex(prev)
-	files, pending, err := l.listFiles(ctx, old)
+	files, pending, err := l.listFiles(ctx, old, accept)
 	if err != nil {
 		return v, err
 	}
@@ -176,8 +264,16 @@ func (l *Local) Snapshot(ctx context.Context, kbs []string) (core.View, error) {
 	if err := ctx.Err(); err != nil {
 		return v, err
 	}
+	for _, i := range pending {
+		if files[i].err != nil {
+			return core.View{}, files[i].err
+		}
+	}
 	v.Documents = make([]core.Document, 0, len(files))
-	if prev == old && len(pending) == 0 && len(files) == len(old.files) {
+	// 首次完整扫描即使所有文件都能复用，也要将局部缓存提升为完整快照。
+	keepFull := accept != nil && full != nil
+	unchanged := prev == old && len(pending) == 0 && len(files) == len(old.files)
+	if keepFull || (unchanged && (accept != nil || full != nil)) {
 		for _, f := range files {
 			v.Documents = append(v.Documents, localDocumentCopy(f.file.doc))
 		}
@@ -190,9 +286,6 @@ func (l *Local) Snapshot(ctx context.Context, kbs []string) (core.View, error) {
 	// 限定常驻词频表的输入规模。超过预算的块仍正常参与检索，按需分词。
 	wordBudget := 8 << 20
 	for _, f := range files {
-		if f.err != nil {
-			return core.View{}, f.err
-		}
 		next.files[f.rel] = f.file
 		doc := f.file.doc
 		for _, c := range doc.Chunks {
@@ -211,7 +304,14 @@ func (l *Local) Snapshot(ctx context.Context, kbs []string) (core.View, error) {
 	if err := ctx.Err(); err != nil {
 		return core.View{}, err
 	}
-	l.index.CompareAndSwap(prev, next)
+	if accept == nil {
+		if l.index.CompareAndSwap(full, next) {
+			l.filtered.Store(nil)
+		}
+	} else if l.filtered.CompareAndSwap(prev, next) && l.index.Load() != nil {
+		// 全库查询可能在本次局部扫描期间完成。
+		l.filtered.CompareAndSwap(next, nil)
+	}
 	return v, nil
 }
 
@@ -225,8 +325,8 @@ func (l *Local) batchDocuments() func(context.Context, string) (core.Document, e
 			return core.Document{}, err
 		}
 		if byPath == nil {
-			old = l.usableIndex(l.index.Load())
-			files, _, err := l.listFiles(ctx, old)
+			old = l.usableIndex(l.cachedIndex())
+			files, _, err := l.listFiles(ctx, old, nil)
 			if err != nil {
 				return core.Document{}, err
 			}
@@ -249,11 +349,22 @@ func (l *Local) batchDocuments() func(context.Context, string) (core.Document, e
 
 // 返回给调用者的切片和可变字段不能影响后续查询。
 func localDocumentCopy(d core.Document) core.Document {
+	if d.Note != nil {
+		note := *d.Note
+		note.Aliases = slices.Clone(note.Aliases)
+		note.Tags = slices.Clone(note.Tags)
+		note.InlineTags = slices.Clone(note.InlineTags)
+		note.Links = slices.Clone(note.Links)
+		note.Blocks = slices.Clone(note.Blocks)
+		note.Headings = slices.Clone(note.Headings)
+		d.Note = &note
+	}
 	d.Fields = cloneLocalValue(d.Fields).(map[string]any)
 	d.Chunks = slices.Clone(d.Chunks)
 	for i := range d.Chunks {
 		d.Chunks[i].Fields = d.Fields
 		d.Chunks[i].Heading = slices.Clone(d.Chunks[i].Heading)
+		d.Chunks[i].MentionNames = slices.Clone(d.Chunks[i].MentionNames)
 	}
 	return d
 }
@@ -266,6 +377,8 @@ func cloneLocalValue(value any) any {
 			out[key] = cloneLocalValue(item)
 		}
 		return out
+	case []string:
+		return slices.Clone(v)
 	case []any:
 		out := make([]any, len(v))
 		for i, item := range v {

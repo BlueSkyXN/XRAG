@@ -36,7 +36,7 @@ export const CurrentPageContext = createContext<PageId>('search')
 
 /** 动作注册表里的动作在网页上由哪个页面承担。 */
 export function pageForAction(action: string): string {
-  if (['+ask', 'search.keyword', 'search.semantic', 'search.external', 'files.grep'].includes(action)) return `/search?action=${encodeURIComponent(action)}`
+  if (['+ask', 'search.keyword', 'search.semantic', 'search.external', 'files.grep', 'search.notes', 'data.aggregate'].includes(action)) return `/search?action=${encodeURIComponent(action)}`
   if (action.startsWith('graph.') || action === '+context') return `/graph?action=${encodeURIComponent(action)}`
   if (action === 'files.tree' || action === 'files.read') return '/sources'
   if (action === 'kb.discover') return '/settings'

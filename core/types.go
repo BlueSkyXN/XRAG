@@ -62,6 +62,10 @@ type Filter struct {
 	Value any    `json:"value"`
 }
 type Request struct {
+	Tag             string   `json:"tag,omitempty"`
+	LinkedTo        string   `json:"linked_to,omitempty"`
+	GroupBy         []string `json:"group_by,omitempty"`
+	DistinctBy      string   `json:"distinct_by,omitempty"`
 	Kbs             []string `json:"kbs,omitempty"`
 	Q               string   `json:"q,omitempty"`
 	Name            string   `json:"name,omitempty"`
@@ -85,6 +89,7 @@ type Request struct {
 	Graph           *bool    `json:"graph,omitempty"`
 	Rerank          *bool    `json:"rerank,omitempty"`
 	External        *bool           `json:"external,omitempty"`
+	ExternalProviders []string      `json:"external_providers,omitempty"`
 	Semantic        *bool           `json:"semantic,omitempty"`
 	Schedule        *bool           `json:"schedule,omitempty"`
 	ScheduleBudget  *ScheduleBudget `json:"schedule_budget,omitempty"`
@@ -146,6 +151,8 @@ type RouteExecution struct {
 	Reason string `json:"reason,omitempty"`
 	Code   string `json:"code,omitempty"`
 	Count  *int   `json:"count,omitempty"`
+	// Distinct ranking paths used by successful semantic generations.
+	VectorBackends []string `json:"vector_backends,omitempty"`
 }
 
 // KBExecution summarizes observed capabilities and actual route outcomes for a
@@ -443,6 +450,7 @@ type Chunk struct {
 	GraphState   string         `json:"graph_state,omitempty"`
 }
 type Document struct {
+	Note              *NoteMetadata  `json:"query_note,omitempty"`
 	SourceHash        string         `json:"source_hash,omitempty"`
 	Dictionary        []string       `json:"dictionary,omitempty"`
 	KB                string         `json:"kb"`
@@ -511,9 +519,18 @@ func DecodeRef(s string) (Ref, error) {
 	}
 	return r, nil
 }
+
+func documentRef(origin string, d Document) Ref {
+	return Ref{Origin: origin, KB: d.KB, Path: d.Path, Edition: d.Edition, FileHash: d.FileHash}
+}
+
+func chunkRef(origin string, c Chunk) Ref {
+	return Ref{Origin: origin, KB: c.KB, Path: c.Path, Edition: c.Edition, FileHash: c.FileHash, ChunkID: c.ID, Generation: c.Generation}
+}
+
 func ChunkItem(c Chunk, origin string) Item {
 	available := !c.TextMissing
-	return Item{TextAvailable: &available, Kind: "chunk", KB: c.KB, Path: c.Path, Edition: c.Edition, ChunkID: c.ID, ChunkKey: c.Key, FileHash: c.FileHash, Title: c.Title, Text: c.Text, Fields: c.Fields, LineStart: c.LineStart, LineEnd: c.LineEnd, Ref: EncodeRef(Ref{Origin: origin, KB: c.KB, Path: c.Path, Edition: c.Edition, ChunkID: c.ID, FileHash: c.FileHash, Generation: c.Generation})}
+	return Item{TextAvailable: &available, Kind: "chunk", KB: c.KB, Path: c.Path, Edition: c.Edition, ChunkID: c.ID, ChunkKey: c.Key, FileHash: c.FileHash, Title: c.Title, Text: c.Text, Fields: c.Fields, LineStart: c.LineStart, LineEnd: c.LineEnd, Ref: EncodeRef(chunkRef(origin, c))}
 }
 
 type Ranked struct {
@@ -604,6 +621,7 @@ func ValueString(v any) string {
 type ExternalReference struct {
 	BindingKB   string `json:"binding_kb,omitempty"`
 	Provider    string `json:"provider"`
+	Kind        string `json:"kind,omitempty"`
 	Revision    string `json:"revision"`
 	UpstreamRef string `json:"upstream_ref"`
 	Origin      string `json:"origin,omitempty"`

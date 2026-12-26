@@ -79,6 +79,7 @@ func TestServerSemanticReadsMixedLegacyAndSparseCollections(t *testing.T) {
 		engine, err := b.EngineFor(ctx, []string{"demo"})
 		must(t, err)
 		result := run(t, engine, "search.semantic", core.Request{Q: "evidence", Limit: 10})
+		semanticRoute(t, result, "demo", "qdrant")
 		if result.Returned != i+1 {
 			t.Fatalf("after %d collections: got %d results, want %d", i+1, result.Returned, i+1)
 		}

@@ -31,6 +31,8 @@ CLI 加 `--format table` 时，有下一页就同时显示 `result_id` 和 `next
 |---|---|---|---|
 | `kb discover` | `/v1/discover` | `kb_discover` | core |
 | `search keyword` | `/v1/search/keyword` | `search_keyword` | core |
+| `search notes` | `/v1/search/notes` | `search_notes` | core |
+| `data aggregate` | `/v1/data/aggregate` | `data_aggregate` | core |
 | `search semantic` | `/v1/search/semantic` | `search_semantic` | core |
 | `files tree` | `/v1/files/tree` | `files_tree` | files |
 | `files grep` | `/v1/files/grep` | `files_grep` | files |
@@ -46,7 +48,17 @@ CLI 加 `--format table` 时，有下一页就同时显示 `result_id` 和 `next
 | `scope expand` | `/v1/scopes/expand` | `scope_expand` | utility |
 | `search external` | `/v1/search/external` | `search_external` | external |
 
-`image_describe` 属于 core 组，仅在 Server 接入时提供。HTTP MCP 和 Server profile 的 stdio 均使用单一 `kb` 与专用图片请求，返回 `{kb,description,images,usage}`，详见 [图片描述](IMAGE_DESCRIBE.md)。注册表有 17 项公共动作，可调用范围取决于模式、工具组、配置和权限。
+`image_describe` 属于 core 组，仅在 Server 接入时提供。HTTP MCP 和 Server profile 的 stdio 均使用单一 `kb` 与专用图片请求，返回 `{kb,description,images,usage}`，详见 [图片描述](IMAGE_DESCRIBE.md)。注册表有 19 项公共动作，可调用范围取决于模式、工具组、配置和权限。
+
+当前源码的 Server 和 local 支持[笔记检索与字段统计](NOTES_AND_COUNTS.md)。`kb_discover` 返回 `data.document_queries=true` 时，新版 stdio Client 会公布这两个工具和相应的区间运算符。Direct 不提供整文件查询。本地表的 `data inspect/query/export` 只在 CLI 运行。通过 HTTP 和 MCP 只能查询有权访问的知识库。
+
+```json
+{"name":"search_notes","arguments":{"kbs":["demo"],"tag":"交接","linked_to":"gateway#切换步骤"}}
+```
+
+```json
+{"name":"data_aggregate","arguments":{"kbs":["demo"],"group_by":["fields.team"],"distinct_by":"fields.record_id","filters":[{"field":"fields.minutes","op":"gte","value":45}]}}
+```
 
 ## MCP 连接
 

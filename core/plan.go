@@ -158,6 +158,30 @@ func PlanQuery(action string, q Request, caps PlanCapabilities, capacity int) (Q
 	if err := ValidateScheduleBudget(q.ScheduleBudget); err != nil {
 		return QueryPlan{}, err
 	}
+	if caps.Mode == "direct" && (action == "search.notes" || action == "data.aggregate") {
+		return QueryPlan{}, Err("MODE_UNSUPPORTED", "whole documents require Server or local", 422)
+	}
+	for _, f := range q.Filters {
+		switch f.Op {
+		case "gt", "gte", "lt", "lte":
+			if caps.Mode == "direct" {
+				return QueryPlan{}, Err("MODE_UNSUPPORTED", "range filters require Server or local", 422)
+			}
+			if _, err := rangeFilter(nil, f); err != nil {
+				return QueryPlan{}, err
+			}
+		}
+	}
+	if action == "data.aggregate" {
+		if err := validateAggregate(q); err != nil {
+			return QueryPlan{}, err
+		}
+	}
+	if action == "search.notes" {
+		if err := normalizeNoteQuery(&q); err != nil {
+			return QueryPlan{}, err
+		}
+	}
 	if q.CountBy != "" && (action != "search.keyword" || (q.CountBy != "files" && q.CountBy != "chunks")) {
 		return QueryPlan{}, Err("INVALID_ARGUMENT", "use count_by=files or chunks with search.keyword", 400)
 	}
@@ -179,6 +203,21 @@ func PlanQuery(action string, q Request, caps PlanCapabilities, capacity int) (Q
 	rerankSwitch := ResolveSwitch(q.Rerank)
 	externalSwitch := ResolveSwitch(q.External)
 	scheduleSwitch := ResolveSwitch(q.Schedule)
+
+	// 指定服务只收窄已有外部路线，不能隐式打开外发开关。
+	if q.ExternalProviders != nil {
+		if action != "search.external" && (action != "+ask" || externalSwitch != SwitchOn) {
+			return QueryPlan{}, Err("INVALID_ARGUMENT", "external_providers requires search.external or +ask with external=true", 400)
+		}
+		if len(q.ExternalProviders) == 0 || len(q.ExternalProviders) > 32 || len(Unique(q.ExternalProviders)) != len(q.ExternalProviders) {
+			return QueryPlan{}, Err("INVALID_ARGUMENT", "select 1 to 32 distinct external provider IDs", 400)
+		}
+		for _, id := range q.ExternalProviders {
+			if !ValidKB(id) {
+				return QueryPlan{}, Err("INVALID_ARGUMENT", "invalid external provider ID", 400)
+			}
+		}
+	}
 
 	if graphSwitch == SwitchOn && (caps.Mode == "local" || (caps.Mode == "direct" && !caps.HasGraph)) {
 		return QueryPlan{}, Err("CAPABILITY_UNAVAILABLE", "selected mode has no graph reader", 422)
@@ -343,6 +382,11 @@ func (e *Engine) checkAskRoutes(ctx context.Context, p QueryPlan, obs *Execution
 		err = Err("CAPABILITY_UNAVAILABLE", "reranker is not configured", 422)
 	case p.External.Enabled:
 		if checker, ok := e.External.(interface {
+			CheckExternalRequest(context.Context, Request) error
+		}); ok {
+			err = checker.CheckExternalRequest(ctx, p.Request)
+			route, reason = "external", "preflight_failed"
+		} else if checker, ok := e.External.(interface {
 			CheckExternal(context.Context, []string) error
 		}); ok {
 			err = checker.CheckExternal(ctx, p.Request.Kbs)
@@ -431,16 +475,27 @@ func PlanDirectAsk(q Request, hasEmbed bool, capacity int) QueryPlan {
 	}
 }
 
+// 不同服务可以使用相同的库名和路径。外部引用只取连接身份，同一文件的分块仍共用名额。
+type resultFile struct{ kb, path, provider, revision string }
+
+func fileForLimit(it Item) resultFile {
+	key := resultFile{kb: it.KB, path: it.Path}
+	if it.External != nil {
+		key.provider, key.revision = it.External.Provider, it.External.Revision
+	}
+	return key
+}
+
 // ApplyPerFile enforces a per-file candidate limit while preserving original rank order.
 // When perFile <= 0, items are returned unchanged with 0 removed.
 func ApplyPerFile(items []Item, perFile int) ([]Item, int) {
 	if perFile <= 0 {
 		return items, 0
 	}
-	counts := make(map[string]int, len(items))
+	counts := make(map[resultFile]int, len(items))
 	kept := make([]Item, 0, len(items))
 	for _, it := range items {
-		key := it.KB + ":" + it.Path
+		key := fileForLimit(it)
 		if counts[key] < perFile {
 			kept = append(kept, it)
 			counts[key]++

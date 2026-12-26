@@ -15,6 +15,7 @@ import (
 	"sync"
 	"syscall"
 	"time"
+
 	"github.com/BlueSkyXN/XRAG/adapters"
 	"github.com/BlueSkyXN/XRAG/core"
 	"github.com/BlueSkyXN/XRAG/internal/automation"
@@ -26,7 +27,7 @@ import (
 	"github.com/BlueSkyXN/XRAG/internal/store"
 )
 
-const usage = "xrag-server init|serve|worker|backup|restore|prune|vector-gc|recover-projections|version  --data .xrag\ninit --examples ./examples/docs; serve --config config.json --workers off"
+const usage = "xrag-server init|serve|worker|backup|restore|prune|vector-gc|recover-projections|pgvector-sync|version  --data .xrag\ninit --examples ./examples/docs; serve --config config.json --workers off\npgvector-sync --pgvector KB=SERVICE [--confirm]"
 
 func main() {
 	if e := run(os.Args); e != nil {
@@ -48,7 +49,7 @@ func run(args []string) error {
 	case "version":
 		fmt.Println(core.Version)
 		return nil
-	case "init", "serve", "worker", "backup", "restore", "prune", "vector-gc", "recover-projections":
+	case "init", "serve", "worker", "backup", "restore", "prune", "vector-gc", "recover-projections", "pgvector-sync":
 	default:
 		return fmt.Errorf("unknown server command %q\n%s", cmd, usage)
 	}
@@ -56,6 +57,13 @@ func run(args []string) error {
 	data := f.String("data", ".xrag", "data directory")
 	listen := f.String("listen", "127.0.0.1:8765", "listen address")
 	config := f.String("config", "", "provider configuration JSON")
+	var pgBindings []string
+	if cmd == "serve" || cmd == "worker" || cmd == "pgvector-sync" {
+		f.Func("pgvector", "KB=SERVICE, libpq service for this KB (repeatable on serve and worker)", func(value string) error {
+			pgBindings = append(pgBindings, value)
+			return nil
+		})
+	}
 	mcpAuthFile := f.String("mcp-auth", "", "optional OAuth protected-resource configuration JSON")
 	examples := f.String("examples", "", "copy initial MD/TXT examples")
 	webEnabled := f.Bool("web", true, "serve the bundled workbench")
@@ -68,7 +76,7 @@ func run(args []string) error {
 	keepDays := f.Int("keep-days", 30, "offline prune: minimum days since retirement")
 	cleanupExternal := f.Bool("external", false, "offline prune: explicitly delete recorded external projections before local history")
 	dropModel := f.Bool("drop-model-cache", false, "offline prune: also drop rebuildable model cache (may cause future model calls)")
-	confirm := f.Bool("confirm", false, "explicitly confirm restore or offline pruning")
+	confirm := f.Bool("confirm", false, "explicitly confirm restore, pruning or pgvector replacement")
 	scan := f.Duration("scan-every", 0, "explicit periodic incremental scan interval; no filesystem watcher implied")
 	if e := f.Parse(args[2:]); e != nil {
 		if errors.Is(e, flag.ErrHelp) {
@@ -78,6 +86,16 @@ func run(args []string) error {
 	}
 	if *workers != "embedded" && *workers != "off" {
 		return fmt.Errorf("--workers must be embedded or off")
+	}
+	// The flag package echoes rejected values. Validate separately so an
+	// accidentally supplied connection string cannot end up in startup logs.
+	pg := map[string]string{}
+	for _, binding := range pgBindings {
+		kb, service, ok := strings.Cut(binding, "=")
+		if !ok || !core.ValidKB(kb) || !adapters.ValidPGService(service) || pg[kb] != "" {
+			return fmt.Errorf("use one --pgvector KB=SERVICE per KB with a local libpq service name")
+		}
+		pg[kb] = service
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -101,9 +119,12 @@ func run(args []string) error {
 		fmt.Println(core.JSON(v))
 		return nil
 	}
-	if cmd == "prune" || cmd == "vector-gc" || cmd == "recover-projections" {
+	if cmd == "pgvector-sync" && (len(pg) != 1 || f.NArg() != 0) {
+		return fmt.Errorf("pgvector-sync --data DIRECTORY --pgvector KB=SERVICE [--confirm]")
+	}
+	if cmd == "prune" || cmd == "vector-gc" || cmd == "recover-projections" || cmd == "pgvector-sync" {
 		if st, e := os.Stat(filepath.Join(*data, "xrag.sqlite")); e != nil || !st.Mode().IsRegular() {
-			return fmt.Errorf("prune requires an existing data directory")
+			return fmt.Errorf("%s requires an existing data directory", cmd)
 		}
 	}
 	unlock, e := maintenance.RuntimeLock(*data, cmd == "prune" || cmd == "vector-gc" || cmd == "recover-projections")
@@ -116,6 +137,26 @@ func run(args []string) error {
 		return e
 	}
 	defer s.Close()
+	for kb, service := range pg {
+		if _, e := s.KBSettings(ctx, kb); e != nil {
+			return e
+		}
+		if cmd == "pgvector-sync" {
+			if err := s.CheckRecoveryComplete(ctx); err != nil {
+				return err
+			}
+			view, err := s.Snapshot(ctx, []string{kb})
+			if err != nil {
+				return err
+			}
+			n, err := adapters.SyncPGVector(ctx, service, kb, view, *confirm)
+			if err != nil {
+				return err
+			}
+			fmt.Println(core.JSON(map[string]any{"kb": kb, "origin_id": view.Origin, "documents": len(view.Documents), "vectors": n, "applied": *confirm, "operation": "replace_kb_vectors"}))
+			return nil
+		}
+	}
 	logger := log.New(os.Stderr, "xrag ", log.LstdFlags)
 	cfg, e := adapters.ReadConfig(*config)
 	if e == nil && *config == "" {
@@ -183,7 +224,7 @@ func run(args []string) error {
 		fmt.Println(core.JSON(result))
 		return nil
 	}
-	builder := &build.Builder{Store: s, Config: cfg, Logger: logger}
+	builder := &build.Builder{Store: s, Config: cfg, PGVector: pg, Logger: logger}
 	switch cmd {
 	case "init":
 		n, e := s.CountKeys(ctx)

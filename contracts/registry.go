@@ -161,6 +161,18 @@ func Validate(s map[string]any, v any) error {
 			return fmt.Errorf("mutually exclusive parameters")
 		}
 	}
+	if xs, ok := s["anyOf"].([]any); ok {
+		matched := false
+		for _, x := range xs {
+			if Validate(x.(map[string]any), v) == nil {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			return fmt.Errorf("provide at least one supported argument combination")
+		}
+	}
 	if xs, ok := s["oneOf"].([]any); ok {
 		count := 0
 		for _, x := range xs {
