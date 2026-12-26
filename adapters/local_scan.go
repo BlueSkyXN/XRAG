@@ -217,12 +217,21 @@ func (l *Local) Snapshot(ctx context.Context, kbs []string) (core.View, error) {
 	return l.SnapshotFiltered(ctx, kbs, nil)
 }
 
+// ResultOrigin 只核对本地配置的库和来源。已保存的统计结果不依赖下一次目录扫描。
+func (l *Local) ResultOrigin(kbs []string) (string, error) {
+	if !core.Subset(kbs, []string{l.KB}) {
+		return "", core.Err("PERMISSION_DENIED", "local profile has a different KB namespace", 403)
+	}
+	return l.Origin, nil
+}
+
 // SnapshotFiltered 只读入路径范围内的正文。局部结果可以复用全库缓存，但不能覆盖它。
 func (l *Local) SnapshotFiltered(ctx context.Context, kbs []string, filters []core.Filter) (core.View, error) {
-	v := core.View{Origin: l.Origin, Mode: "local", At: time.Now(), Documents: []core.Document{}}
-	if !core.Subset(kbs, []string{l.KB}) {
-		return v, core.Err("PERMISSION_DENIED", "local profile has a different KB namespace", 403)
+	origin, err := l.ResultOrigin(kbs)
+	if err != nil {
+		return core.View{}, err
 	}
+	v := core.View{Origin: origin, Mode: "local", At: time.Now(), Documents: []core.Document{}}
 	accept := localPathFilter(filters)
 	full := l.index.Load()
 	prev := full

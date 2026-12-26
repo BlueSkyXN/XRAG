@@ -1282,6 +1282,13 @@ func (e *Engine) read(ctx context.Context, q Request, owner string, resp Respons
 			origin := ""
 			if ir, ok := e.Repo.(IndexedReader); ok {
 				origin = ir.OriginID()
+			} else if reader, ok := e.Repo.(interface {
+				ResultOrigin([]string) (string, error)
+			}); ok {
+				origin, err = reader.ResultOrigin(q.Kbs)
+				if err != nil {
+					return resp, err
+				}
 			} else {
 				v, ve := e.Repo.Snapshot(ctx, q.Kbs)
 				if ve != nil {

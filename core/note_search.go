@@ -129,9 +129,6 @@ func (fg *fileGroup) locate(chunks map[string]Chunk, line, start, end int) (note
 	}
 	first := ids[i]
 	right := chunks[first].End
-	if right >= end {
-		return notePosition{line: line, chunk: ids[i]}, true
-	}
 	for i++; i < len(ids) && right < end; i++ {
 		c := chunks[ids[i]]
 		if c.Start != right {
@@ -324,26 +321,28 @@ func matchNote(q Request, origin string, fg *fileGroup, chunks map[string]Chunk,
 		}
 		routes = append(routes, "backlink")
 	}
+	pos := hit.pos
 	var item Item
-	if whole || hit.pos.end > hit.pos.start {
+	if whole || (pos.chunk != "" && pos.end > chunks[pos.chunk].End) {
 		item = fileItem(d, origin)
-		item.LineStart, item.LineEnd = hit.pos.line, hit.pos.line
-		if hit.pos.end > hit.pos.start {
-			r := documentRef(origin, d)
-			r.RangeStart, r.RangeEnd = &hit.pos.start, &hit.pos.end
-			item.CharStart, item.CharEnd = hit.pos.start, hit.pos.end
-			if whole {
-				// 文件引用用于续查整篇；区间引用可直接打开长笔记末尾的命中行。
-				item.Refs = []string{EncodeRef(r)}
-			} else {
-				item.Ref = EncodeRef(r)
-			}
-		}
 	} else {
-		if hit.pos.chunk == "" {
-			hit.pos.chunk = fg.chunkIDs[0]
+		if pos.chunk == "" {
+			pos.chunk = fg.chunkIDs[0]
 		}
-		item = ChunkItem(chunks[hit.pos.chunk], origin)
+		item = ChunkItem(chunks[pos.chunk], origin)
+	}
+	if pos.end > pos.start {
+		r := documentRef(origin, d)
+		r.RangeStart, r.RangeEnd = &pos.start, &pos.end
+		item.LineStart, item.LineEnd = pos.line, pos.line
+		item.CharStart, item.CharEnd = pos.start, pos.end
+		if whole || item.ChunkID != "" {
+			// 保留文件或可见块的主引用，另给命中标记的精确区间。
+			item.Refs = []string{EncodeRef(r)}
+		} else {
+			// 跨多个可见块时只签发连续命中的区间，不能打开整篇。
+			item.Ref = EncodeRef(r)
+		}
 	}
 	item.Routes, item.Score = routes, float64(hit.score)
 	return item, true

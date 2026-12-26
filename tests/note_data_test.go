@@ -115,8 +115,16 @@ func TestNoteMetadataAndBacklinks(t *testing.T) {
 
 func TestAskRecoversAnExactSectionOutsideThe500CandidateWindow(t *testing.T) {
 	log := "# 维修记录\n" + strings.Repeat("## 摘录\nZX-713 ZX-713 ZX-713\n", 520)
-	guide := "# 手册\n## ZX-713\n" + strings.Repeat("先确认开关状态。", 80)
-	noteEngines(t, map[string]string{"log.md": log, "guide.md": guide}, func(t *testing.T, e *core.Engine) {
+	guide := "# 手册\ncoveronly\n## ZX-713\n" + strings.Repeat("先确认开关状态。", 80)
+	for _, name := range []string{"guide.md", "ZX-713.md"} {
+		t.Run(name, func(t *testing.T) {
+			checkSectionOutsideWindow(t, name, map[string]string{"log.md": log, name: guide})
+		})
+	}
+}
+
+func checkSectionOutsideWindow(t *testing.T, name string, docs map[string]string) {
+	noteEngines(t, docs, func(t *testing.T, e *core.Engine) {
 		var v core.View
 		var err error
 		if e.Mode == "server" {
@@ -131,7 +139,7 @@ func TestAskRecoversAnExactSectionOutsideThe500CandidateWindow(t *testing.T) {
 			t.Fatalf("fixture needs a full lexical window, got %d", len(ranked))
 		}
 		for _, d := range v.Documents {
-			if d.Path == "guide.md" {
+			if d.Path == name {
 				for _, c := range d.Chunks {
 					if slices.ContainsFunc(ranked, func(r core.Ranked) bool { return r.ID == c.ID }) {
 						t.Fatal("target already within lexical window")
@@ -139,9 +147,24 @@ func TestAskRecoversAnExactSectionOutsideThe500CandidateWindow(t *testing.T) {
 				}
 			}
 		}
-		r := run(t, e, "+ask", core.Request{Q: "ZX-713", Limit: 1})
-		if r.Returned != 1 || r.Items[0].Path != "guide.md" || !strings.HasPrefix(r.Items[0].Text, "## ZX-713") || !slices.Contains(r.Items[0].Routes, "heading") {
-			t.Fatal(r)
+		r := run(t, e, "+ask", core.Request{Q: "ZX-713", Limit: 1, PerFile: 1})
+		if r.Returned != 1 || r.Items[0].Path != name || !strings.HasPrefix(r.Items[0].Text, "## ZX-713") || !slices.Contains(r.Items[0].Routes, "heading") {
+			t.Fatalf("未补回定义段，首条为 %v", headingHits(r))
+		}
+		if name == "ZX-713.md" {
+			if !slices.Contains(r.Items[0].Routes, "path") {
+				t.Fatal("丢失文件名匹配依据")
+			}
+			cover := run(t, e, "search.keyword", core.Request{Q: "coveronly", SaveScope: "required"})
+			if cover.Returned != 1 {
+				t.Fatal("封面范围必须只有一个块")
+			}
+			for _, q := range []core.Request{{Q: "ZX-713", Within: cover.Handle}, {Q: "[[ZX-713]]"}} {
+				got := run(t, e, "+ask", q)
+				if got.Returned == 0 || got.Items[0].ChunkID != cover.Items[0].ChunkID {
+					t.Fatalf("%q 应打开可见的文件入口，实际 %v", q.Q, headingHits(got))
+				}
+			}
 		}
 		scoped := run(t, e, "+ask", core.Request{Q: "ZX-713", Filters: []core.Filter{{Field: "path", Op: "eq", Value: "log.md"}}})
 		if scoped.Returned == 0 {
@@ -150,6 +173,79 @@ func TestAskRecoversAnExactSectionOutsideThe500CandidateWindow(t *testing.T) {
 		for _, item := range scoped.Items {
 			if item.Path != "log.md" {
 				t.Fatal("supplement crossed path filter", item)
+			}
+		}
+	})
+}
+
+func TestAskDefinitionKeepsDocumentMatchAndSection(t *testing.T) {
+	section := "## ZX-713\n先确认开关状态。"
+	docs := map[string]string{
+		"alias.md":  "---\naliases: [ZX-713]\n---\n# 手册\n" + section,
+		"record.md": "---\nrecord_id: ZX-713\n---\n# 记录\n" + section,
+		"title.md":  "---\ntitle: ZX-713\n---\n# 设备\n" + section,
+		"cover.md":  "# ZX-713\n\n" + section,
+	}
+	reasons := map[string]string{"alias.md": "alias", "record.md": "record_id", "title.md": "title", "cover.md": "title"}
+	noteEngines(t, docs, func(t *testing.T, e *core.Engine) {
+		r := run(t, e, "+ask", core.Request{Q: "ZX-713", PerFile: 1})
+		if r.Returned != len(docs) {
+			t.Fatalf("应保留每篇文档的定义段，实际命中 %v", headingHits(r))
+		}
+		for _, it := range r.Items {
+			if it.Text != section || !slices.Contains(it.Routes, reasons[it.Path]) || !slices.Contains(it.Routes, "heading") {
+				t.Errorf("%s 的定义或匹配依据丢失：%q %v", it.Path, it.Text, it.Routes)
+			}
+		}
+	})
+}
+
+func TestAskCodeSectionUnderSameTitle(t *testing.T) {
+	const title = "# ZX-713\n\n"
+	const definition = "## ZX-713\n\n先确认开关状态。"
+	docs := map[string]string{
+		"plain/ZX-713.md": title + definition,
+		"intro/ZX-713.md": "导语\n" + title + definition,
+		"only/ZX-713.md":  "导语\n" + title,
+		"bare/ZX-713.md":  title + "## ZX-713\n",
+		"empty/ZX-713.md": title + "先确认开关状态。\n\n## ZX-713\n \n",
+		"scope/ZX-713.md": "pickword\n" + title + "coveronly\n" + definition + " pickword",
+	}
+	for i := 0; i < 520; i++ {
+		docs[fmt.Sprintf("noise-%03d.md", i)] = strings.Repeat("ZX-713 ", 16)
+	}
+	noteEngines(t, docs, func(t *testing.T, e *core.Engine) {
+		scope := run(t, e, "search.keyword", core.Request{Q: "coveronly", SaveScope: "required"})
+		subset := run(t, e, "search.keyword", core.Request{Q: "pickword", SaveScope: "required"})
+		if scope.Returned != 1 || subset.Returned != 2 {
+			t.Fatal("应分别选中封面，以及不含封面的导语和子节")
+		}
+		for _, query := range []string{"ZX-713", "ZX-713 是什么错误"} {
+			for _, perFile := range []int{0, 1} {
+				r := run(t, e, "+ask", core.Request{Q: query, PerFile: perFile, Trace: true})
+				if !slices.ContainsFunc(r.Trace, func(s core.Step) bool { return s.Stage == "keyword" && s.Count == 500 }) {
+					t.Fatal("未填满词法窗口")
+				}
+				for name, line := range map[string]int{"plain": 3, "intro": 4, "only": 2, "bare": 1, "empty": 1, "scope": 5} {
+					path := name + "/ZX-713.md"
+					i := slices.IndexFunc(r.Items, func(it core.Item) bool { return it.Path == path })
+					needsBody := strings.Contains(docs[path], "先确认开关状态")
+					if i < 0 || r.Items[i].LineStart != line || strings.Contains(r.Items[i].Text, "先确认开关状态") != needsBody {
+						t.Errorf("%q per_file=%d，期望 %s:%d，实际 %v", query, perFile, path, line, headingHits(r))
+					}
+				}
+			}
+			// 仅查目标文件时，标题和小节已在词法候选内，也要在每文件裁剪之前选对原文。
+			q := core.Request{Q: query, PerFile: 1, Filters: []core.Filter{{Field: "path", Op: "eq", Value: "intro/ZX-713.md"}}}
+			if r := run(t, e, "+ask", q); r.Returned != 1 || r.Items[0].Text != definition {
+				t.Errorf("限定文件查询 %q 返回 %v", query, headingHits(r))
+			}
+			if r := run(t, e, "+ask", core.Request{Q: query, Within: scope.Handle}); r.Returned != 1 || r.Items[0].ChunkID != scope.Items[0].ChunkID {
+				t.Errorf("编号查义越过块范围：%v", headingHits(r))
+			}
+			q = core.Request{Q: query, Within: subset.Handle, PerFile: 1}
+			if r := run(t, e, "+ask", q); r.Returned != 1 || !strings.HasPrefix(r.Items[0].Text, definition) {
+				t.Errorf("导语不应挤掉范围内的定义：%q %v", query, headingHits(r))
 			}
 		}
 	})
@@ -195,6 +291,85 @@ func TestNoteAndAggregateKeepOnlyScopedChunks(t *testing.T) {
 		_, err = e.Run(ctx, "data.aggregate", core.Request{Kbs: []string{"demo"}, Within: nav.Handle, RequireComplete: true}, "tester")
 		code(t, err, "INCOMPLETE_RESULT")
 	})
+}
+
+func TestScopedNoteKeepsExactPositionAndChunk(t *testing.T) {
+	body := "# 手册\n## 核对\nselectedword\n步骤一\n步骤二 #交接\n见 [[gateway#切换|说明]]\n## 未选\n[[hidden]]"
+	noteEngines(t, map[string]string{"note.md": body}, func(t *testing.T, e *core.Engine) {
+		scope := run(t, e, "search.keyword", core.Request{Q: "selectedword", SaveScope: "required"})
+		for _, tc := range []struct {
+			q    core.Request
+			line int
+			text string
+		}{
+			{core.Request{LinkedTo: "gateway#切换"}, 6, "[[gateway#切换|说明]]"},
+			{core.Request{Tag: "交接"}, 5, "#交接"},
+		} {
+			tc.q.Within = scope.Handle
+			r := run(t, e, "search.notes", tc.q)
+			if r.Returned != 1 || r.SavedScope == nil || r.SavedScope.Unit != "chunks" || r.SavedScope.Members != 1 {
+				t.Fatal("命中未保留单块范围", r)
+			}
+			it := r.Items[0]
+			if it.LineStart != tc.line || it.LineEnd != tc.line || len(it.Refs) != 1 ||
+				it.CharEnd <= it.CharStart || string([]rune(body)[it.CharStart:it.CharEnd]) != tc.text {
+				t.Errorf("期望第 %d 行的 %s，得到 %d–%d 行，区间引用 %d 个", tc.line, tc.text, it.LineStart, it.LineEnd, len(it.Refs))
+				continue
+			}
+			if it.ChunkID != scope.Items[0].ChunkID || it.Ref != scope.Items[0].Ref || strings.Contains(it.Text, "hidden") {
+				t.Fatal("命中脱离了原块")
+			}
+			data := run(t, e, "files.read", core.Request{Ref: it.Refs[0], ContextLines: 1}).Data.(core.ReadData)
+			if data.Text != tc.text || data.Window == nil || data.Window.CiteStart != tc.line {
+				t.Fatalf("引用与命中不一致：%+v", data)
+			}
+			if out := run(t, e, "search.notes", core.Request{Within: r.Handle, LinkedTo: "hidden"}); out.Returned != 0 {
+				t.Fatal("后续查询扩大了块范围")
+			}
+		}
+	})
+}
+
+func TestLocalFilteredResultReadsDoNotParseUnrelatedFiles(t *testing.T) {
+	root, cache := t.TempDir(), t.TempDir()
+	for _, dir := range []string{"ok", "bad"} {
+		must(t, os.Mkdir(filepath.Join(root, dir), 0700))
+	}
+	for _, team := range []string{"A", "B"} {
+		body := fmt.Sprintf("---\nteam: %s\nrecord_id: T-%s\n---\n# 工单\n#交接", team, team)
+		must(t, os.WriteFile(filepath.Join(root, "ok", team+".md"), []byte(body), 0600))
+	}
+	must(t, os.WriteFile(filepath.Join(root, "bad", "broken.md"), []byte("---\ninvalid"), 0600))
+	engine := func(origin string) *core.Engine {
+		return &core.Engine{Mode: "local", Repo: &adapters.Local{Root: root, CacheDir: cache, Origin: origin, KB: "demo"}}
+	}
+	e := engine("notes")
+	filters := []core.Filter{{Field: "path", Op: "prefix", Value: "ok/"}}
+	count := run(t, e, "data.aggregate", core.Request{Filters: filters, GroupBy: []string{"fields.team"}, DistinctBy: "fields.record_id"})
+	notes := run(t, e, "search.notes", core.Request{Filters: filters, Tag: "交接"})
+	if count.Returned != 2 || notes.Returned != 2 {
+		t.Fatal("范围内的两份工单未全部计入")
+	}
+	for name, ref := range map[string]string{
+		"summary": count.SummaryRef, "group": count.Items[0].Ref, "support": count.Items[0].Refs[0], "notes": notes.SummaryRef,
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := run(t, engine("notes"), "files.read", core.Request{Ref: ref})
+			if r.Data == nil || name == "summary" && !strings.Contains(core.JSON(r.Data), `"distinct_count":2`) {
+				t.Fatalf("无法回读限定范围的结果：%+v", r.Data)
+			}
+		})
+	}
+	q := core.Request{Ref: count.SummaryRef, Kbs: []string{"demo"}}
+	_, err := engine("other").Run(ctx, "files.read", q, "tester")
+	code(t, err, "REF_ORIGIN_MISMATCH")
+	_, err = e.Run(ctx, "files.read", q, "other")
+	code(t, err, "PERMISSION_DENIED")
+	q.Kbs = []string{"demo", "other"}
+	_, err = e.Run(ctx, "files.read", q, "tester")
+	code(t, err, "PERMISSION_DENIED")
+	_, err = e.Run(ctx, "data.aggregate", core.Request{Kbs: []string{"demo"}}, "tester")
+	code(t, err, "INVALID_FRONTMATTER")
 }
 
 func TestAggregateUnitsRangesPagingAndEvidence(t *testing.T) {

@@ -3,6 +3,7 @@ package core
 import (
 	"context"
 	"path"
+	"slices"
 	"sort"
 	"strings"
 )
@@ -56,14 +57,20 @@ func (e *Engine) navigate(ctx context.Context, query string, v View, items []Ite
 		name = link.Target
 	}
 	heading := definitionCode(query)
-	if heading == "" {
+	codeLookup := heading != ""
+	if !codeLookup {
 		heading = name
 	}
 	if name == "" {
 		return items, 0, nil
 	}
+	// 调用处已经核对了末级标题。根标题也等于编号时，当前块属于同名子节。
+	sameCodeSection := func(headings []string) bool {
+		return codeLookup && len(headings) > 1 && strings.EqualFold(strings.TrimSpace(headings[0]), heading)
+	}
 	type target struct {
 		key, id, reason string
+		fallback        string
 	}
 	var exact []target
 	if link.Anchor != "" && v.Compact {
@@ -85,39 +92,69 @@ func (e *Engine) navigate(ctx context.Context, query string, v View, items []Ite
 		if record, ok := fg.doc.Fields["record_id"].(string); ok && !wiki && record == name {
 			reason = "record_id"
 		}
-		if reason != "" {
-			id := fg.chunkIDs[0]
+		match := target{key: key, id: fg.chunkIDs[0], reason: reason}
+		if wiki {
+			if reason == "" {
+				continue
+			}
 			if link.Anchor != "" {
 				loc, ok := fg.anchor(link.Anchor, chunks, false)
 				if !ok || loc.chunk == "" {
 					continue
 				}
-				id = loc.chunk
+				match.id = loc.chunk
 			}
-			exact = append(exact, target{key, id, reason})
+			exact = append(exact, match)
 			continue
 		}
-		if wiki {
-			continue
-		}
+		// 文件名、别名或业务编号也可能是小节名。先找可见定义，找不到才打开文件入口。
+		var titleID string
 		for _, id := range fg.chunkIDs {
 			c := chunks[id]
-			if len(c.Heading) > 0 && strings.EqualFold(strings.TrimSpace(c.Heading[len(c.Heading)-1]), heading) {
-				exact = append(exact, target{key, id, "heading"})
-				break
+			if len(c.Heading) == 0 || !strings.EqualFold(strings.TrimSpace(c.Heading[len(c.Heading)-1]), heading) {
+				continue
 			}
+			// 查义问句不一定命中文件名，导语也可能独立成块。按可见标题层级识别同名小节。
+			if titleID != "" {
+				if len(c.Heading) == 1 {
+					continue
+				}
+				if !sameCodeSection(c.Heading) {
+					break
+				}
+				match.fallback = titleID
+			} else if !codeLookup && reason != "" && len(c.Heading) == 1 && slices.Equal(c.Heading, chunks[fg.chunkIDs[0]].Heading) {
+				continue
+			}
+			if match.reason == "" {
+				match.reason = "heading"
+			}
+			match.id = id
+			if codeLookup && len(c.Heading) == 1 {
+				titleID = id
+				continue
+			}
+			break
+		}
+		if match.reason != "" {
+			exact = append(exact, match)
 		}
 	}
 	if len(exact) == 0 {
 		return items, 0, nil
 	}
-	// 标题节已在候选中时，交给原有融合和编号释义排序；这里只补回丢失的节。
+	// 普通标题已在候选中时沿用原有融合排序。同名父子标题须在每文件裁剪前选定入口。
 	positions := make(map[string]int, len(items))
 	for i, it := range items {
 		if it.ChunkID != "" && it.External == nil {
 			positions[it.ChunkID] = i
 		}
 	}
+	exact = slices.DeleteFunc(exact, func(m target) bool {
+		_, found := positions[m.id]
+		// 块范围可能只包含导语和定义，父标题不可见时也不能让导语挤掉定义。
+		return found && m.reason == "heading" && !sameCodeSection(chunks[m.id].Heading)
+	})
 	sort.Slice(exact, func(i, j int) bool {
 		a, b := exact[i], exact[j]
 		if (a.reason == "heading") != (b.reason == "heading") {
@@ -133,25 +170,46 @@ func (e *Engine) navigate(ctx context.Context, query string, v View, items []Ite
 		}
 		return a.key < b.key
 	})
+	exact = exact[:min(len(exact), MaxLimit)]
+	// 只核对存在歧义的可见小节。Server 的候选只有元数据，按固定文件版一次取回这些块。
+	var sections []Item
+	for _, m := range exact {
+		if m.fallback != "" {
+			sections = append(sections, ChunkItem(chunks[m.id], v.Origin))
+		}
+	}
+	if v.Compact && len(sections) > 0 {
+		var err error
+		sections, err = e.Repo.(IndexedReader).HydrateItems(ctx, sections)
+		if err != nil {
+			return nil, 0, err
+		}
+	}
+	hasBody := make(map[string]bool, len(sections))
+	for _, section := range sections {
+		text := strings.TrimSpace(section.Text)
+		headingOnly := strings.HasPrefix(text, "#") && strings.EqualFold(strings.TrimSpace(strings.TrimLeft(text, "#")), heading)
+		hasBody[section.ChunkID] = text != "" && !headingOnly
+	}
 	var top []Item
 	moved := map[int]bool{}
 	for _, match := range exact {
+		if match.fallback != "" && !hasBody[match.id] {
+			match.id = match.fallback
+		}
 		var it Item
 		if i, ok := positions[match.id]; ok {
-			if match.reason == "heading" {
-				continue
-			}
 			it = items[i]
 			moved[i] = true
 		} else {
 			it = ChunkItem(chunks[match.id], v.Origin)
 		}
 		it.Routes = mergeRoutes(it.Routes, []string{match.reason})
+		if !wiki && match.reason != "heading" && match.id != files[match.key].chunkIDs[0] {
+			it.Routes = mergeRoutes(it.Routes, []string{"heading"})
+		}
 		it.Ranking = "exact_" + match.reason
 		top = append(top, it)
-		if len(top) == MaxLimit {
-			break
-		}
 	}
 	n := len(top)
 	if n == 0 {

@@ -17,7 +17,9 @@
 | 只看交接中的反链 | `./bin/xrag search notes --tag 交接 --linked-to 'gateway#切换步骤' --local examples/notes` | 值班记录第 9 行 |
 | 定位块 ID | `./bin/xrag search notes '^restore' --local examples/notes` | 手册中标有回退条件的段落 |
 
-普通查询词匹配文件标题、别名、相对路径、文件名和一至六级 Markdown 标题。完整匹配优先。每篇只列一次，返回路径、命中方式、可用的行号和原文引用。查到结果后可把 `ref` 交给 `files read`，也可用 `handle` 继续查正文。问句和精确计数分别使用 [`+ask` 和 `search keyword`](RETRIEVAL.md)。 若命中正文标记，完整文件结果还会在 `support_refs[0]` 给出对应区间。长笔记可用该引用和 `context_lines` 直接读命中行附近的文字。
+普通查询词匹配文件标题、别名、相对路径、文件名和一至六级 Markdown 标题。完整匹配优先。每篇只列一次，返回路径、命中方式、可用的行号和原文引用。查到结果后可把 `ref` 交给 `files read`，也可用 `handle` 继续查正文。问句和精确计数分别使用 [`+ask` 和 `search keyword`](RETRIEVAL.md)。
+
+命中反链、正文标签等标记时，行号指向标记所在行。`ref` 可回读原文件或选中的块，`support_refs[0]` 可单独回读标记，配合 `context_lines` 查看附近文字。如果标记跨越多个连续的已选块，`ref` 直接指向命中区间。
 
 ```bash
 ./bin/xrag +ask 'TidalFox 是什么？' --local examples/notes --trace
