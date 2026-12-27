@@ -3,6 +3,7 @@ package tests
 import (
 	"context"
 	"slices"
+	"strings"
 	"testing"
 	"unicode/utf8"
 
@@ -258,11 +259,15 @@ func TestScheduleSiblingSectionNumbers(t *testing.T) {
 
 func checkSiblingReadback(t *testing.T, name, body, query, want string) {
 	t.Helper()
+	firstLine := 2
+	if strings.HasPrefix(body, "## ") {
+		firstLine = 1
+	}
 	for _, e := range retrievalEngines(t, map[string]string{"manual.md": body}) {
 		t.Run(name+"/"+e.Mode, func(t *testing.T) {
 			req := core.Request{Q: query, Semantic: boolP(false)}
 			base := run(t, e, "+ask", req)
-			if len(base.Items) != 1 || base.Items[0].LineStart != 2 {
+			if len(base.Items) != 1 || base.Items[0].LineStart != firstLine {
 				t.Fatal("复现条件要求首轮只命中现象")
 			}
 			req.Schedule = boolP(true)
@@ -282,6 +287,80 @@ func checkSiblingReadback(t *testing.T, name, body, query, want string) {
 				t.Fatalf("固定引用读回 %q，预期同版的 %q", read.Text, want)
 			}
 		})
+	}
+}
+
+func TestScheduleSiblingIdentityAfterNumbering(t *testing.T) {
+	for _, tc := range []struct {
+		top, candidate string
+		add            bool
+	}{
+		{"1. 现象：P-001", "2. 原因：P-002", false},
+		{"1. 现象：P-001", "2. 原因：Q-001", false},
+		{"1. 现象：P-001", "2. 原因：P-001", true},
+		{"现象：P-001", "原因：P-002", false},
+		{"（一）现象：P-001", "（二）原因：P-002", false},
+		{"2.1 现象：P-001", "2.2 P-002 原因", false},
+		{"1. P-001 现象", "2. 原因：P-002", false},
+		{"1. P-001 现象", "2. 原因：P-001", true},
+		{"1. 现象", "2. 原因", true},
+		{"现象", "原因", true},
+		{"甲机现象", "乙泵原因", false},
+		{"主机现象", "宕机原因", false},
+		{"甲机现象", "本机原因", false},
+		{"甲机现象", "甲机停机原因", true},
+		{"甲机现象", "甲机原因", true},
+	} {
+		section := "## " + tc.candidate + "\n电源松脱。\n"
+		body := "## " + tc.top + "\n运行中断。\n" + section
+		want := ""
+		if tc.add {
+			want = section
+		}
+		name := tc.top + "/" + tc.candidate
+		checkSiblingReadback(t, "parented/"+name, "# 运维手册\n"+body, "为什么运行中断", want)
+		checkSiblingReadback(t, "no_h1/"+name, body, "为什么运行中断", want)
+	}
+}
+
+func TestScheduleProtectsEvidenceAcrossTargets(t *testing.T) {
+	const cause = "## 主机原因\n电源松脱。\n"
+	const action = "## 主机处理\n重新接线。\n"
+	for _, tc := range []struct{ name, missing, alternative, present string }{
+		{"keep_cause", action, cause, "## 宕机原因\n运行中接头松脱。\n"},
+		{"keep_action", cause, action, "## 本机处理\n运行中立即拔除接头。\n"},
+	} {
+		for _, order := range []struct{ name, text string }{
+			{"missing_first", tc.missing + tc.alternative},
+			{"alternative_first", tc.alternative + tc.missing},
+		} {
+			body := "# 运维手册\n## 主机现象\n运行中断。\n" + order.text + tc.present
+			for _, e := range retrievalEngines(t, map[string]string{"manual.md": body}) {
+				t.Run(tc.name+"/"+order.name+"/"+e.Mode, func(t *testing.T) {
+					req := core.Request{Q: "为什么运行中断，怎么办", Semantic: boolP(false), PerFile: 2}
+					base := run(t, e, "+ask", req)
+					if len(base.Items) != 2 || base.Items[0].LineStart != 2 || base.Items[1].Text != tc.present {
+						t.Fatal("复现条件要求首轮只命中现象和末段已有依据")
+					}
+					req.Schedule = boolP(true)
+					two := run(t, e, "+ask", req)
+					rep, _ := core.ExtractScheduleReport(two.Strategy)
+					if rep.StopReason != core.ScheduleStopBudgetExhausted || rep.CallsUsed != 0 || rep.Readback != nil || !slices.Equal(extractIDs(two.Items), extractIDs(base.Items)) {
+						t.Errorf("两个名额应原样保留首轮：stop=%s calls=%d", rep.StopReason, rep.CallsUsed)
+					}
+					req.PerFile = 3
+					three := run(t, e, "+ask", req)
+					rep, _ = core.ExtractScheduleReport(three.Strategy)
+					if len(three.Items) != 3 || three.Items[0].Ref != base.Items[0].Ref || three.Items[2].Ref != base.Items[1].Ref || rep.Readback == nil || three.Items[1].Ref != rep.Readback.AddedChunkRef {
+						t.Fatalf("三个名额应保留首轮并补入缺失类别：stop=%s", rep.StopReason)
+					}
+					read := run(t, e, "files.read", core.Request{Ref: rep.Readback.AddedChunkRef}).Data.(core.ReadData)
+					if read.Text != tc.missing || read.Edition != base.Items[0].Edition || read.FileHash != base.Items[0].FileHash {
+						t.Fatalf("补入 %q，预期同版的 %q", read.Text, tc.missing)
+					}
+				})
+			}
+		}
 	}
 }
 

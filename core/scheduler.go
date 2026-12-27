@@ -553,6 +553,7 @@ var (
 	}
 	causeOrActionCues = append(append([]string{}, causeSectionCues...), actionSectionCues...)
 	sectionCues       = slices.Concat(phenomenonCues, causeOrActionCues)
+	sectionOrdinal    = regexp.MustCompile(`^(?:\p{N}+(?:\.\p{N}+)*[.、\s]+|\p{Ps}(?:\p{N}+|\p{Han})\p{Pe}|\p{Han}、)\s*`)
 	sectionLabelID    = regexp.MustCompile(`(\p{L}+)[\p{P}\s]*([0-9]+|[a-z])$`)
 	sectionNameEnd    = regexp.MustCompile(`[\p{L}\p{N}]+$`)
 )
@@ -1065,7 +1066,7 @@ func (e *Engine) runBoundedSchedule(ctx context.Context, in scheduleInput) ([]It
 			var targetCues []string
 			existing := -1
 			for _, cues := range targets {
-				if idx := baselineSectionIndex(&in, topChunk, cues, budget.ContextLines); idx >= 0 {
+				if idx := baselineSectionIndex(&in, topChunk, cues, budget.ContextLines, len(targets) == 1); idx >= 0 {
 					existing = idx
 				} else {
 					targetCues = append(targetCues, cues...)
@@ -1557,6 +1558,7 @@ func siblingLabel(heading []string) sectionLabel {
 		return sectionLabel{}
 	}
 	title := strings.ToLower(strings.TrimSpace(heading[len(heading)-1]))
+	title = strings.TrimPrefix(title, sectionOrdinal.FindString(title))
 	separator := func(r rune) bool { return unicode.IsSpace(r) || unicode.IsPunct(r) }
 	end := len(title)
 	for _, cue := range sectionCues {
@@ -1580,31 +1582,36 @@ func siblingLabel(heading []string) sectionLabel {
 }
 
 func differentSiblingCases(top, candidate []string) bool {
-	if len(top) != len(candidate) {
-		return false
-	}
+	return len(top) == len(candidate) && differentSectionLabels(top, candidate)
+}
+
+func differentSectionLabels(top, candidate []string) bool {
 	x, y := siblingLabel(top), siblingLabel(candidate)
 	if x.name == "" || y.name == "" || x == y {
 		return false
 	}
 	if x.id != "" || y.id != "" {
-		return x.id != "" && y.id != "" && x.name == y.name
+		if x.id == "" || y.id == "" {
+			return false
+		}
+		// 数字编号连同前缀一起比较。单个字母也可能是普通英文单词的末字母。
+		return x.name == y.name || unicode.IsDigit(rune(x.id[0])) && unicode.IsDigit(rune(y.id[0]))
 	}
-	// 连写名称末字不同，需要至少两个字的共同词干。仅一个相同的首字可能来自普通修饰语。
 	a, b := x.name, y.name
 	al, an := utf8.DecodeLastRuneInString(a)
 	bl, bn := utf8.DecodeLastRuneInString(b)
-	if !unicode.Is(unicode.Han, al) || !unicode.Is(unicode.Han, bl) {
+	if !unicode.Is(unicode.Han, al) || !unicode.Is(unicode.Han, bl) || strings.Contains(a, b) || strings.Contains(b, a) {
 		return false
 	}
-	if al != bl {
-		stem := a[:len(a)-an]
-		return stem == b[:len(b)-bn] && utf8.RuneCountInString(stem) >= 2
-	}
-	// 同尾的并列名称还需首字不同，一方包含另一方时保留原判断。
+	// 两个独立的多字名称首字不同就保守跳过，不要求末字也相同。
 	af, _ := utf8.DecodeRuneInString(a)
 	bf, _ := utf8.DecodeRuneInString(b)
-	return af != bf && !strings.Contains(a, b) && !strings.Contains(b, a)
+	if af != bf {
+		return len(a) > an && len(b) > bn
+	}
+	// 同一词干后的并列编号。只共享一个首字时也可能是普通修饰语。
+	stem := a[:len(a)-an]
+	return stem == b[:len(b)-bn] && utf8.RuneCountInString(stem) >= 2
 }
 
 // 同级只比较父路径。跨级时，较浅的标题本身可能是另一个案例，正文也归它所有。
@@ -1632,7 +1639,7 @@ func otherSectionGroup(top, candidate, targetCues []string) string {
 	return group
 }
 
-func baselineSectionIndex(in *scheduleInput, topChunk Chunk, targetCues []string, lines int) int {
+func baselineSectionIndex(in *scheduleInput, topChunk Chunk, targetCues []string, lines int, singleTarget bool) int {
 	fallback := -1
 	for i, it := range in.BaselineItems {
 		c, ok := in.Chunks[it.ChunkID]
@@ -1652,9 +1659,9 @@ func baselineSectionIndex(in *scheduleInput, topChunk Chunk, targetCues []string
 			fallback = i
 		}
 	}
-	// 仅在窗口内找到现象的同类子节或明确同名的兄弟节时，才替换归属不明的首轮依据。
-	// 例如“宕机原因”可能是说明性标题，不能仅凭它与“主机现象”用词不同就丢弃。
-	if fallback >= 0 {
+	// 一次只能补一个块。兼问原因和处理时，保留首轮已有类别，只补缺失的另一类。
+	// 单类问题才允许用同名兄弟节或现象下的同类子节替换归属不明的命中。
+	if singleTarget && fallback >= 0 {
 		n := len(topChunk.Heading)
 		label := siblingLabel(topChunk.Heading)
 		for id := range pendingNeighbors(in.View, topChunk, in.Chunks, in.BaselineItems, lines, targetCues) {
@@ -1693,17 +1700,35 @@ func pendingNeighbors(view View, top Chunk, allowed map[string]Chunk, baseline [
 	return pending
 }
 
+// 文档跳过上级标题时，标题路径长度可能与实际层级不同。只认同版原文中与块标题相符的首行。
+func chunkHeadingMarker(c Chunk) string {
+	if len(c.Heading) == 0 {
+		return ""
+	}
+	line, _, _ := strings.Cut(c.Text, "\n")
+	marker, title, ok := strings.Cut(strings.TrimSpace(line), " ")
+	if !ok || strings.Trim(marker, "#") != "" || strings.TrimSpace(title) != c.Heading[len(c.Heading)-1] {
+		return ""
+	}
+	return marker
+}
+
 func selectAdjacentWindowChunk(docChunks []Chunk, citeChunk Chunk, win ReadWindow, pending map[string]bool, targetCues []string) *Chunk {
 	type candidate struct {
 		chunk Chunk
 		score int
 	}
 	cands := []candidate{}
+	marker := chunkHeadingMarker(citeChunk)
 	for _, c := range docChunks {
 		if !pending[c.ID] {
 			continue
 		}
 		if c.LineEnd < win.LineStart || c.LineStart > win.LineEnd {
+			continue
+		}
+		if len(citeChunk.Heading) != len(c.Heading) && marker != "" && marker == chunkHeadingMarker(c) &&
+			differentSectionLabels(citeChunk.Heading, c.Heading) {
 			continue
 		}
 		if group := otherSectionGroup(citeChunk.Heading, c.Heading, targetCues); group != "" && !strings.Contains(citeChunk.Text, group) {
