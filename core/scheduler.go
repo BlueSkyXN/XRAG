@@ -553,9 +553,10 @@ var (
 	}
 	causeOrActionCues = append(append([]string{}, causeSectionCues...), actionSectionCues...)
 	sectionCues       = slices.Concat(phenomenonCues, causeOrActionCues)
-	sectionOrdinal    = regexp.MustCompile(`^(?:\p{N}+(?:\.\p{N}+)*[.、\s]+|\p{Ps}(?:\p{N}+|\p{Han})\p{Pe}|\p{Han}、)\s*`)
+	sectionOrdinal    = regexp.MustCompile(`^(?:\p{N}+(?:\.\p{N}+)*[.、\p{Pe}\s]+|\p{Ps}(?:\p{N}+|\p{Han})\p{Pe}|\p{Han}、)\s*`)
 	sectionIDPrefix   = regexp.MustCompile(`\p{L}+$`)
-	sectionLetterID   = regexp.MustCompile(`^[a-z]+[-_.][a-z]$`)
+	sectionIDSuffix   = regexp.MustCompile(`^[\p{P}\s]*(\p{L}+)`)
+	sectionLetterID   = regexp.MustCompile(`^(?:[a-z]+[-_.])?[a-z]$`)
 	sectionNameEnd    = regexp.MustCompile(`[\p{L}\p{N}]+$`)
 )
 
@@ -1568,26 +1569,54 @@ func (x sectionLabel) matches(y sectionLabel) bool {
 	return x.name != "" && x.name == y.name
 }
 
+func sectionSeparator(r rune) bool { return unicode.IsSpace(r) || unicode.IsPunct(r) }
+
+// “1号机现象”和“1号机原因”共用数字后的名称，段名不参与编号比较。
+func sectionNumberSuffix(s string) (string, int) {
+	match := sectionIDSuffix.FindStringSubmatch(s)
+	if match == nil {
+		return "", 0
+	}
+	for _, cue := range sectionCues {
+		if name, _, ok := strings.Cut(match[1], cue); ok {
+			return name, len(match[0])
+		}
+	}
+	return match[1], len(match[0])
+}
+
 // 沿用编号检索的完整词元边界。标题要保留编号的次序、分隔符和重复项，不能只看第一个编号。
 func sectionIdentifiers(title string) []string {
 	var ids []string
 	prev := 0
-	for _, span := range schedExtTokenRE.FindAllStringIndex(title, -1) {
+	spans := schedExtTokenRE.FindAllStringIndex(title, -1)
+	for i, span := range spans {
 		token := title[span[0]:span[1]]
-		before := title[prev:span[0]]
-		prev = span[0]
 		hasDigit := strings.IndexFunc(token, unicode.IsDigit) >= 0
-		hasLetter := strings.IndexFunc(token, unicode.IsLetter) >= 0
-		if !hasDigit && !(len(token) == 1 && hasLetter) && !sectionLetterID.MatchString(token) {
+		if !hasDigit && !sectionLetterID.MatchString(token) {
 			continue
 		}
-		// 单独的数字或字母必须带名称，例如“产线1”“站点 10”“Unit A”。
-		if !hasLetter || len(token) == 1 {
-			prefix := sectionIDPrefix.FindString(strings.TrimRightFunc(before, unicode.IsSpace))
-			if prefix == "" || containsAnyCue(prefix, sectionCues) {
+		before := title[prev:span[0]]
+		prev = span[1]
+		// 名称可能在数字前后，例如“产线-1 2号机”。不跨越相邻编号取名。
+		if len(token) == 1 || strings.IndexFunc(token, unicode.IsLetter) < 0 {
+			prefix := sectionIDPrefix.FindString(strings.TrimRightFunc(before, sectionSeparator))
+			if prefix != "" && !containsAnyCue(prefix, sectionCues) {
+				token = prefix + token
+			} else if hasDigit {
+				end := len(title)
+				if i+1 < len(spans) {
+					end = spans[i+1][0]
+				}
+				suffix, used := sectionNumberSuffix(title[span[1]:end])
+				prev += used // 已用作后缀的名称不能再作为下一个数字的前缀。
+				if suffix == "" && span[0] == 0 {
+					continue // 标题开头没有名称的数字仍按章节序号处理。
+				}
+				token += suffix
+			} else {
 				continue
 			}
-			token = prefix + token
 		}
 		ids = append(ids, token)
 	}
@@ -1605,12 +1634,11 @@ func siblingLabel(heading []string) sectionLabel {
 	if ids := sectionIdentifiers(title); len(ids) > 0 {
 		return sectionLabel{ids: ids}
 	}
-	separator := func(r rune) bool { return unicode.IsSpace(r) || unicode.IsPunct(r) }
 	end := len(title)
 	for _, cue := range sectionCues {
 		if i := strings.Index(title, cue); i == 0 {
 			after := title[len(cue):]
-			title = strings.TrimLeftFunc(after, separator)
+			title = strings.TrimLeftFunc(after, sectionSeparator)
 			if title == after {
 				return sectionLabel{}
 			}
@@ -1620,14 +1648,20 @@ func siblingLabel(heading []string) sectionLabel {
 			end = min(end, i)
 		}
 	}
-	name := strings.TrimRightFunc(title[:end], separator)
+	name := strings.TrimRightFunc(title[:end], sectionSeparator)
 	return sectionLabel{name: sectionNameEnd.FindString(name)}
 }
 
 // 首轮命中包含多个编号时，无法断定哪个编号标识对象，保留原依据。
 func conflictingSectionIDs(x, y sectionLabel) bool {
 	if len(x.ids) > 0 || len(y.ids) > 0 {
-		return len(x.ids) == 1 && len(y.ids) == 1 && !x.matches(y)
+		if len(x.ids) != 1 || len(y.ids) != 1 || x.matches(y) {
+			return false
+		}
+		// 数字在前时，只允许同一名称下的不同编号触发替换。裸数字本身不足以判断归属。
+		a, b := x.ids[0], y.ids[0]
+		i, j := strings.IndexFunc(a, unicode.IsLetter), strings.IndexFunc(b, unicode.IsLetter)
+		return i == 0 && j == 0 || i > 0 && j > 0 && a[i:] == b[j:]
 	}
 	if x.name == y.name {
 		return false

@@ -468,6 +468,88 @@ func TestScheduleCompleteSectionIDs(t *testing.T) {
 	checkSiblingReadback(t, "child_match", parent+child, "为什么运行中断", child)
 }
 
+func TestScheduleStandaloneNumbers(t *testing.T) {
+	for _, tc := range []struct {
+		top, candidate string
+		add            bool
+	}{
+		{"产线-1 P-001", "产线-2 P-001", false},
+		{"产线：1 P-001", "产线：2 P-001", false},
+		{"产线-1 P-001", "产线：1 P-001", true},
+		{"站点-10", "站点-1", false},
+		{"站点-10", "站点 10", true},
+		{"1号机", "2号机", false},
+		{"1号机", "1号机", true},
+		{"1号机 2号泵", "1号机 2号阀", false},
+		{"1号机 2号泵", "1号机 2号泵", true},
+		{"产线1 1号机", "产线1 2号机", false},
+		{"产线1 1号机", "产线1 1号泵", false},
+		{"产线1 1号机", "产线1 1号机", true},
+		{"产线1 1号机", "产线2 1号机", false},
+		{"1. 产线-1 1号机", "2. 产线：1 1号机", true},
+		{"1. 产线-1 1号机", "2. 产线：1 2号机", false},
+		{"1)", "2)", true},
+		{"2.1", "2.2", true},
+	} {
+		section := "## " + tc.candidate + "原因\n电源松脱。\n"
+		body := "## " + tc.top + "现象\n运行中断。\n" + section
+		want := ""
+		if tc.add {
+			want = section
+		}
+		name := tc.top + "/" + tc.candidate
+		checkSiblingReadback(t, "parented/"+name, "# 运维手册\n"+body, "为什么运行中断", want)
+		checkSiblingReadback(t, "no_h1/"+name, body, "为什么运行中断", want)
+	}
+}
+
+func TestScheduleStandaloneReplacement(t *testing.T) {
+	for _, tc := range []struct {
+		top, other, baseline string
+		replace              bool
+	}{
+		{"产线1 1号机", "产线1 2号机", "产线2 1号机", false},
+		{"产线-1 P-001", "产线-2 P-001", "产线-3 P-002", false},
+		{"1号机", "2号机", "1号机故障", false},
+		{"1号机", "2号机", "3号机", true},
+		{"站点-10", "站点-1", "站点-2", true},
+	} {
+		detail := "## " + tc.baseline + "原因\n运行期间温度过高。\n"
+		own := "## " + tc.top + "原因\n电源松脱。\n"
+		doc := "## " + tc.top + "现象\n运行中断。\n## " + tc.other + "原因\n风扇停转。\n" + detail + own
+		for _, header := range []string{"# 运维手册\n", ""} {
+			for _, e := range retrievalEngines(t, map[string]string{"manual.md": header + doc}) {
+				t.Run(tc.top+"/"+e.Mode, func(t *testing.T) {
+					req := core.Request{Q: "为什么运行中断", Semantic: boolP(false), PerFile: 2}
+					base := run(t, e, "+ask", req)
+					if len(base.Items) != 2 || base.Items[1].Text != detail {
+						t.Fatal("首轮应命中现象与温度过高的依据")
+					}
+					req.Schedule = boolP(true)
+					for _, lines := range []int{4, 6} {
+						req.ScheduleBudget = &core.ScheduleBudget{ContextLines: intP(lines)}
+						got := run(t, e, "+ask", req)
+						rep, _ := core.ExtractScheduleReport(got.Strategy)
+						if !tc.replace || lines == 4 {
+							if !slices.Equal(extractIDs(base.Items), extractIDs(got.Items)) || rep.Readback != nil {
+								t.Errorf("窗口为 %d 行时不得用不确定的候选替换已有依据", lines)
+							}
+							continue
+						}
+						if len(got.Items) != 2 || got.Items[0].Ref != base.Items[0].Ref || rep.Readback == nil || got.Items[1].Ref != rep.Readback.AddedChunkRef {
+							t.Fatalf("单一编号应补入同号依据：stop=%s", rep.StopReason)
+						}
+						read := run(t, e, "files.read", core.Request{Ref: got.Items[1].Ref}).Data.(core.ReadData)
+						if read.Text != own || read.Edition != base.Items[0].Edition || read.FileHash != base.Items[0].FileHash {
+							t.Fatal("未读取到同一版本、同一编号的原因")
+						}
+					}
+				})
+			}
+		}
+	}
+}
+
 func TestScheduleMatchesReplacement(t *testing.T) {
 	for _, tc := range []struct{ top, neighbor, title string }{
 		{"P-001", "## 原因", "P-001 原因"},
