@@ -233,13 +233,15 @@ func TestScheduleQualifiedSiblingSections(t *testing.T) {
 		{"longer_cue", "# 记录\n## 甲机故障现象\n运行中断。\n" + own, why, own},
 		{"unqualified", symptom + "## 原因\n电源松脱。\n", why, "## 原因\n电源松脱。\n"},
 		{"description", "# 记录\n## 主机现象\n运行中断。\n## 主要原因\n电源松脱。\n", why, "## 主要原因\n电源松脱。\n"},
-		{"word_modifier", "# Manual\n## A symptom\nChannel halted.\n## Primary cause\nPower lost.\n", "Why channel halted?", "## Primary cause\nPower lost.\n"},
+		{"word_modifier", "# Manual\n## A symptom\nChannel halted.\n## Primary cause\nPower lost.\n", "Why channel halted?", ""},
 	} {
 		checkSiblingReadback(t, tc.name, tc.body, tc.query, tc.want)
 	}
 }
 
 func TestScheduleSiblingSectionNumbers(t *testing.T) {
+	// 仅凭标题无法区分不同对象和普通修饰语。两侧限定语不同时保守跳过，未限定的段落仍可补读。
+	checkSiblingReadback(t, "Observed symptom", "# 运维手册\n## Observed symptom\n运行中断。\n## Possible cause\n电源松脱。\n", "为什么运行中断", "")
 	for _, titles := range [][2]string{
 		{"一、现象", "二、原因"},
 		{"1. 现象", "2. 原因"},
@@ -247,7 +249,7 @@ func TestScheduleSiblingSectionNumbers(t *testing.T) {
 		{"（一）现象", "（二）原因"},
 		{"第一节 现象", "第二节 原因"},
 		{"1. Symptom", "2. Cause"},
-		{"Observed symptom", "Possible cause"},
+		{"Reported symptom", "Root cause"},
 		{"1. 甲机现象", "2. 甲机原因"},
 		{"一、机组一现象", "二、机组一原因"},
 	} {
@@ -375,6 +377,8 @@ func TestScheduleRetainsSpecificBaseline(t *testing.T) {
 		{"P-001 现象", "P-001 处理\n重新接线。", "P-001 E203 处理\n运行时检查主机电源接头。", "运行中断怎么办"},
 		{"P-001 现象", "P-001 原因\n供电异常。", "E203：P-002 原因\n运行期间接头松脱。", "为什么运行中断"},
 		{"产线1 P-001 现象", "产线1 P-001 原因\n供电异常。", "产线2 P-001 原因\n运行期间接头松脱。", "为什么运行中断"},
+		{"Beta symptom", "Beta cause\n供电异常。", "Delta cause\n运行期间电源接头松脱。", "为什么运行中断"},
+		{"Beta pump 现象", "Beta pump 处理\n检查线路。", "Delta pump 处理\n运行时重新接线。", "运行中断怎么办"},
 	} {
 		detail := "## " + tc.detail + "\n"
 		body := "# 运维手册\n## " + tc.top + "\n运行中断。\n## " + tc.general + "\n" + detail
@@ -608,6 +612,40 @@ func TestScheduleMatchesReplacement(t *testing.T) {
 			}
 		}
 	}
+}
+
+func TestScheduleTextQualifiers(t *testing.T) {
+	const why = "为什么运行中断"
+	const how = "运行中断怎么办"
+	for _, tc := range []struct{ top, wrong, right, query string }{
+		{"Beta symptom", "Delta cause", "Beta cause", why},
+		{"Beta 现象", "Delta 原因", "Beta 原因", why},
+		{"symptom: Beta", "cause: Delta", "cause: Beta", why},
+		{"Beta pump symptom", "Delta pump cause", "Beta pump root cause", why},
+		{"Beta pump symptom", "Beta valve cause", "Beta pump cause", why},
+		{"Beta pump 现象", "Delta pump 原因", "原因：Beta pump", why},
+		{"Beta symptom", "Delta resolution", "Beta resolution", how},
+		{"现象：Beta pump", "处理：Delta pump", "处理：Beta pump", how},
+	} {
+		top := "## " + tc.top + "\n运行中断。\n"
+		wrong := "## " + tc.wrong + "\n风扇停转。\n"
+		right := "## " + tc.right + "\n电源松脱。\n"
+		if tc.query == how {
+			wrong = "## " + tc.wrong + "\n更换风扇。\n"
+			right = "## " + tc.right + "\n重新接线。\n"
+		}
+		for _, header := range []struct{ name, text string }{{"parented", "# 手册\n"}, {"no_h1", ""}} {
+			name := header.name + "/" + tc.top + "/" + tc.wrong
+			body := header.text + top + wrong
+			checkSiblingReadback(t, name+"/other_only", body, tc.query, "")
+			checkSiblingReadback(t, name+"/other_first", body+right, tc.query, right)
+		}
+	}
+	const cause = "## cause\n电源松脱。\n"
+	const same = "## beta pump root cause\n电源松脱。\n"
+	checkSiblingReadback(t, "unqualified", "# Manual\n## symptom\n运行中断。\n"+cause, why, cause)
+	checkSiblingReadback(t, "generic_target", "# Manual\n## Beta symptom\n运行中断。\n"+cause, why, cause)
+	checkSiblingReadback(t, "same_words", "# Manual\n## BETA   Pump symptom\n运行中断。\n"+same, why, same)
 }
 
 func TestScheduleQualifiedBaselineEvidence(t *testing.T) {

@@ -557,7 +557,7 @@ var (
 	sectionIDPrefix   = regexp.MustCompile(`\p{L}+$`)
 	sectionIDSuffix   = regexp.MustCompile(`^[\p{P}\s]*(\p{L}+)`)
 	sectionLetterID   = regexp.MustCompile(`^(?:[a-z]+[-_.])?[a-z]$`)
-	sectionNameEnd    = regexp.MustCompile(`[\p{L}\p{N}]+$`)
+	joinedHanName     = regexp.MustCompile(`^\p{Han}+$`)
 )
 
 // 同时询问原因和措施时，必须分别核对两类依据。已找到其中一类只能消除对应的补读需求。
@@ -1665,8 +1665,12 @@ func siblingLabel(heading []string) sectionLabel {
 			end = min(end, i)
 		}
 	}
-	name := strings.TrimRightFunc(title[:end], sectionSeparator)
-	return sectionLabel{name: sectionNameEnd.FindString(name)}
+	// 限定语按完整短语比较，共同的末词不能证明是同一对象。
+	name := strings.TrimFunc(title[:end], sectionSeparator)
+	if strings.IndexFunc(name, unicode.IsLetter) < 0 {
+		return sectionLabel{}
+	}
+	return sectionLabel{name: strings.Join(strings.Fields(name), " ")}
 }
 
 // 首轮命中包含多个编号时，无法断定哪个编号标识对象，保留原依据。
@@ -1706,11 +1710,15 @@ func differentSectionLabels(x, y sectionLabel, siblings bool) bool {
 		return false
 	}
 	a, b := x.name, y.name
-	al, an := utf8.DecodeLastRuneInString(a)
-	bl, bn := utf8.DecodeLastRuneInString(b)
-	if !unicode.Is(unicode.Han, al) || !unicode.Is(unicode.Han, bl) || strings.Contains(a, b) || strings.Contains(b, a) {
+	// 不同的文字限定语默认不互补。仅连写汉字沿用原有的包含和并列名称判断。
+	if !joinedHanName.MatchString(a) || !joinedHanName.MatchString(b) {
+		return true
+	}
+	if strings.Contains(a, b) || strings.Contains(b, a) {
 		return false
 	}
+	_, an := utf8.DecodeLastRuneInString(a)
+	_, bn := utf8.DecodeLastRuneInString(b)
 	// 两个独立的多字名称首字不同就保守跳过，不要求末字也相同。
 	af, _ := utf8.DecodeRuneInString(a)
 	bf, _ := utf8.DecodeRuneInString(b)
