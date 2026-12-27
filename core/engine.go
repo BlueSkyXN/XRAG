@@ -175,6 +175,7 @@ func (e *Engine) Run(ctx context.Context, action string, q Request, owner string
 		return e.indexed(ctx, plan, owner, resp, e.Repo.(IndexedReader))
 	}
 	var view View
+	var externalScope *IndexSelection
 	var err error
 	qr, _ := e.Repo.(CompactReader)
 	fqr, hasFilteredCompact := e.Repo.(FilteredCompactReader)
@@ -185,6 +186,16 @@ func (e *Engine) Run(ctx context.Context, action string, q Request, owner string
 			if hasFilteredCompact && len(q.Filters) > 0 {
 				view, err = fqr.QueryViewFiltered(ctx, q.Kbs, nil, q.Filters, action == "+context")
 				filtersPreValidated = true
+			} else if reader, ok := qr.(interface {
+				ExternalScope(context.Context, []string) (IndexSelection, error)
+			}); ok && e.Mode == "server" && action == "search.external" && len(q.Filters) == 0 {
+				// 纯外部查询只需要本地版本依赖和块数。带筛选条件时仍由原路径校验字段和范围。
+				scope, scopeErr := reader.ExternalScope(ctx, q.Kbs)
+				if scopeErr != nil {
+					return resp, scopeErr
+				}
+				externalScope = &scope
+				view = View{Origin: scope.Origin, Epoch: scope.Epoch, Compact: true}
 			} else {
 				view, err = qr.QueryView(ctx, q.Kbs, nil, action == "+context")
 			}
@@ -328,7 +339,11 @@ func (e *Engine) Run(ctx context.Context, action string, q Request, owner string
 	trace := []Step{{Stage: "published_view", Count: len(chunks), Note: "file editions selected before retrieval"}}
 	if view.Compact {
 		resp.Strategy["execution"] = "metadata_projection_then_page_hydration"
-		trace = append(trace, Step{Stage: "query_projection", Count: len(chunks), Note: "chunk metadata and graph supports; corpus text and vectors are not in the View"})
+		// 两个阶段均报告已发布范围的块数，不因省略本地块的加载而变成零。
+		if externalScope != nil {
+			trace[0].Count = externalScope.Total
+		}
+		trace = append(trace, Step{Stage: "query_projection", Count: trace[0].Count, Note: "chunk metadata and graph supports; corpus text and vectors are not in the View"})
 	}
 	appendRanks := func(rs []Ranked, label string) []Item {
 		out := []Item{}
@@ -938,7 +953,9 @@ func (e *Engine) Run(ctx context.Context, action string, q Request, owner string
 	}
 	deps := []Ref{}
 	// Local 没有证据归档。翻页和统计回读只需要冻结结果和实际签发的引用。
-	if e.Mode != "local" {
+	if externalScope != nil {
+		deps = externalScope.Dependencies
+	} else if e.Mode != "local" {
 		for _, d := range view.Documents {
 			deps = append(deps, Ref{Origin: view.Origin, KB: d.KB, Path: d.Path, Edition: d.Edition, FileHash: d.FileHash})
 		}
