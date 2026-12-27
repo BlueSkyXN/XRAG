@@ -409,9 +409,12 @@ func (e *Engine) Run(ctx context.Context, action string, q Request, owner string
 			fg := files[k]
 			var item Item
 			if action == "search.notes" {
-				hit, found := matchNote(q, target, view.Origin, fg, chunks, fileScope)
-				if !found {
+				hit, match := matchNote(q, target, view.Origin, fg, chunks, fileScope)
+				if match == noteMiss {
 					continue
+				}
+				if match == noteCandidate {
+					complete = false
 				}
 				item = hit
 			} else {
@@ -432,6 +435,9 @@ func (e *Engine) Run(ctx context.Context, action string, q Request, owner string
 		}
 		treeWholeFiles = len(items) > 0 && allComplete
 		if action == "search.notes" {
+			if !complete {
+				resp.Notes = append(resp.Notes, ambiguousBacklinkNote)
+			}
 			sort.SliceStable(items, func(i, j int) bool { return items[i].Score > items[j].Score })
 			recordPerKBCounts(obs, q.Kbs, "notes", countItemsByKB(items))
 			trace = append(trace, Step{Stage: "note_metadata", Count: len(items), Status: ExecStatusExecuted})
@@ -940,6 +946,9 @@ func (e *Engine) Run(ctx context.Context, action string, q Request, owner string
 		resp.Total = Unknown(unit, cls.MetricBasis)
 	}
 	if q.RequireComplete && !complete {
+		if action == "search.notes" {
+			return resp, Err("INCOMPLETE_RESULT", "A Wiki link has two possible targets. Run without require_complete to inspect the candidate links.", 422)
+		}
 		return resp, Err("INCOMPLETE_RESULT", "this action cannot promise a complete corpus result", 422)
 	}
 	resultID := ID("rs_")

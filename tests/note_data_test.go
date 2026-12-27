@@ -29,12 +29,7 @@ func noteEngines(t *testing.T, docs map[string]string, check func(*testing.T, *c
 		check(t, compactEngine7(s))
 	})
 	t.Run("local", func(t *testing.T) {
-		dir := t.TempDir()
-		for p, body := range docs {
-			name := filepath.Join(dir, p)
-			must(t, os.MkdirAll(filepath.Dir(name), 0700))
-			must(t, os.WriteFile(name, []byte(body), 0600))
-		}
+		dir := noteDirectory(t, docs)
 		check(t, &core.Engine{Repo: &adapters.Local{KB: "demo", Root: dir, Origin: "notes", CacheDir: t.TempDir()}, Mode: "local"})
 	})
 }
@@ -113,35 +108,42 @@ func TestNoteMetadataAndBacklinks(t *testing.T) {
 	})
 }
 
-func TestNoteBacklinksResolveWithinSourceMount(t *testing.T) {
+func noteDirectory(t *testing.T, docs map[string]string) string {
+	t.Helper()
 	root := t.TempDir()
+	for p, body := range docs {
+		name := filepath.Join(root, p)
+		must(t, os.MkdirAll(filepath.Dir(name), 0700))
+		must(t, os.WriteFile(name, []byte(body), 0600))
+	}
+	return root
+}
+
+func mountNotes(t *testing.T, s *store.Store, root, id, mount string) {
+	t.Helper()
+	must(t, s.AddSource(ctx, store.Source{KB: "demo", ID: id, Kind: "path", Root: root, Mount: mount}))
+	j := claim(t, s, "build", map[string]any{"mode": "incremental"})
+	(&build.Builder{Store: s}).Execute(ctx, j)
+	job, err := s.Job(ctx, j.ID)
+	must(t, err)
+	if job.State != "succeeded" {
+		t.Fatal(job.Error)
+	}
+}
+
+func TestNoteBacklinksResolveWithinSourceMount(t *testing.T) {
 	wiki, markdown := "[[ops/gate#Reset]]", "[入口](../ops/gate.md#Reset)"
-	for p, body := range map[string]string{
+	root := noteDirectory(t, map[string]string{
 		"ops/gate.md":     "# 新手册\n## Reset\n步骤一",
 		"ops-old/gate.md": "# 旧手册\n## Reset\n步骤二",
 		"log/a.md":        "---\nrecord_id: A1\n---\n见 " + wiki,
 		"log/b.md":        "---\nrecord_id: A2\n---\n见 " + markdown,
 		"log/c.md":        "---\nrecord_id: A3\n---\n见 [[ops-old/gate#Reset]]",
 		"log/out.md":      "[越出来源](../../outside.md#Reset)\n[[manual/ops/gate#Explicit]]",
-	} {
-		name := filepath.Join(root, p)
-		must(t, os.MkdirAll(filepath.Dir(name), 0700))
-		must(t, os.WriteFile(name, []byte(body), 0600))
-	}
+	})
 	s, _ := setup(t)
 	server := compactEngine7(s)
 	local := &core.Engine{Repo: &adapters.Local{KB: "demo", Root: root, Origin: "notes", CacheDir: t.TempDir()}, Mode: "local"}
-	mount := func(id, prefix string) {
-		t.Helper()
-		must(t, s.AddSource(ctx, store.Source{KB: "demo", ID: id, Kind: "path", Root: root, Mount: prefix}))
-		j := claim(t, s, "build", map[string]any{"mode": "incremental"})
-		(&build.Builder{Store: s}).Execute(ctx, j)
-		job, err := s.Job(ctx, j.ID)
-		must(t, err)
-		if job.State != "succeeded" {
-			t.Fatal(job.Error)
-		}
-	}
 	check := func(e *core.Engine, target, prefix string) {
 		t.Run(e.Mode+"/"+target, func(t *testing.T) {
 			r := run(t, e, "search.notes", core.Request{LinkedTo: target, RequireComplete: true, SaveScope: "required"})
@@ -169,24 +171,162 @@ func TestNoteBacklinksResolveWithinSourceMount(t *testing.T) {
 		})
 	}
 	check(local, "ops/gate#Reset", "")
-	mount("primary", "manual")
+	mountNotes(t, s, root, "primary", "manual")
 	check(server, "ops/gate#Reset", "manual/")
 	for target, want := range map[string]int{
 		"gate#Reset": 3, "ops-old/gate#Reset": 1, "outside#Reset": 0,
-		"manual/gate#Reset": 0, "ops/gate#Other": 0, "manual/ops/gate#Explicit": 1,
+		"manual/gate#Reset": 0, "ops/gate#Other": 0,
 	} {
-		if got := run(t, server, "search.notes", core.Request{LinkedTo: target}).Returned; got != want {
+		if got := run(t, server, "search.notes", core.Request{LinkedTo: target, RequireComplete: true}).Returned; got != want {
 			t.Errorf("%s 命中 %d 份，期望 %d 份", target, got, want)
 		}
 	}
+	// 保留写明自身挂载的旧链接和原文引用。它也可能指向来源内的同名目录，
+	// 所以两种完整路径都能查到候选，不能分别给出精确总数。
+	var marker string
+	for _, target := range []string{"manual/ops/gate#Explicit", "manual/manual/ops/gate#Explicit"} {
+		r := run(t, server, "search.notes", core.Request{LinkedTo: target, SaveScope: "required"})
+		if r.Returned != 1 || len(r.Items[0].Refs) != 1 || r.Total.Value != nil || len(r.Notes) == 0 || r.SavedScope == nil || r.SavedScope.Basis != "candidate" {
+			t.Errorf("%s 未保留同来源的歧义候选", target)
+			continue
+		}
+		ref := r.Items[0].Refs[0]
+		if marker != "" && marker != ref || run(t, server, "files.read", core.Request{Ref: ref}).Data.(core.ReadData).Text != "[[manual/ops/gate#Explicit]]" {
+			t.Fatal("同一标记应回读同一段原文")
+		}
+		marker = ref
+		_, err := server.Run(ctx, "search.notes", core.Request{Kbs: []string{"demo"}, LinkedTo: target, RequireComplete: true}, "tester")
+		code(t, err, "INCOMPLETE_RESULT")
+	}
 	// 相对链接中恰好也有名为 manual 的子目录。它不能被当成另一来源的挂载。
 	must(t, os.WriteFile(filepath.Join(root, "log/nested.md"), []byte("[其他手册](../manual/ops/gate.md#Reset)"), 0600))
-	mount("secondary", "manual-old/team")
+	mountNotes(t, s, root, "secondary", "manual-old/team")
 	check(server, "manual/ops/gate#Reset", "manual/")
 	check(server, "manual-old/team/ops/gate.md#Reset", "manual-old/team/")
 	nested := run(t, server, "search.notes", core.Request{LinkedTo: "manual-old/team/manual/ops/gate#Reset"})
 	if nested.Returned != 1 || nested.Items[0].Path != "manual-old/team/log/nested.md" {
 		t.Fatal("嵌套目录的完整路径未准确命中")
+	}
+}
+
+func TestAmbiguousWikiBacklinksRetainEvidenceAndRejectStrictCounts(t *testing.T) {
+	s, _ := setup(t)
+	e := compactEngine7(s)
+	root := noteDirectory(t, map[string]string{
+		"log/a.md": "---\nrecord_id: M1\n---\n[同源](../manual/p.md#H)",
+		"log/z.md": "---\nrecord_id: W1\n---\n[[Manual/p.md#H|入口]]",
+	})
+	mountNotes(t, s, root, "notes", "archive")
+	// 旧索引没有笔记投影。链接指向的文件在两个来源都尚未创建。
+	must(t, s.DB.Do(ctx, func(c *db.Conn) error {
+		return c.Exec("UPDATE query_document SET data=json_remove(data,'$.query_note') WHERE path='archive/log/z.md'")
+	}))
+	const short, full = "manual/p#H", "archive/manual/p#H"
+	before := run(t, e, "search.notes", core.Request{LinkedTo: short, RequireComplete: true, SaveScope: "required"})
+	if before.Returned != 2 || before.SavedScope == nil || before.SavedScope.Basis != "corpus" || len(before.Items[1].Refs) != 1 {
+		t.Fatal("登记前两条链接都指向归档内路径")
+	}
+	// 只登记一个空目录，不构建。现有句柄的成员保持原样，重新检索要识别新增的歧义。
+	must(t, s.AddSource(ctx, store.Source{KB: "demo", ID: "primary", Kind: "path", Root: t.TempDir(), Mount: "manual"}))
+	old := run(t, e, "data.aggregate", core.Request{Within: before.Handle, DistinctBy: "fields.record_id", RequireComplete: true})
+	if old.Data.(map[string]any)["distinct_count"] != 2 {
+		t.Fatal("旧句柄的成员发生了变化")
+	}
+	for _, target := range []string{short, full} {
+		t.Run(target, func(t *testing.T) {
+			q := core.Request{Kbs: []string{"demo"}, LinkedTo: target, Limit: 1, SaveScope: "required"}
+			r := run(t, e, "search.notes", q)
+			check := func(page core.Response, members int) {
+				t.Helper()
+				if page.Returned != 1 || page.Total.Value != nil || page.Total.Accuracy != "unknown" || page.Total.CalculationComplete ||
+					page.SavedScope == nil || page.SavedScope.Basis != "candidate" || page.SavedScope.Members != members ||
+					len(page.Notes) != 1 || !strings.Contains(page.Notes[0], "Wiki") || !strings.Contains(page.Notes[0], "../") {
+					t.Fatalf("缺少歧义提示或错误签发了精确范围：%+v %+v %v", page.Total, page.SavedScope, page.Notes)
+				}
+			}
+			page := r
+			if target == full {
+				check(r, 2) // 首屏只有明确的 Markdown，歧义标记在第二页。
+				if r.Items[0].Path != "archive/log/a.md" || r.NextCursor == "" {
+					t.Fatal("分页条件不成立")
+				}
+				page = run(t, e, "results.page", core.Request{ResultID: r.ResultID, Cursor: r.NextCursor})
+				check(page, 2)
+			} else {
+				check(r, 1)
+			}
+			it := page.Items[0]
+			if it.Path != "archive/log/z.md" || len(it.Refs) != 1 || it.Refs[0] != before.Items[1].Refs[0] ||
+				run(t, e, "files.read", core.Request{Ref: it.Refs[0]}).Data.(core.ReadData).Text != "[[Manual/p.md#H|入口]]" {
+				t.Fatal("未保留原标记引用")
+			}
+			_, err := s.SaveKnowledge(store.WithActor(ctx, "tester"), store.Knowledge{KB: "demo", Title: "t", Body: "b", Refs: []string{r.SummaryRef}})
+			code(t, err, "INCOMPLETE_RESULT")
+			q.RequireComplete = true
+			for _, within := range []string{"", before.Handle} {
+				q.Within = within
+				_, err = e.Run(ctx, "search.notes", q, "tester")
+				code(t, err, "INCOMPLETE_RESULT")
+			}
+			tree := run(t, e, "files.tree", core.Request{Within: r.Handle, SaveScope: "required"})
+			for _, h := range []string{r.Handle, tree.Handle} {
+				count := core.Request{Kbs: q.Kbs, Within: h, DistinctBy: "fields.record_id", RequireComplete: true}
+				for _, filters := range [][]core.Filter{nil, {{Field: "path", Op: "eq", Value: "archive/log/a.md"}}} {
+					count.Filters = filters
+					_, err = e.Run(ctx, "data.aggregate", count, "tester")
+					code(t, err, "INCOMPLETE_RESULT")
+				}
+			}
+		})
+	}
+	filtered := run(t, e, "search.notes", core.Request{LinkedTo: full, RequireComplete: true, Filters: []core.Filter{{Field: "path", Op: "eq", Value: "archive/log/a.md"}}})
+	if filtered.Returned != 1 || len(filtered.Notes) != 0 || filtered.SavedScope == nil || filtered.SavedScope.Basis != "corpus" {
+		t.Fatal("范围外的歧义干扰了明确命中")
+	}
+}
+
+func TestWikiBacklinksPreferCertainVisibleEvidence(t *testing.T) {
+	s, _ := setup(t)
+	e := compactEngine7(s)
+	root := noteDirectory(t, map[string]string{
+		"log/md.md":   "# 日志\n## 未确认\nselectedword\n[[manual/p#H]]\n## 确认\nproofword\n[入口](../manual/p.md#H)",
+		"log/wiki.md": "# 日志\n[[manual/p#H]]\n[[../manual/p#H]]",
+		"log/near.md": "# 邻近目录\n[[manual-old/p#H]]\n[[archive/p#Self]]\n[[../p#Self]]",
+	})
+	mountNotes(t, s, root, "notes", "archive")
+	must(t, s.AddSource(ctx, store.Source{KB: "demo", ID: "src", Kind: "path", Root: t.TempDir(), Mount: "manual"}))
+	q := core.Request{LinkedTo: "archive/manual/p#H", RequireComplete: true}
+	r := run(t, e, "search.notes", q)
+	if r.Returned != 2 || !r.Total.CalculationComplete || len(r.Notes) != 0 || r.SavedScope == nil || r.SavedScope.Basis != "corpus" {
+		t.Fatal("同篇有独立的明确证据，应精确计入")
+	}
+	for i, link := range []string{"[入口](../manual/p.md#H)", "[[../manual/p#H]]"} {
+		if len(r.Items[i].Refs) != 1 {
+			t.Fatal("缺少确定链接的区间引用")
+		}
+		read := run(t, e, "files.read", core.Request{Ref: r.Items[i].Refs[0]}).Data.(core.ReadData)
+		if read.Text != link {
+			t.Fatalf("回读了 %q，期望 %q", read.Text, link)
+		}
+	}
+	for name, n := range map[string]int{"p#H": 3, "manual-old/p#H": 1, "archive/p#Self": 1, "manual/p#Missing": 0} {
+		got := run(t, e, "search.notes", core.Request{LinkedTo: name, RequireComplete: true})
+		if got.Returned != n || len(got.Notes) != 0 {
+			t.Errorf("明确查询 %s 的结果不符", name)
+		} else if name == "archive/p#Self" && got.Items[0].LineStart != 4 {
+			t.Error("同来源也应优先采用明确的相对链接")
+		}
+	}
+	q.Within = run(t, e, "search.keyword", core.Request{Q: "selectedword", SaveScope: "required"}).Handle
+	q.RequireComplete = false
+	maybe := run(t, e, "search.notes", q)
+	if maybe.Returned != 1 || maybe.Items[0].LineStart != 4 || maybe.SavedScope == nil || maybe.SavedScope.Unit != "chunks" || maybe.SavedScope.Basis != "candidate" {
+		t.Fatal("范围外的确定链接不能替当前块消歧")
+	}
+	q.RequireComplete = true
+	q.Within = run(t, e, "search.keyword", core.Request{Q: "proofword", SaveScope: "required"}).Handle
+	if clear := run(t, e, "search.notes", q); clear.Returned != 1 || clear.Items[0].LineStart != 7 || len(clear.Notes) != 0 {
+		t.Fatal("明确块应能独立核对")
 	}
 }
 

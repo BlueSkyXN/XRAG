@@ -286,6 +286,18 @@ for (const action of ['search.notes', 'data.aggregate']) {
 const notes = makeResponse({ action: 'search.notes', trace: [{ stage: 'note_metadata', count: 1 }] })
 assert.equal(meta.pipelineStages(notes, false)[0].label, '笔记匹配')
 assert.deepEqual(meta.itemRoutes({ kind: 'file', routes: ['alias', 'tag', 'backlink'] }, 'search.notes'), ['alias', 'tag', 'backlink'])
+const ambiguousNotes = makeResponse({
+  action: 'search.notes',
+  returned: 1,
+  handle: 'h_backlinks',
+  notes: ['A Wiki link can be read as a source-relative path or a mounted path. Inspect the candidates before counting. Use ./ or ../ for links within the source.'],
+  total: { value: null, accuracy: 'unknown', unit: 'files', calculation_complete: false, scope: 'corpus' },
+  saved_scope: { members: 2, unit: 'files', basis: 'candidate' }
+})
+assert.match(meta.translateNote(ambiguousNotes.notes[0]) ?? '', /Wiki.*挂载.*核对.*\.\.\//)
+assert.equal(meta.resultHeading(ambiguousNotes), '本页 1 条候选 · 总数不提供')
+assert.equal(meta.isCandidateHandle(ambiguousNotes), true)
+assert.equal(meta.canCiteSummary(ambiguousNotes), false)
 const noteCall = invocation({ action: 'search.notes', cli: 'search notes', tool: 'search_notes' },
   { kbs: ['demo'], tag: 'project/design', linked_to: 'Guide#Intro', within: 'h_1' }, 'team')
 assert.equal(noteCall.cli, "xrag search notes --kb demo --tag project/design --linked-to 'Guide#Intro' --within h_1 --profile team")

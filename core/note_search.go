@@ -58,6 +58,16 @@ type backlinkTarget struct {
 	published    map[string]bool              // 查询是否已写明该库的挂载前缀
 }
 
+type noteMatch uint8
+
+const (
+	noteMiss noteMatch = iota
+	noteCandidate
+	noteCertain
+)
+
+const ambiguousBacklinkNote = "A Wiki link can be read as a source-relative path or a mounted path. Inspect the candidates before counting. Use ./ or ../ for links within the source."
+
 func (e *Engine) backlinkTarget(ctx context.Context, q Request) (backlinkTarget, error) {
 	name, anchor, _ := strings.Cut(q.LinkedTo, "#")
 	target := backlinkTarget{name: noteStem(strings.TrimSpace(name)), anchor: strings.TrimSpace(anchor)}
@@ -72,16 +82,23 @@ func (e *Engine) backlinkTarget(ctx context.Context, q Request) (backlinkTarget,
 		return target, err
 	}
 	target.mounts, target.published = mounts, map[string]bool{}
-	lower := strings.ToLower(target.name)
-	for kb, sources := range mounts {
-		for _, mount := range sources {
-			if strings.HasPrefix(lower, strings.ToLower(mount)+"/") {
-				target.published[kb] = true
-				break
-			}
-		}
+	for kb := range mounts {
+		target.published[kb] = target.hasMount(kb, target.name)
 	}
 	return target, nil
+}
+
+func (t backlinkTarget) hasMount(kb, name string) bool {
+	if !strings.Contains(name, "/") {
+		return false
+	}
+	lower := strings.ToLower(name)
+	for _, mount := range t.mounts[kb] {
+		if strings.HasPrefix(lower, strings.ToLower(mount)+"/") {
+			return true
+		}
+	}
+	return false
 }
 
 // 相对链接先在来源内解析。查询写明挂载时，只按发布路径比较相对链接，
@@ -99,9 +116,9 @@ func (t backlinkTarget) location(d Document) (source, prefix string) {
 }
 
 // 只比较源笔记中实际写下的目标，不从显示名推测目标，也不读取链接指向的文件。
-func (t backlinkTarget) matchesDestination(source, prefix string, link NoteLink) bool {
+func (t backlinkTarget) matchDestination(kb, source, prefix string, link NoteLink) noteMatch {
 	if t.anchor != "" && !strings.EqualFold(link.Anchor, t.anchor) {
-		return false
+		return noteMiss
 	}
 	dest := link.Target
 	relative := link.Markdown || strings.HasPrefix(dest, "./") || strings.HasPrefix(dest, "../")
@@ -111,17 +128,23 @@ func (t backlinkTarget) matchesDestination(source, prefix string, link NoteLink)
 		dest = path.Join(path.Dir(source), dest)
 	}
 	if _, err := CleanPath(dest); err != nil {
-		return false
+		return noteMiss
 	}
 	if !strings.Contains(t.name, "/") {
-		return strings.EqualFold(noteStem(path.Base(dest)), t.name)
+		// 裸名查询不区分目录，两种解释都指向同一文件名。
+		dest = path.Base(dest)
 	}
 	dest = noteStem(dest)
-	// Wiki 链接明确写出的完整目标仍能直接匹配。
-	if prefix != "" && !relative && link.Target != "" && strings.EqualFold(dest, t.name) {
-		return true
+	wikiPath := prefix != "" && !relative && link.Target != ""
+	if !strings.EqualFold(prefix+dest, t.name) && !(wikiPath && strings.EqualFold(dest, t.name)) {
+		return noteMiss
 	}
-	return strings.EqualFold(prefix+dest, t.name)
+	// Wiki 路径的开头既可能是挂载名，也可能是来源内的目录，包含本来源自己的挂载名。
+	// 反链允许目标尚未创建，不能依据文件是否存在替作者选择。
+	if wikiPath && t.hasMount(kb, dest) {
+		return noteCandidate
+	}
+	return noteCertain
 }
 
 // 英文编号按完整标识符匹配，避免搜索 E203 时命中 E2030；中文仍可按子串定位标题。
@@ -272,10 +295,10 @@ func (e *Engine) prepareNotes(ctx context.Context, origin string, files map[stri
 	return nil
 }
 
-func matchNote(q Request, target backlinkTarget, origin string, fg *fileGroup, chunks map[string]Chunk, fileScope bool) (Item, bool) {
+func matchNote(q Request, target backlinkTarget, origin string, fg *fileGroup, chunks map[string]Chunk, fileScope bool) (Item, noteMatch) {
 	d := fg.doc
 	if !IsNotePath(d.Path) {
-		return Item{}, false
+		return Item{}, noteMiss
 	}
 	note := fg.note()
 	whole := fileScope && len(fg.chunkIDs) == fg.totalChunks
@@ -291,12 +314,12 @@ func matchNote(q Request, target backlinkTarget, origin string, fg *fileGroup, c
 		if link, wiki := queryWikiLink(q.Q); wiki {
 			hit.reason, hit.score = documentMatch(d, link.Target), 100
 			if hit.reason == "" {
-				return Item{}, false
+				return Item{}, noteMiss
 			}
 			if link.Anchor != "" {
 				pos, ok := fg.anchor(link.Anchor, chunks, whole)
 				if !ok {
-					return Item{}, false
+					return Item{}, noteMiss
 				}
 				routes = append(routes, hit.reason)
 				hit.pos, hit.reason = pos, "heading"
@@ -323,7 +346,7 @@ func matchNote(q Request, target backlinkTarget, origin string, fg *fileGroup, c
 			}
 		}
 		if hit.reason == "" {
-			return Item{}, false
+			return Item{}, noteMiss
 		}
 		routes = append(routes, hit.reason)
 	}
@@ -350,25 +373,29 @@ func matchNote(q Request, target backlinkTarget, origin string, fg *fileGroup, c
 			}
 		}
 		if !found {
-			return Item{}, false
+			return Item{}, noteMiss
 		}
 		routes = append(routes, "tag")
 	}
+	match := noteCertain
 	if q.LinkedTo != "" {
 		source, prefix := target.location(d)
-		found := false
+		match = noteMiss
 		for _, link := range note.Links {
-			if !target.matchesDestination(source, prefix, link) {
+			// 按文件计数。保留首个可见候选，继续寻找能独立确认入选的链接。
+			strength := target.matchDestination(d.KB, source, prefix, link)
+			if strength <= match {
 				continue
 			}
 			if pos, ok := visible(link.Line, link.Start, link.End); ok {
-				hit.pos = pos
-				found = true
-				break
+				hit.pos, match = pos, strength
+				if match == noteCertain {
+					break
+				}
 			}
 		}
-		if !found {
-			return Item{}, false
+		if match == noteMiss {
+			return Item{}, noteMiss
 		}
 		routes = append(routes, "backlink")
 	}
@@ -396,5 +423,5 @@ func matchNote(q Request, target backlinkTarget, origin string, fg *fileGroup, c
 		}
 	}
 	item.Routes, item.Score = routes, float64(hit.score)
-	return item, true
+	return item, match
 }

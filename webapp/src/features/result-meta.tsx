@@ -93,6 +93,7 @@ export function totalDuration(response: QueryResponse) {
 
 // 页面展示影响结果或下一步操作的说明，其他诊断信息保留在完整响应中。
 const noteText: [RegExp, (m: RegExpMatchArray) => string | null][] = [
+  [/^A Wiki link can be read as a source-relative path or a mounted path\./, () => 'Wiki 链接可能指向来源内目录或挂载路径。统计前请核对原文，来源内链接可用 ./ 或 ../ 开头。'],
   [/^Semantic is not configured; this run uses lexical retrieval\.?$/, () => '未配置向量模型，本次使用关键词检索'],
   [/^semantic branch unavailable: (.+)$/, m => `语义检索失败：${m[1]}`],
   [/^per_file limits selected results, not the complete keyword count$/, () => '已按每文件上限筛选成员；保存的范围仅为候选集合，原总数见上方统计'],
