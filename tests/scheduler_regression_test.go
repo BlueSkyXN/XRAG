@@ -371,6 +371,10 @@ func TestScheduleRetainsSpecificBaseline(t *testing.T) {
 		{"主机现象", "主机原因\n供电异常。", "宕机原因\n运行时接头松脱。", "为什么运行中断"},
 		{"甲机现象", "甲机原因\n供电异常。", "本机原因\n运行时接头松脱。", "为什么运行中断"},
 		{"P-001 故障现象", "P-001 原因\n供电异常。", "P-001 故障原因\n运行时接头松脱。", "为什么运行中断"},
+		{"P-001 故障现象", "P-001 故障原因\n供电异常。", "E203：P-001 故障原因\n运行时主机电源接头松脱。", "为什么运行中断"},
+		{"P-001 现象", "P-001 处理\n重新接线。", "P-001 E203 处理\n运行时检查主机电源接头。", "运行中断怎么办"},
+		{"P-001 现象", "P-001 原因\n供电异常。", "E203：P-002 原因\n运行期间接头松脱。", "为什么运行中断"},
+		{"产线1 P-001 现象", "产线1 P-001 原因\n供电异常。", "产线2 P-001 原因\n运行期间接头松脱。", "为什么运行中断"},
 	} {
 		detail := "## " + tc.detail + "\n"
 		body := "# 运维手册\n## " + tc.top + "\n运行中断。\n## " + tc.general + "\n" + detail
@@ -425,13 +429,58 @@ func TestScheduleModifiedSectionID(t *testing.T) {
 	}
 }
 
+func TestScheduleCompleteSectionIDs(t *testing.T) {
+	for _, tc := range []struct {
+		top, candidate string
+		add            bool
+	}{
+		{"产线1 P-001", "产线1 P-002", false},
+		{"产线1 P-001", "产线2 P-001", false},
+		{"产线1 P-001", "产线1 P-001", true},
+		{"产线1 P-001", "产线1", false},
+		{"P-001-A", "P-001-B", false},
+		{"P-001-A", "P-001-A", true},
+		{"P-001-A", "P-001A", false},
+		{"P-1-01", "P-1-02", false},
+		{"P-1-01", "P-1-01", true},
+		{"P-1-02", "P-02-1", false},
+		{"P-1-23", "P-12-3", false},
+		{"M-10", "M10", false},
+		{"P.001", "P_001", false},
+		{"P-001 E203", "E203 P-001", false},
+		{"E203 P-001", "E203 P-001", true},
+		{"1. Ｐ－００１－Ａ", "2. p-001-a", true},
+		{"1. P-001-A", "2. P-001-B", false},
+	} {
+		section := "## " + tc.candidate + " 原因\n电源松脱。\n"
+		body := "## " + tc.top + " 现象\n运行中断。\n" + section
+		want := ""
+		if tc.add {
+			want = section
+		}
+		name := tc.top + "/" + tc.candidate
+		checkSiblingReadback(t, "parented/"+name, "# 运维手册\n"+body, "为什么运行中断", want)
+		checkSiblingReadback(t, "no_h1/"+name, body, "为什么运行中断", want)
+	}
+	const parent = "# 手册\n## P-001-A 现象\n运行中断。\n"
+	const child = "### P-001-A 原因\n电源松脱。\n"
+	checkSiblingReadback(t, "child_conflict", parent+"### P-001-B 原因\n风扇停转。\n", "为什么运行中断", "")
+	checkSiblingReadback(t, "child_match", parent+child, "为什么运行中断", child)
+}
+
 func TestScheduleMatchesReplacement(t *testing.T) {
-	for _, title := range []string{"P-001 原因", "P-001 故障原因"} {
-		own := "## " + title + "\n电源松脱。\n"
+	for _, tc := range []struct{ top, neighbor, title string }{
+		{"P-001", "## 原因", "P-001 原因"},
+		{"P-001", "## 原因", "P-001 故障原因"},
+		{"P-001-A", "## P-001-B 原因", "P-001-A 原因"},
+		{"P-1-01", "## P-1-02 原因", "P-1-01 原因"},
+		{"P-001-A", "### P-001-B 原因", "P-001-A 原因"},
+	} {
+		own := "## " + tc.title + "\n电源松脱。\n"
 		for _, header := range []struct{ name, text string }{{"parented", "# 运维手册\n"}, {"no_h1", ""}} {
-			body := header.text + "## P-001 现象\n运行中断。\n## 原因\n供电异常。\n## P-002 原因\n运行期间风扇停转。\n" + own
+			body := header.text + "## " + tc.top + " 现象\n运行中断。\n" + tc.neighbor + "\n供电异常。\n## P-002 原因\n运行期间风扇停转。\n" + own
 			for _, e := range retrievalEngines(t, map[string]string{"manual.md": body}) {
-				t.Run(header.name+"/"+title+"/"+e.Mode, func(t *testing.T) {
+				t.Run(header.name+"/"+tc.neighbor+"/"+tc.title+"/"+e.Mode, func(t *testing.T) {
 					req := core.Request{Q: "为什么运行中断", Semantic: boolP(false), PerFile: 2}
 					base := run(t, e, "+ask", req)
 					if len(base.Items) != 2 || !strings.Contains(base.Items[1].Text, "P-002") {
@@ -440,13 +489,13 @@ func TestScheduleMatchesReplacement(t *testing.T) {
 					req.Schedule = boolP(true)
 					limited := run(t, e, "+ask", req)
 					if !slices.Equal(extractIDs(limited.Items), extractIDs(base.Items)) {
-						t.Fatal("同一设备的原因在窗口外时，笼统标题不能挤占首轮名额")
+						t.Fatal("同一设备的原因在窗口外时，不匹配的标题不能挤占首轮名额")
 					}
 					req.ScheduleBudget = &core.ScheduleBudget{ContextLines: intP(6)}
 					got := run(t, e, "+ask", req)
 					rep, _ := core.ExtractScheduleReport(got.Strategy)
 					if rep.Readback == nil || len(got.Items) != 2 || got.Items[0].Ref != base.Items[0].Ref || got.Items[1].Text != own || got.Items[1].Ref != rep.Readback.AddedChunkRef {
-						t.Fatalf("应补入同一设备的原因，不能选排在前面的笼统段落：stop=%s", rep.StopReason)
+						t.Fatalf("应补入同一设备的原因，不能选排在前面的不匹配段落：stop=%s", rep.StopReason)
 					}
 					read := run(t, e, "files.read", core.Request{Ref: got.Items[1].Ref}).Data.(core.ReadData)
 					if read.Text != own || read.Edition != base.Items[0].Edition || read.FileHash != base.Items[0].FileHash {

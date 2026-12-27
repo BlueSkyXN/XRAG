@@ -554,8 +554,8 @@ var (
 	causeOrActionCues = append(append([]string{}, causeSectionCues...), actionSectionCues...)
 	sectionCues       = slices.Concat(phenomenonCues, causeOrActionCues)
 	sectionOrdinal    = regexp.MustCompile(`^(?:\p{N}+(?:\.\p{N}+)*[.、\s]+|\p{Ps}(?:\p{N}+|\p{Han})\p{Pe}|\p{Han}、)\s*`)
-	sectionNumberID   = regexp.MustCompile(`([a-z]+|\p{Han}+)[\p{P}\s]*([0-9][0-9a-z]*)`)
-	sectionLetterID   = regexp.MustCompile(`(\p{L}+[\p{P}\s]+|\p{Han}+)([a-z])(?:$|[\p{P}\s\p{Han}])`)
+	sectionIDPrefix   = regexp.MustCompile(`\p{L}+$`)
+	sectionLetterID   = regexp.MustCompile(`^[a-z]+[-_.][a-z]$`)
 	sectionNameEnd    = regexp.MustCompile(`[\p{L}\p{N}]+$`)
 )
 
@@ -1556,7 +1556,43 @@ func mergeCodeVariantItems(baseline, variantItems []Item, exactMatchedKeys map[s
 	return merged, added, promoted, extraChars, targetRefs, budgetClipped
 }
 
-type sectionLabel struct{ name, id string }
+type sectionLabel struct {
+	name string
+	ids  []string
+}
+
+func (x sectionLabel) matches(y sectionLabel) bool {
+	if len(x.ids) > 0 || len(y.ids) > 0 {
+		return slices.Equal(x.ids, y.ids)
+	}
+	return x.name != "" && x.name == y.name
+}
+
+// 沿用编号检索的完整词元边界。标题要保留编号的次序、分隔符和重复项，不能只看第一个编号。
+func sectionIdentifiers(title string) []string {
+	var ids []string
+	prev := 0
+	for _, span := range schedExtTokenRE.FindAllStringIndex(title, -1) {
+		token := title[span[0]:span[1]]
+		before := title[prev:span[0]]
+		prev = span[0]
+		hasDigit := strings.IndexFunc(token, unicode.IsDigit) >= 0
+		hasLetter := strings.IndexFunc(token, unicode.IsLetter) >= 0
+		if !hasDigit && !(len(token) == 1 && hasLetter) && !sectionLetterID.MatchString(token) {
+			continue
+		}
+		// 单独的数字或字母必须带名称，例如“产线1”“站点 10”“Unit A”。
+		if !hasLetter || len(token) == 1 {
+			prefix := sectionIDPrefix.FindString(strings.TrimRightFunc(before, unicode.IsSpace))
+			if prefix == "" || containsAnyCue(prefix, sectionCues) {
+				continue
+			}
+			token = prefix + token
+		}
+		ids = append(ids, token)
+	}
+	return ids
+}
 
 // 取第一个段名之前的限定语，兼容“故障现象”“处理措施”等复合段名。
 // 段名在前时只取分隔符后的文字。章节序号不参与实体编号和名称的比较。
@@ -1564,11 +1600,10 @@ func siblingLabel(heading []string) sectionLabel {
 	if len(heading) == 0 {
 		return sectionLabel{}
 	}
-	title := strings.ToLower(strings.TrimSpace(heading[len(heading)-1]))
+	title := strings.ToLower(NormalizeCodeText(strings.TrimSpace(heading[len(heading)-1])))
 	title = strings.TrimPrefix(title, sectionOrdinal.FindString(title))
-	// 编号可能在段名前后，也可能与修饰语连写。先提取编号，避免把修饰语当成对象名。
-	if match := sectionNumberID.FindStringSubmatch(title); match != nil && !containsAnyCue(match[1], sectionCues) {
-		return sectionLabel{name: match[1], id: match[2]}
+	if ids := sectionIdentifiers(title); len(ids) > 0 {
+		return sectionLabel{ids: ids}
 	}
 	separator := func(r rune) bool { return unicode.IsSpace(r) || unicode.IsPunct(r) }
 	end := len(title)
@@ -1586,27 +1621,16 @@ func siblingLabel(heading []string) sectionLabel {
 		}
 	}
 	name := strings.TrimRightFunc(title[:end], separator)
-	if match := sectionLetterID.FindStringSubmatch(name); match != nil {
-		return sectionLabel{name: strings.TrimRightFunc(match[1], separator), id: match[2]}
-	}
 	return sectionLabel{name: sectionNameEnd.FindString(name)}
 }
 
-func differentSiblingCases(top, candidate []string) bool {
-	return len(top) == len(candidate) && differentSectionLabels(top, candidate)
-}
-
-// 已命中的依据只在对象编号明确冲突时才可让位。描述性标题用词不同不足以替换首轮结果。
+// 首轮命中包含多个编号时，无法断定哪个编号标识对象，保留原依据。
 func conflictingSectionIDs(x, y sectionLabel) bool {
-	if x == y || x.name == "" || y.name == "" {
-		return false
+	if len(x.ids) > 0 || len(y.ids) > 0 {
+		return len(x.ids) == 1 && len(y.ids) == 1 && !x.matches(y)
 	}
-	if x.id != "" || y.id != "" {
-		if x.id == "" || y.id == "" {
-			return false
-		}
-		// 数字编号连同前缀一起比较。单字母只在同一前缀内比较。
-		return x.name == y.name || unicode.IsDigit(rune(x.id[0])) && unicode.IsDigit(rune(y.id[0]))
+	if x.name == y.name {
+		return false
 	}
 	// 天干作序号时，要求序号后的名称完全相同。
 	const ordinals = "甲乙丙丁戊己庚辛壬癸"
@@ -1616,13 +1640,13 @@ func conflictingSectionIDs(x, y sectionLabel) bool {
 		len(x.name) > an && x.name[an:] == y.name[bn:]
 }
 
-func differentSectionLabels(top, candidate []string) bool {
-	x, y := siblingLabel(top), siblingLabel(candidate)
-	if x.name == "" || y.name == "" || x == y {
-		return false
+// 未命中的候选采用保守判断。即使是现象下的子节，也不能借用明确指向其他编号的依据。
+func differentSectionLabels(x, y sectionLabel, siblings bool) bool {
+	if len(x.ids) > 0 || len(y.ids) > 0 {
+		return len(x.ids) > 0 && len(y.ids) > 0 && !x.matches(y)
 	}
-	if x.id != "" || y.id != "" {
-		return conflictingSectionIDs(x, y)
+	if !siblings || x.name == "" || y.name == "" || x.name == y.name {
+		return false
 	}
 	a, b := x.name, y.name
 	al, an := utf8.DecodeLastRuneInString(a)
@@ -1680,7 +1704,9 @@ func baselineSectionIndex(in *scheduleInput, topChunk Chunk, targetCues []string
 		if differentSectionParents(topChunk.Heading, c.Heading, targetCues) {
 			continue
 		}
-		if !conflictingSectionIDs(label, siblingLabel(c.Heading)) && otherSectionGroup(topChunk.Heading, c.Heading, targetCues) == "" {
+		candidate := siblingLabel(c.Heading)
+		if len(label.ids) > 1 || len(candidate.ids) > 1 ||
+			!conflictingSectionIDs(label, candidate) && otherSectionGroup(topChunk.Heading, c.Heading, targetCues) == "" {
 			return i, nil
 		}
 		if fallback < 0 {
@@ -1695,7 +1721,7 @@ func baselineSectionIndex(in *scheduleInput, topChunk Chunk, targetCues []string
 		for id := range matches {
 			h := in.Chunks[id].Heading
 			child := len(h) > n && slices.Equal(h[:n], topChunk.Heading)
-			same := len(h) == n && label.name != "" && siblingLabel(h) == label
+			same := len(h) == n && label.matches(siblingLabel(h))
 			if (!child && !same) || len(h) == 0 || !containsAnyCue(h[len(h)-1], targetCues) {
 				delete(matches, id)
 			}
@@ -1710,6 +1736,7 @@ func baselineSectionIndex(in *scheduleInput, topChunk Chunk, targetCues []string
 // 先用已加载的块位置排除已有候选。窗口内无新块时无需回读整份原文。
 func pendingNeighbors(view View, top Chunk, allowed map[string]Chunk, baseline []Item, lines int, targetCues []string) map[string]bool {
 	pending := map[string]bool{}
+	label := siblingLabel(top.Heading)
 	for _, d := range view.Documents {
 		if d.KB != top.KB || d.Edition != top.Edition || d.Path != top.Path {
 			continue
@@ -1718,7 +1745,8 @@ func pendingNeighbors(view View, top Chunk, allowed map[string]Chunk, baseline [
 			if _, ok := allowed[c.ID]; !ok || c.LineEnd < top.LineStart-lines || c.LineStart > top.LineEnd+lines {
 				continue
 			}
-			if !differentSectionParents(top.Heading, c.Heading, targetCues) && !differentSiblingCases(top.Heading, c.Heading) {
+			if !differentSectionParents(top.Heading, c.Heading, targetCues) &&
+				!differentSectionLabels(label, siblingLabel(c.Heading), len(top.Heading) == len(c.Heading)) {
 				pending[c.ID] = true
 			}
 		}
@@ -1757,7 +1785,8 @@ func selectAdjacentWindowChunk(docChunks []Chunk, citeChunk Chunk, win ReadWindo
 			continue
 		}
 		if len(citeChunk.Heading) != len(c.Heading) && marker != "" && marker == chunkHeadingMarker(c) {
-			if differentSectionLabels(citeChunk.Heading, c.Heading) || replacing && siblingLabel(citeChunk.Heading) != siblingLabel(c.Heading) {
+			x, y := siblingLabel(citeChunk.Heading), siblingLabel(c.Heading)
+			if differentSectionLabels(x, y, true) || replacing && !x.matches(y) {
 				continue
 			}
 		}
