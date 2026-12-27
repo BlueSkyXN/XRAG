@@ -553,11 +553,10 @@ var (
 	}
 	causeOrActionCues = append(append([]string{}, causeSectionCues...), actionSectionCues...)
 	sectionCues       = slices.Concat(phenomenonCues, causeOrActionCues)
-	sectionOrdinal    = regexp.MustCompile(`^(?:\p{N}+(?:\.\p{N}+)*[.、\p{Pe}\s]+|\p{Ps}(?:\p{N}+|\p{Han})\p{Pe}|\p{Han}、)\s*`)
+	sectionOrdinal    = regexp.MustCompile(`^(?:第[\p{N}〇零一二三四五六七八九十百千]+[章节][.、:：]?|\p{N}+(?:\.\p{N}+)*[.、\p{Pe}\s]+|\p{Ps}(?:\p{N}+|\p{Han})\p{Pe}|\p{Han}、)\s*`)
 	sectionIDPrefix   = regexp.MustCompile(`\p{L}+$`)
 	sectionIDSuffix   = regexp.MustCompile(`^[\p{P}\s]*(\p{L}+)`)
 	sectionLetterID   = regexp.MustCompile(`^(?:[a-z]+[-_.])?[a-z]$`)
-	joinedHanName     = regexp.MustCompile(`^\p{Han}+$`)
 )
 
 // 同时询问原因和措施时，必须分别核对两类依据。已找到其中一类只能消除对应的补读需求。
@@ -1640,8 +1639,8 @@ func sectionIdentifiers(title string) []sectionID {
 	return ids
 }
 
-// 取第一个段名之前的限定语，兼容“故障现象”“处理措施”等复合段名。
-// 段名在前时只取分隔符后的文字。章节序号不参与实体编号和名称的比较。
+// 取最早开始的段名，避免将“甲机故障现象”中的“故障”算作对象名。
+// 段名在前时，允许它在分隔符之前还有修饰语，例如“原因分析：主泵”。
 func siblingLabel(heading []string) sectionLabel {
 	if len(heading) == 0 {
 		return sectionLabel{}
@@ -1651,22 +1650,22 @@ func siblingLabel(heading []string) sectionLabel {
 	if ids := sectionIdentifiers(title); len(ids) > 0 {
 		return sectionLabel{ids: ids}
 	}
-	end := len(title)
+	start, end := len(title), len(title)
 	for _, cue := range sectionCues {
-		if i := strings.Index(title, cue); i == 0 {
-			after := title[len(cue):]
-			title = strings.TrimLeftFunc(after, sectionSeparator)
-			if title == after {
-				return sectionLabel{}
-			}
-			end = len(title)
-			break
-		} else if i > 0 {
-			end = min(end, i)
+		if i := strings.Index(title, cue); i >= 0 && (i < start || i == start && i+len(cue) > end) {
+			start, end = i, i+len(cue)
 		}
 	}
-	// 限定语按完整短语比较，共同的末词不能证明是同一对象。
-	name := strings.TrimFunc(title[:end], sectionSeparator)
+	// 保留段名前的文字和冒号后的限定语，避免“主泵现象：北区”丢失泵名或区域。
+	name := strings.TrimFunc(title[:start], sectionSeparator)
+	after := title[end:]
+	sep := strings.IndexAny(after, ":：")
+	if sep < 0 && start == 0 {
+		sep = strings.IndexFunc(after, sectionSeparator)
+	}
+	if sep >= 0 {
+		name += " " + strings.TrimFunc(after[sep:], sectionSeparator)
+	}
 	if strings.IndexFunc(name, unicode.IsLetter) < 0 {
 		return sectionLabel{}
 	}
@@ -1706,28 +1705,7 @@ func differentSectionLabels(x, y sectionLabel, siblings bool) bool {
 	if len(x.ids) > 0 || len(y.ids) > 0 {
 		return len(x.ids) > 0 && len(y.ids) > 0 && !x.matches(y)
 	}
-	if !siblings || x.name == "" || y.name == "" || x.name == y.name {
-		return false
-	}
-	a, b := x.name, y.name
-	// 不同的文字限定语默认不互补。仅连写汉字沿用原有的包含和并列名称判断。
-	if !joinedHanName.MatchString(a) || !joinedHanName.MatchString(b) {
-		return true
-	}
-	if strings.Contains(a, b) || strings.Contains(b, a) {
-		return false
-	}
-	_, an := utf8.DecodeLastRuneInString(a)
-	_, bn := utf8.DecodeLastRuneInString(b)
-	// 两个独立的多字名称首字不同就保守跳过，不要求末字也相同。
-	af, _ := utf8.DecodeRuneInString(a)
-	bf, _ := utf8.DecodeRuneInString(b)
-	if af != bf {
-		return len(a) > an && len(b) > bn
-	}
-	// 同一词干后的并列编号。只共享一个首字时也可能是普通修饰语。
-	stem := a[:len(a)-an]
-	return stem == b[:len(b)-bn] && utf8.RuneCountInString(stem) >= 2
+	return siblings && x.name != "" && y.name != "" && x.name != y.name
 }
 
 // 同级只比较父路径。跨级时，较浅的标题本身可能是另一个案例，正文也归它所有。
