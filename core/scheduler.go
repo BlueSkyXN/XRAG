@@ -554,7 +554,8 @@ var (
 	causeOrActionCues = append(append([]string{}, causeSectionCues...), actionSectionCues...)
 	sectionCues       = slices.Concat(phenomenonCues, causeOrActionCues)
 	sectionOrdinal    = regexp.MustCompile(`^(?:\p{N}+(?:\.\p{N}+)*[.、\s]+|\p{Ps}(?:\p{N}+|\p{Han})\p{Pe}|\p{Han}、)\s*`)
-	sectionLabelID    = regexp.MustCompile(`(\p{L}+)[\p{P}\s]*([0-9]+|[a-z])$`)
+	sectionNumberID   = regexp.MustCompile(`([a-z]+|\p{Han}+)[\p{P}\s]*([0-9][0-9a-z]*)`)
+	sectionLetterID   = regexp.MustCompile(`(\p{L}+[\p{P}\s]+|\p{Han}+)([a-z])(?:$|[\p{P}\s\p{Han}])`)
 	sectionNameEnd    = regexp.MustCompile(`[\p{L}\p{N}]+$`)
 )
 
@@ -1064,11 +1065,14 @@ func (e *Engine) runBoundedSchedule(ctx context.Context, in scheduleInput) ([]It
 
 			// 行窗口只限制补读，同一案例在窗口外已命中的依据也要保留。
 			var targetCues []string
+			var replacements map[string]bool
 			existing := -1
 			for _, cues := range targets {
-				if idx := baselineSectionIndex(&in, topChunk, cues, budget.ContextLines, len(targets) == 1); idx >= 0 {
+				idx, matches := baselineSectionIndex(&in, topChunk, cues, budget.ContextLines, len(targets) == 1)
+				if idx >= 0 {
 					existing = idx
 				} else {
+					replacements = matches
 					targetCues = append(targetCues, cues...)
 				}
 			}
@@ -1183,7 +1187,10 @@ func (e *Engine) runBoundedSchedule(ctx context.Context, in scheduleInput) ([]It
 				)
 			}
 
-			pending := pendingNeighbors(in.View, topChunk, in.Chunks, baseline, budget.ContextLines, targetCues)
+			pending := replacements
+			if pending == nil {
+				pending = pendingNeighbors(in.View, topChunk, in.Chunks, baseline, budget.ContextLines, targetCues)
+			}
 			if len(pending) == 0 {
 				return finish(baseline, ScheduleStopNoNewEvidence, "no_new_adjacent_chunk_in_window", "", true,
 					ScheduleStep{Step: 1, Action: ScheduleActionContextReadback, Decision: "skipped", Trigger: report.Trigger, BaselineHits: len(baseline)}, time.Since(stepStart))
@@ -1243,7 +1250,7 @@ func (e *Engine) runBoundedSchedule(ctx context.Context, in scheduleInput) ([]It
 			}
 			// 行窗口可能只触及相邻块的标题；结果和后续翻页会交付整个块。
 			// 窗口与新增整块分别受同一上限约束，不能仅用交叠的几行估计成本。
-			adjChunk := selectAdjacentWindowChunk(doc.Chunks, *ch, *win, pending, targetCues)
+			adjChunk := selectAdjacentWindowChunk(doc.Chunks, *ch, *win, pending, targetCues, replacements != nil)
 			if adjChunk != nil {
 				extraChars = max(extraChars, utf8.RuneCountInString(adjChunk.Text))
 			}
@@ -1559,6 +1566,10 @@ func siblingLabel(heading []string) sectionLabel {
 	}
 	title := strings.ToLower(strings.TrimSpace(heading[len(heading)-1]))
 	title = strings.TrimPrefix(title, sectionOrdinal.FindString(title))
+	// 编号可能在段名前后，也可能与修饰语连写。先提取编号，避免把修饰语当成对象名。
+	if match := sectionNumberID.FindStringSubmatch(title); match != nil && !containsAnyCue(match[1], sectionCues) {
+		return sectionLabel{name: match[1], id: match[2]}
+	}
 	separator := func(r rune) bool { return unicode.IsSpace(r) || unicode.IsPunct(r) }
 	end := len(title)
 	for _, cue := range sectionCues {
@@ -1575,8 +1586,8 @@ func siblingLabel(heading []string) sectionLabel {
 		}
 	}
 	name := strings.TrimRightFunc(title[:end], separator)
-	if match := sectionLabelID.FindStringSubmatch(name); match != nil {
-		return sectionLabel{name: match[1], id: match[2]}
+	if match := sectionLetterID.FindStringSubmatch(name); match != nil {
+		return sectionLabel{name: strings.TrimRightFunc(match[1], separator), id: match[2]}
 	}
 	return sectionLabel{name: sectionNameEnd.FindString(name)}
 }
@@ -1585,17 +1596,33 @@ func differentSiblingCases(top, candidate []string) bool {
 	return len(top) == len(candidate) && differentSectionLabels(top, candidate)
 }
 
-func differentSectionLabels(top, candidate []string) bool {
-	x, y := siblingLabel(top), siblingLabel(candidate)
-	if x.name == "" || y.name == "" || x == y {
+// 已命中的依据只在对象编号明确冲突时才可让位。描述性标题用词不同不足以替换首轮结果。
+func conflictingSectionIDs(x, y sectionLabel) bool {
+	if x == y || x.name == "" || y.name == "" {
 		return false
 	}
 	if x.id != "" || y.id != "" {
 		if x.id == "" || y.id == "" {
 			return false
 		}
-		// 数字编号连同前缀一起比较。单个字母也可能是普通英文单词的末字母。
+		// 数字编号连同前缀一起比较。单字母只在同一前缀内比较。
 		return x.name == y.name || unicode.IsDigit(rune(x.id[0])) && unicode.IsDigit(rune(y.id[0]))
+	}
+	// 天干作序号时，要求序号后的名称完全相同。
+	const ordinals = "甲乙丙丁戊己庚辛壬癸"
+	a, an := utf8.DecodeRuneInString(x.name)
+	b, bn := utf8.DecodeRuneInString(y.name)
+	return strings.ContainsRune(ordinals, a) && strings.ContainsRune(ordinals, b) &&
+		len(x.name) > an && x.name[an:] == y.name[bn:]
+}
+
+func differentSectionLabels(top, candidate []string) bool {
+	x, y := siblingLabel(top), siblingLabel(candidate)
+	if x.name == "" || y.name == "" || x == y {
+		return false
+	}
+	if x.id != "" || y.id != "" {
+		return conflictingSectionIDs(x, y)
 	}
 	a, b := x.name, y.name
 	al, an := utf8.DecodeLastRuneInString(a)
@@ -1639,8 +1666,9 @@ func otherSectionGroup(top, candidate, targetCues []string) string {
 	return group
 }
 
-func baselineSectionIndex(in *scheduleInput, topChunk Chunk, targetCues []string, lines int, singleTarget bool) int {
+func baselineSectionIndex(in *scheduleInput, topChunk Chunk, targetCues []string, lines int, singleTarget bool) (int, map[string]bool) {
 	fallback := -1
+	label := siblingLabel(topChunk.Heading)
 	for i, it := range in.BaselineItems {
 		c, ok := in.Chunks[it.ChunkID]
 		if !ok || it.External != nil || c.ID == topChunk.ID || c.KB != topChunk.KB || c.Path != topChunk.Path || c.Edition != topChunk.Edition {
@@ -1652,30 +1680,31 @@ func baselineSectionIndex(in *scheduleInput, topChunk Chunk, targetCues []string
 		if differentSectionParents(topChunk.Heading, c.Heading, targetCues) {
 			continue
 		}
-		if !differentSiblingCases(topChunk.Heading, c.Heading) && otherSectionGroup(topChunk.Heading, c.Heading, targetCues) == "" {
-			return i
+		if !conflictingSectionIDs(label, siblingLabel(c.Heading)) && otherSectionGroup(topChunk.Heading, c.Heading, targetCues) == "" {
+			return i, nil
 		}
 		if fallback < 0 {
 			fallback = i
 		}
 	}
 	// 一次只能补一个块。兼问原因和处理时，保留首轮已有类别，只补缺失的另一类。
-	// 单类问题才允许用同名兄弟节或现象下的同类子节替换归属不明的命中。
+	// 单类问题若需替换其他对象的命中，实际选块也只能从同名节或现象的子节中选。
 	if singleTarget && fallback >= 0 {
 		n := len(topChunk.Heading)
-		label := siblingLabel(topChunk.Heading)
-		for id := range pendingNeighbors(in.View, topChunk, in.Chunks, in.BaselineItems, lines, targetCues) {
+		matches := pendingNeighbors(in.View, topChunk, in.Chunks, in.BaselineItems, lines, targetCues)
+		for id := range matches {
 			h := in.Chunks[id].Heading
-			if len(h) == 0 || !containsAnyCue(h[len(h)-1], targetCues) {
-				continue
-			}
-			if len(h) > n && slices.Equal(h[:n], topChunk.Heading) ||
-				len(h) == n && label.name != "" && siblingLabel(h) == label {
-				return -1
+			child := len(h) > n && slices.Equal(h[:n], topChunk.Heading)
+			same := len(h) == n && label.name != "" && siblingLabel(h) == label
+			if (!child && !same) || len(h) == 0 || !containsAnyCue(h[len(h)-1], targetCues) {
+				delete(matches, id)
 			}
 		}
+		if len(matches) > 0 {
+			return -1, matches
+		}
 	}
-	return fallback
+	return fallback, nil
 }
 
 // 先用已加载的块位置排除已有候选。窗口内无新块时无需回读整份原文。
@@ -1713,7 +1742,7 @@ func chunkHeadingMarker(c Chunk) string {
 	return marker
 }
 
-func selectAdjacentWindowChunk(docChunks []Chunk, citeChunk Chunk, win ReadWindow, pending map[string]bool, targetCues []string) *Chunk {
+func selectAdjacentWindowChunk(docChunks []Chunk, citeChunk Chunk, win ReadWindow, pending map[string]bool, targetCues []string, replacing bool) *Chunk {
 	type candidate struct {
 		chunk Chunk
 		score int
@@ -1727,9 +1756,10 @@ func selectAdjacentWindowChunk(docChunks []Chunk, citeChunk Chunk, win ReadWindo
 		if c.LineEnd < win.LineStart || c.LineStart > win.LineEnd {
 			continue
 		}
-		if len(citeChunk.Heading) != len(c.Heading) && marker != "" && marker == chunkHeadingMarker(c) &&
-			differentSectionLabels(citeChunk.Heading, c.Heading) {
-			continue
+		if len(citeChunk.Heading) != len(c.Heading) && marker != "" && marker == chunkHeadingMarker(c) {
+			if differentSectionLabels(citeChunk.Heading, c.Heading) || replacing && siblingLabel(citeChunk.Heading) != siblingLabel(c.Heading) {
+				continue
+			}
 		}
 		if group := otherSectionGroup(citeChunk.Heading, c.Heading, targetCues); group != "" && !strings.Contains(citeChunk.Text, group) {
 			continue

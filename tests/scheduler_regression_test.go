@@ -364,9 +364,105 @@ func TestScheduleProtectsEvidenceAcrossTargets(t *testing.T) {
 	}
 }
 
+func TestScheduleRetainsSpecificBaseline(t *testing.T) {
+	for _, tc := range []struct{ top, general, detail, query string }{
+		{"主机现象", "主机原因\n供电异常。", "供电异常原因\n运行时主机电源接头松脱。", "为什么运行中断"},
+		{"主机现象", "主机处理\n重新接线。", "电路异常处理\n运行时检查主机电源接头。", "运行中断怎么办"},
+		{"主机现象", "主机原因\n供电异常。", "宕机原因\n运行时接头松脱。", "为什么运行中断"},
+		{"甲机现象", "甲机原因\n供电异常。", "本机原因\n运行时接头松脱。", "为什么运行中断"},
+		{"P-001 故障现象", "P-001 原因\n供电异常。", "P-001 故障原因\n运行时接头松脱。", "为什么运行中断"},
+	} {
+		detail := "## " + tc.detail + "\n"
+		body := "# 运维手册\n## " + tc.top + "\n运行中断。\n## " + tc.general + "\n" + detail
+		for _, e := range retrievalEngines(t, map[string]string{"manual.md": body}) {
+			title, _, _ := strings.Cut(tc.detail, "\n")
+			t.Run(title+"/"+e.Mode, func(t *testing.T) {
+				for _, n := range []int{2, 3} {
+					req := core.Request{Q: tc.query, PerFile: n, Semantic: boolP(false)}
+					base := run(t, e, "+ask", req)
+					if len(base.Items) != 2 || base.Items[0].LineStart != 2 || base.Items[1].Text != detail {
+						t.Fatal("首轮应命中现象和具体依据")
+					}
+					req.Schedule = boolP(true)
+					got := run(t, e, "+ask", req)
+					rep, _ := core.ExtractScheduleReport(got.Strategy)
+					if !slices.Equal(extractIDs(base.Items), extractIDs(got.Items)) || rep.CallsUsed != 0 || rep.Readback != nil {
+						t.Errorf("per_file=%d 不应替换首轮的具体依据或改变排序：stop=%s", n, rep.StopReason)
+					}
+				}
+			})
+		}
+	}
+}
+
+func TestScheduleModifiedSectionID(t *testing.T) {
+	for _, tc := range []struct {
+		top, candidate, query string
+		add                   bool
+	}{
+		{"P-001 故障现象", "P-002 故障原因", "为什么运行中断", false},
+		{"P-001故障现象", "P-002故障原因", "为什么运行中断", false},
+		{"P-001 故障现象", "P-002 故障根因", "为什么运行中断", false},
+		{"P-001 故障现象", "Q-001 故障原因", "为什么运行中断", false},
+		{"P-001 故障现象", "P-002 异常处理", "运行中断怎么办", false},
+		{"设备A故障现象", "设备B故障原因", "为什么运行中断", false},
+		{"Unit A fault symptom", "Unit B fault cause", "为什么运行中断", false},
+		{"Unit A fault symptom", "Unit A fault cause", "为什么运行中断", true},
+		{"站点 10 出错现象", "站点 1 直接原因", "为什么运行中断", false},
+		{"1. P-001 故障现象", "2. 故障原因：P-002", "为什么运行中断", false},
+		{"P-001 故障现象", "P-001 故障原因", "为什么运行中断", true},
+		{"P-001故障现象", "P-001直接原因", "为什么运行中断", true},
+		{"1. 现象：P-001", "2. P-001 异常处理", "运行中断怎么办", true},
+	} {
+		section := "## " + tc.candidate + "\n电源松脱。\n"
+		body := "## " + tc.top + "\n运行中断。\n" + section
+		want := ""
+		if tc.add {
+			want = section
+		}
+		checkSiblingReadback(t, "parented/"+tc.candidate, "# 运维手册\n"+body, tc.query, want)
+		checkSiblingReadback(t, "no_h1/"+tc.candidate, body, tc.query, want)
+	}
+}
+
+func TestScheduleMatchesReplacement(t *testing.T) {
+	for _, title := range []string{"P-001 原因", "P-001 故障原因"} {
+		own := "## " + title + "\n电源松脱。\n"
+		for _, header := range []struct{ name, text string }{{"parented", "# 运维手册\n"}, {"no_h1", ""}} {
+			body := header.text + "## P-001 现象\n运行中断。\n## 原因\n供电异常。\n## P-002 原因\n运行期间风扇停转。\n" + own
+			for _, e := range retrievalEngines(t, map[string]string{"manual.md": body}) {
+				t.Run(header.name+"/"+title+"/"+e.Mode, func(t *testing.T) {
+					req := core.Request{Q: "为什么运行中断", Semantic: boolP(false), PerFile: 2}
+					base := run(t, e, "+ask", req)
+					if len(base.Items) != 2 || !strings.Contains(base.Items[1].Text, "P-002") {
+						t.Fatal("首轮应命中现象和另一设备的原因")
+					}
+					req.Schedule = boolP(true)
+					limited := run(t, e, "+ask", req)
+					if !slices.Equal(extractIDs(limited.Items), extractIDs(base.Items)) {
+						t.Fatal("同一设备的原因在窗口外时，笼统标题不能挤占首轮名额")
+					}
+					req.ScheduleBudget = &core.ScheduleBudget{ContextLines: intP(6)}
+					got := run(t, e, "+ask", req)
+					rep, _ := core.ExtractScheduleReport(got.Strategy)
+					if rep.Readback == nil || len(got.Items) != 2 || got.Items[0].Ref != base.Items[0].Ref || got.Items[1].Text != own || got.Items[1].Ref != rep.Readback.AddedChunkRef {
+						t.Fatalf("应补入同一设备的原因，不能选排在前面的笼统段落：stop=%s", rep.StopReason)
+					}
+					read := run(t, e, "files.read", core.Request{Ref: got.Items[1].Ref}).Data.(core.ReadData)
+					if read.Text != own || read.Edition != base.Items[0].Edition || read.FileHash != base.Items[0].FileHash {
+						t.Fatal("替换依据必须可从同一版本回读")
+					}
+				})
+			}
+		}
+	}
+}
+
 func TestScheduleQualifiedBaselineEvidence(t *testing.T) {
 	for _, titles := range [][3]string{
 		{"甲机现象", "乙机原因", "甲机原因"},
+		{"丙站现象", "丁站原因", "丙站原因"},
+		{"P-001 故障现象", "P-002 故障原因", "P-001 故障原因"},
 		{"1. P-001 现象", "2. P-002 原因", "3. P-001 原因"},
 		{"站点 10 现象", "站点 1 原因", "站点10原因"},
 	} {
