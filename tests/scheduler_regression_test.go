@@ -383,6 +383,8 @@ func TestScheduleRetainsSpecificBaseline(t *testing.T) {
 		{"Beta pump 现象", "Beta pump 处理\n检查线路。", "Delta pump 处理\n运行时重新接线。", "运行中断怎么办"},
 		{"北区主泵现象", "北区主泵原因\n供电异常。", "北区备泵原因\n运行期间接头松脱。", "为什么运行中断"},
 		{"现象：主泵", "处理措施：主泵\n检查线路。", "处理措施：备用主泵\n运行时重新接线。", "运行中断怎么办"},
+		{"北区主泵 E203 现象", "北区主泵 E203 原因\n供电异常。", "北区备泵 E203 原因\n运行期间接头松脱。", "为什么运行中断"},
+		{"现象：Beta pump", "处理措施：Beta pump\n检查线路。", "错误码 E203 处理措施：Delta pump\n运行时重新接线。", "运行中断怎么办"},
 	} {
 		detail := "## " + tc.detail + "\n"
 		body := "# 运维手册\n## " + tc.top + "\n运行中断。\n## " + tc.general + "\n" + detail
@@ -586,6 +588,7 @@ func TestScheduleMatchesReplacement(t *testing.T) {
 		{"P-001-A", "## P-001-B 原因", "P-001-A 原因"},
 		{"P-1-01", "## P-1-02 原因", "P-1-01 原因"},
 		{"P-001-A", "### P-001-B 原因", "P-001-A 原因"},
+		{"北区主泵 P-001", "## 北区备泵 P-001 原因", "北区主泵 P-001 原因"},
 	} {
 		own := "## " + tc.title + "\n电源松脱。\n"
 		for _, header := range []struct{ name, text string }{{"parented", "# 运维手册\n"}, {"no_h1", ""}} {
@@ -642,6 +645,19 @@ func TestScheduleTextQualifiers(t *testing.T) {
 		{"主泵现象：北区", "备泵原因：北区", "主泵原因：北区", why},
 		{"第一节 甲机故障现象", "第二节 乙机原因", "第三节 甲机原因", why},
 		{"第1章 现象：主泵", "第2章 处理措施：备用主泵", "第3章 处理措施：主泵", how},
+		{"错误码 E203 现象：Beta pump", "错误码 E203 原因分析：Delta pump", "错误码 E203 原因分析：Beta pump", why},
+		{"错误码 E203 现象：Beta pump", "错误码 E203 处理措施：Delta pump", "错误码 E203 处理措施：Beta pump", how},
+		{"北区主泵 E203 现象", "北区备泵 E203 原因", "北区主泵 E203 原因", why},
+		{"E203 北区主泵现象", "E203 北区备泵处理", "北区主泵 E203 处理", how},
+		{"Beta E203 symptom", "Delta E203 cause", "Beta E203 cause", why},
+		{"北区主泵现象", "北区备泵 P-002 原因", "北区主泵 P-001 原因", why},
+		{"北区主泵 P-001 现象", "北区备泵处理", "北区主泵处理", how},
+		{"北区主泵 E203 P-001 现象", "北区主泵 P-001 E203 原因", "北区主泵 E203 P-001 原因", why},
+		{"现象：Beta pump", "错误码 E203 原因分析：Delta pump", "错误码 E203 原因分析：Beta pump", why},
+		{"错误码 E203 现象：Beta pump", "处理措施：Delta pump", "处理措施：Beta pump", how},
+		{"北区主泵 1 现象", "北区备泵原因", "北区主泵原因", why},
+		{"北区主泵现象", "北区备泵 1 处理", "北区主泵 1 处理", how},
+		{"北区主泵 A 现象", "北区备泵原因", "北区主泵原因", why},
 	} {
 		top := "## " + tc.top + "\n运行中断。\n"
 		wrong := "## " + tc.wrong + "\n风扇停转。\n"

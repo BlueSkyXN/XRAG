@@ -1559,13 +1559,28 @@ func mergeCodeVariantItems(baseline, variantItems []Item, exactMatchedKeys map[s
 type sectionID struct{ key, suffix string }
 
 type sectionLabel struct {
-	name string
-	ids  []sectionID
+	name    string
+	subject string // 与无编号标题比较时可单独对应的对象名
+	ids     []sectionID
+}
+
+func (x sectionLabel) differentName(y sectionLabel) bool {
+	if x.name == y.name {
+		return false
+	}
+	// 双方都有编号时，编号前后缀已经比较过，避免把段名修饰语和编号名称重复比较。
+	if len(y.ids) == 0 && x.subject != "" {
+		x.name = x.subject
+	}
+	if len(x.ids) == 0 && y.subject != "" {
+		y.name = y.subject
+	}
+	return x.name != "" && y.name != "" && x.name != y.name
 }
 
 func (x sectionLabel) matches(y sectionLabel) bool {
 	if len(x.ids) > 0 || len(y.ids) > 0 {
-		return slices.Equal(x.ids, y.ids)
+		return slices.Equal(x.ids, y.ids) && !x.differentName(y)
 	}
 	return x.name != "" && x.name == y.name
 }
@@ -1595,9 +1610,11 @@ func sectionNumberSuffix(s string, hasPrefix, nextNeedsName bool) (string, int) 
 	return match[1], len(match[0])
 }
 
-// 沿用编号检索的完整词元边界。标题要保留编号的次序、分隔符和重复项，不能只看第一个编号。
-func sectionIdentifiers(title string) []sectionID {
-	var ids []sectionID
+// 按原顺序提取完整编号，同时保留未被编号及其前后缀占用的标题文字。
+func sectionIdentifiers(title string) (sectionLabel, string) {
+	var label sectionLabel
+	var text strings.Builder
+	copied := 0
 	prev := 0
 	spans := schedExtTokenRE.FindAllStringIndex(title, -1)
 	for i, span := range spans {
@@ -1608,35 +1625,54 @@ func sectionIdentifiers(title string) []sectionID {
 		}
 		before := title[prev:span[0]]
 		prev = span[1]
+		start, end := span[0], span[1]
 		id := sectionID{key: token}
 		// 同时保留独立数字两侧的名称。“北区：1号泵”与“北区：1号阀”仅后缀不同。
 		if standaloneSectionToken(token) {
-			prefix := sectionIDPrefix.FindString(strings.TrimRightFunc(before, sectionSeparator))
+			left := strings.TrimRightFunc(before, sectionSeparator)
+			prefix := sectionIDPrefix.FindString(left)
 			if containsAnyCue(prefix, sectionCues) {
 				prefix = ""
+			} else if prefix != "" {
+				start -= len(before) - len(left) + len(prefix)
 			}
 			id.key = prefix + token
 			if hasDigit {
-				end := len(title)
+				limit := len(title)
 				nextNeedsName := false
 				if i+1 < len(spans) {
 					next := spans[i+1]
-					end = next[0]
+					limit = next[0]
 					nextNeedsName = standaloneSectionToken(title[next[0]:next[1]])
 				}
-				suffix, used := sectionNumberSuffix(title[prev:end], prefix != "", nextNeedsName)
+				suffix, used := sectionNumberSuffix(title[prev:limit], prefix != "", nextNeedsName)
 				prev += used // 已用作后缀的名称不能再作为下一个数字的前缀。
 				if prefix == "" && suffix == "" && span[0] == 0 {
 					continue // 标题开头没有名称的数字仍按章节序号处理。
 				}
 				id.suffix = suffix
+				if suffix != "" {
+					// 扫描范围可能还包含段名，保留它以便解析“现象：…”等限定语。
+					end += strings.Index(title[end:prev], suffix) + len(suffix)
+				}
 			} else if prefix == "" {
 				continue
 			}
+			label.subject = prefix + id.suffix
 		}
-		ids = append(ids, id)
+		label.ids = append(label.ids, id)
+		text.WriteString(title[copied:start])
+		text.WriteByte(' ')
+		copied = end
 	}
-	return ids
+	if len(label.ids) == 0 {
+		return label, title
+	}
+	if len(label.ids) > 1 {
+		label.subject = "" // 多编号时不猜哪一组前后缀代表对象。
+	}
+	text.WriteString(title[copied:])
+	return label, strings.TrimSpace(text.String())
 }
 
 // 取最早开始的段名，避免将“甲机故障现象”中的“故障”算作对象名。
@@ -1647,9 +1683,7 @@ func siblingLabel(heading []string) sectionLabel {
 	}
 	title := strings.ToLower(NormalizeCodeText(strings.TrimSpace(heading[len(heading)-1])))
 	title = strings.TrimPrefix(title, sectionOrdinal.FindString(title))
-	if ids := sectionIdentifiers(title); len(ids) > 0 {
-		return sectionLabel{ids: ids}
-	}
+	label, title := sectionIdentifiers(title)
 	start, end := len(title), len(title)
 	for _, cue := range sectionCues {
 		if i := strings.Index(title, cue); i >= 0 && (i < start || i == start && i+len(cue) > end) {
@@ -1663,13 +1697,19 @@ func siblingLabel(heading []string) sectionLabel {
 	if sep < 0 && start == 0 {
 		sep = strings.IndexFunc(after, sectionSeparator)
 	}
+	var subject string
 	if sep >= 0 {
-		name += " " + strings.TrimFunc(after[sep:], sectionSeparator)
+		target := strings.TrimFunc(after[sep:], sectionSeparator)
+		if len(label.ids) > 0 && name != "" {
+			subject = strings.Join(strings.Fields(target), " ")
+		}
+		name += " " + target
 	}
-	if strings.IndexFunc(name, unicode.IsLetter) < 0 {
-		return sectionLabel{}
+	if strings.IndexFunc(name, unicode.IsLetter) >= 0 {
+		label.name = strings.Join(strings.Fields(name), " ")
+		label.subject = subject
 	}
-	return sectionLabel{name: strings.Join(strings.Fields(name), " ")}
+	return label
 }
 
 // 首轮命中包含多个编号时，无法断定哪个编号标识对象，保留原依据。
@@ -1702,10 +1742,8 @@ func conflictingSectionIDs(x, y sectionLabel) bool {
 
 // 未命中的候选采用保守判断。即使是现象下的子节，也不能借用明确指向其他编号的依据。
 func differentSectionLabels(x, y sectionLabel, siblings bool) bool {
-	if len(x.ids) > 0 || len(y.ids) > 0 {
-		return len(x.ids) > 0 && len(y.ids) > 0 && !x.matches(y)
-	}
-	return siblings && x.name != "" && y.name != "" && x.name != y.name
+	return len(x.ids) > 0 && len(y.ids) > 0 && !slices.Equal(x.ids, y.ids) ||
+		siblings && x.differentName(y)
 }
 
 // 同级只比较父路径。跨级时，较浅的标题本身可能是另一个案例，正文也归它所有。
