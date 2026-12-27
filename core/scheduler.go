@@ -1557,9 +1557,11 @@ func mergeCodeVariantItems(baseline, variantItems []Item, exactMatchedKeys map[s
 	return merged, added, promoted, extraChars, targetRefs, budgetClipped
 }
 
+type sectionID struct{ key, suffix string }
+
 type sectionLabel struct {
 	name string
-	ids  []string
+	ids  []sectionID
 }
 
 func (x sectionLabel) matches(y sectionLabel) bool {
@@ -1571,10 +1573,19 @@ func (x sectionLabel) matches(y sectionLabel) bool {
 
 func sectionSeparator(r rune) bool { return unicode.IsSpace(r) || unicode.IsPunct(r) }
 
+func standaloneSectionToken(token string) bool {
+	return len(token) == 1 || strings.IndexFunc(token, unicode.IsLetter) < 0
+}
+
 // “1号机现象”和“1号机原因”共用数字后的名称，段名不参与编号比较。
-func sectionNumberSuffix(s string) (string, int) {
+func sectionNumberSuffix(s string, hasPrefix, nextNeedsName bool) (string, int) {
 	match := sectionIDSuffix.FindStringSubmatch(s)
 	if match == nil {
+		return "", 0
+	}
+	// “北区1 站点2”中把分开的名称留给下一编号，避免重复消费。
+	if hasPrefix && nextNeedsName && match[0] != match[1] &&
+		strings.TrimFunc(s[len(match[0]):], sectionSeparator) == "" && !containsAnyCue(match[1], sectionCues) {
 		return "", 0
 	}
 	for _, cue := range sectionCues {
@@ -1586,8 +1597,8 @@ func sectionNumberSuffix(s string) (string, int) {
 }
 
 // 沿用编号检索的完整词元边界。标题要保留编号的次序、分隔符和重复项，不能只看第一个编号。
-func sectionIdentifiers(title string) []string {
-	var ids []string
+func sectionIdentifiers(title string) []sectionID {
+	var ids []sectionID
 	prev := 0
 	spans := schedExtTokenRE.FindAllStringIndex(title, -1)
 	for i, span := range spans {
@@ -1598,27 +1609,33 @@ func sectionIdentifiers(title string) []string {
 		}
 		before := title[prev:span[0]]
 		prev = span[1]
-		// 名称可能在数字前后，例如“产线-1 2号机”。不跨越相邻编号取名。
-		if len(token) == 1 || strings.IndexFunc(token, unicode.IsLetter) < 0 {
+		id := sectionID{key: token}
+		// 同时保留独立数字两侧的名称。“北区：1号泵”与“北区：1号阀”仅后缀不同。
+		if standaloneSectionToken(token) {
 			prefix := sectionIDPrefix.FindString(strings.TrimRightFunc(before, sectionSeparator))
-			if prefix != "" && !containsAnyCue(prefix, sectionCues) {
-				token = prefix + token
-			} else if hasDigit {
+			if containsAnyCue(prefix, sectionCues) {
+				prefix = ""
+			}
+			id.key = prefix + token
+			if hasDigit {
 				end := len(title)
+				nextNeedsName := false
 				if i+1 < len(spans) {
-					end = spans[i+1][0]
+					next := spans[i+1]
+					end = next[0]
+					nextNeedsName = standaloneSectionToken(title[next[0]:next[1]])
 				}
-				suffix, used := sectionNumberSuffix(title[span[1]:end])
+				suffix, used := sectionNumberSuffix(title[prev:end], prefix != "", nextNeedsName)
 				prev += used // 已用作后缀的名称不能再作为下一个数字的前缀。
-				if suffix == "" && span[0] == 0 {
+				if prefix == "" && suffix == "" && span[0] == 0 {
 					continue // 标题开头没有名称的数字仍按章节序号处理。
 				}
-				token += suffix
-			} else {
+				id.suffix = suffix
+			} else if prefix == "" {
 				continue
 			}
 		}
-		ids = append(ids, token)
+		ids = append(ids, id)
 	}
 	return ids
 }
@@ -1655,13 +1672,19 @@ func siblingLabel(heading []string) sectionLabel {
 // 首轮命中包含多个编号时，无法断定哪个编号标识对象，保留原依据。
 func conflictingSectionIDs(x, y sectionLabel) bool {
 	if len(x.ids) > 0 || len(y.ids) > 0 {
-		if len(x.ids) != 1 || len(y.ids) != 1 || x.matches(y) {
+		if len(x.ids) != 1 || len(y.ids) != 1 {
 			return false
 		}
-		// 数字在前时，只允许同一名称下的不同编号触发替换。裸数字本身不足以判断归属。
 		a, b := x.ids[0], y.ids[0]
-		i, j := strings.IndexFunc(a, unicode.IsLetter), strings.IndexFunc(b, unicode.IsLetter)
-		return i == 0 && j == 0 || i > 0 && j > 0 && a[i:] == b[j:]
+		if a.key == b.key {
+			return false // 只有后缀不同足以拒绝新增，不能据此替换已有依据。
+		}
+		// 数字在前时，只允许同一名称下的不同编号触发替换。裸数字本身不足以判断归属。
+		i, j := strings.IndexFunc(a.key, unicode.IsLetter), strings.IndexFunc(b.key, unicode.IsLetter)
+		if i < 0 || j < 0 {
+			return i == j && a.suffix != "" && a.suffix == b.suffix
+		}
+		return i == 0 && j == 0 || i > 0 && j > 0 && a.key[i:] == b.key[j:]
 	}
 	if x.name == y.name {
 		return false
