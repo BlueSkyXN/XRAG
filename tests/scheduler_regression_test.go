@@ -208,6 +208,124 @@ func TestScheduleSkipsNeighborFromAnotherCase(t *testing.T) {
 	}
 }
 
+func TestScheduleQualifiedSiblingSections(t *testing.T) {
+	const why = "为什么运行中断"
+	const symptom = "# 运维手册\n## 甲机现象\n甲机运行中断。\n"
+	const own = "## 甲机原因\n电源松脱。\n"
+	const other = "## 乙机原因\n风扇停转。\n"
+	for _, tc := range []struct {
+		name, body, query, want string
+	}{
+		{"other_only", symptom + other, "为什么甲机运行中断", ""},
+		{"same_case", symptom + own, why, own},
+		{"wrong_neighbor_first", symptom + other + own, why, own},
+		{"other_action", symptom + "## 乙机处理\n更换风扇。\n", "运行中断怎么办", ""},
+		{"combined_action", symptom + "## 乙机处理措施\n更换风扇。\n", "运行中断怎么办", ""},
+		{"cause_in_other_symptom", symptom + "## 乙机现象\n原因：风扇停转。\n", why, ""},
+		{"cause_in_other_body", symptom + "## 乙机\n原因：风扇停转。\n", why, ""},
+		{"other_number", "# 记录\n## 站点 10 现象\n运行中断。\n## 站点 1 原因\n风扇停转。\n", why, ""},
+		{"other_code", "# 记录\n## P-001 故障现象\n运行中断。\n## P-002 原因\n风扇停转。\n", why, ""},
+		{"numbered_code", "# 记录\n## 1. P-001 现象\n运行中断。\n## 2. P-002 原因\n风扇停转。\n", why, ""},
+		{"other_pump", "# 记录\n## 主泵现象\n运行中断。\n## 备用泵原因\n风扇停转。\n", why, ""},
+		{"other_unit", "# 记录\n## 机组一现象\n运行中断。\n## 机组二原因\n风扇停转。\n", why, ""},
+		{"other_zone", "# 记录\n## 现象：北区\n运行中断。\n## 原因：南区\n风扇停转。\n", why, ""},
+		{"longer_cue", "# 记录\n## 甲机故障现象\n运行中断。\n" + own, why, own},
+		{"unqualified", symptom + "## 原因\n电源松脱。\n", why, "## 原因\n电源松脱。\n"},
+		{"description", "# 记录\n## 主机现象\n运行中断。\n## 主要原因\n电源松脱。\n", why, "## 主要原因\n电源松脱。\n"},
+		{"word_modifier", "# Manual\n## A symptom\nChannel halted.\n## Primary cause\nPower lost.\n", "Why channel halted?", "## Primary cause\nPower lost.\n"},
+	} {
+		checkSiblingReadback(t, tc.name, tc.body, tc.query, tc.want)
+	}
+}
+
+func TestScheduleSiblingSectionNumbers(t *testing.T) {
+	for _, titles := range [][2]string{
+		{"一、现象", "二、原因"},
+		{"1. 现象", "2. 原因"},
+		{"2.1 现象", "2.2 原因"},
+		{"（一）现象", "（二）原因"},
+		{"第一节 现象", "第二节 原因"},
+		{"1. Symptom", "2. Cause"},
+		{"Observed symptom", "Possible cause"},
+		{"1. 甲机现象", "2. 甲机原因"},
+		{"一、机组一现象", "二、机组一原因"},
+	} {
+		want := "## " + titles[1] + "\n电源松脱。\n"
+		body := "# 运维手册\n## " + titles[0] + "\n运行中断。\n" + want
+		checkSiblingReadback(t, titles[0], body, "为什么运行中断", want)
+	}
+}
+
+func checkSiblingReadback(t *testing.T, name, body, query, want string) {
+	t.Helper()
+	for _, e := range retrievalEngines(t, map[string]string{"manual.md": body}) {
+		t.Run(name+"/"+e.Mode, func(t *testing.T) {
+			req := core.Request{Q: query, Semantic: boolP(false)}
+			base := run(t, e, "+ask", req)
+			if len(base.Items) != 1 || base.Items[0].LineStart != 2 {
+				t.Fatal("复现条件要求首轮只命中现象")
+			}
+			req.Schedule = boolP(true)
+			got := run(t, e, "+ask", req)
+			rep, _ := core.ExtractScheduleReport(got.Strategy)
+			if want == "" {
+				if rep.StopReason != core.ScheduleStopNoNewEvidence || rep.Readback != nil || rep.AddedCandidates != 0 || !slices.Equal(extractIDs(got.Items), extractIDs(base.Items)) {
+					t.Fatalf("不应补入其他案例：stop=%s added=%d", rep.StopReason, rep.AddedCandidates)
+				}
+				return
+			}
+			if rep.StopReason != core.ScheduleStopCompleted || rep.CallsUsed != 1 || rep.AddedCandidates != 1 || rep.Readback == nil || len(got.Items) != 2 || rep.Readback.AddedChunkRef != got.Items[1].Ref {
+				t.Fatalf("同案例应补读一次：stop=%s calls=%d", rep.StopReason, rep.CallsUsed)
+			}
+			read := run(t, e, "files.read", core.Request{Ref: rep.Readback.AddedChunkRef}).Data.(core.ReadData)
+			if read.Text != want || read.Edition != base.Items[0].Edition || read.FileHash != base.Items[0].FileHash {
+				t.Fatalf("固定引用读回 %q，预期同版的 %q", read.Text, want)
+			}
+		})
+	}
+}
+
+func TestScheduleQualifiedBaselineEvidence(t *testing.T) {
+	for _, titles := range [][3]string{
+		{"甲机现象", "乙机原因", "甲机原因"},
+		{"1. P-001 现象", "2. P-002 原因", "3. P-001 原因"},
+		{"站点 10 现象", "站点 1 原因", "站点10原因"},
+	} {
+		body := "# 运维手册\n## " + titles[0] + "\n运行中断。\n## " + titles[1] + "\n运行期间风扇停转。\n## " + titles[2] + "\n电源松脱。\n"
+		for _, e := range retrievalEngines(t, map[string]string{"manual.md": body}) {
+			t.Run(titles[0]+"/"+e.Mode, func(t *testing.T) {
+				req := core.Request{Q: "为什么运行中断", PerFile: 2, Semantic: boolP(false)}
+				base := run(t, e, "+ask", req)
+				if len(base.Items) != 2 || base.Items[0].LineStart != 2 || base.Items[1].LineStart != 4 {
+					t.Fatal("复现条件要求首轮命中现象和另一案例的原因")
+				}
+				req.Schedule = boolP(true)
+				got := run(t, e, "+ask", req)
+				rep, _ := core.ExtractScheduleReport(got.Strategy)
+				if rep.CallsUsed != 1 || len(got.Items) != 2 || got.Items[0].Ref != base.Items[0].Ref || got.Items[1].LineStart != 6 || !hasAgentHitText(got.Items, "电源松脱") {
+					t.Fatalf("其他案例的首轮命中不应阻止补读同案例原因：stop=%s", rep.StopReason)
+				}
+			})
+		}
+	}
+}
+
+func TestScheduleQualifiedPreservesOccupiedSlots(t *testing.T) {
+	for _, title := range []string{"主机原因", "主要原因", "宕机原因", "本机原因"} {
+		body := "# 手册\n## 主机现象\n运行中断。\n## " + title + "\n运行时电源松脱。\n## 主机处理\n重新接线。\n"
+		for _, e := range retrievalEngines(t, map[string]string{"manual.md": body}) {
+			req := core.Request{Q: "为什么运行中断，怎么办", PerFile: 2, Semantic: boolP(false)}
+			base := run(t, e, "+ask", req)
+			req.Schedule = boolP(true)
+			got := run(t, e, "+ask", req)
+			rep, _ := core.ExtractScheduleReport(got.Strategy)
+			if !hasAgentHitText(base.Items, "电源松脱") || !slices.Equal(extractIDs(base.Items), extractIDs(got.Items)) || rep.CallsUsed != 0 || rep.StopReason != core.ScheduleStopBudgetExhausted {
+				t.Errorf("%s/%s: 不应让处理段挤掉已有的原因：stop=%s", e.Mode, title, rep.StopReason)
+			}
+		}
+	}
+}
+
 func TestScheduleMixedHeadingDepth(t *testing.T) {
 	const symptom = "甲机运行中断。\n"
 	const manual = "# 运维手册\n"

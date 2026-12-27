@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 )
 
@@ -551,6 +552,9 @@ var (
 		"处理", "措施", "解决", "修复", "处置", "整改", "resolution", "remediation", "fix", "mitigation",
 	}
 	causeOrActionCues = append(append([]string{}, causeSectionCues...), actionSectionCues...)
+	sectionCues       = slices.Concat(phenomenonCues, causeOrActionCues)
+	sectionLabelID    = regexp.MustCompile(`(\p{L}+)[\p{P}\s]*([0-9]+|[a-z])$`)
+	sectionNameEnd    = regexp.MustCompile(`[\p{L}\p{N}]+$`)
 )
 
 // 同时询问原因和措施时，必须分别核对两类依据。已找到其中一类只能消除对应的补读需求。
@@ -1544,6 +1548,65 @@ func mergeCodeVariantItems(baseline, variantItems []Item, exactMatchedKeys map[s
 	return merged, added, promoted, extraChars, targetRefs, budgetClipped
 }
 
+type sectionLabel struct{ name, id string }
+
+// 取第一个段名之前的限定语，兼容“故障现象”“处理措施”等复合段名。
+// 段名在前时只取分隔符后的文字。章节序号不参与实体编号和名称的比较。
+func siblingLabel(heading []string) sectionLabel {
+	if len(heading) == 0 {
+		return sectionLabel{}
+	}
+	title := strings.ToLower(strings.TrimSpace(heading[len(heading)-1]))
+	separator := func(r rune) bool { return unicode.IsSpace(r) || unicode.IsPunct(r) }
+	end := len(title)
+	for _, cue := range sectionCues {
+		if i := strings.Index(title, cue); i == 0 {
+			after := title[len(cue):]
+			title = strings.TrimLeftFunc(after, separator)
+			if title == after {
+				return sectionLabel{}
+			}
+			end = len(title)
+			break
+		} else if i > 0 {
+			end = min(end, i)
+		}
+	}
+	name := strings.TrimRightFunc(title[:end], separator)
+	if match := sectionLabelID.FindStringSubmatch(name); match != nil {
+		return sectionLabel{name: match[1], id: match[2]}
+	}
+	return sectionLabel{name: sectionNameEnd.FindString(name)}
+}
+
+func differentSiblingCases(top, candidate []string) bool {
+	if len(top) != len(candidate) {
+		return false
+	}
+	x, y := siblingLabel(top), siblingLabel(candidate)
+	if x.name == "" || y.name == "" || x == y {
+		return false
+	}
+	if x.id != "" || y.id != "" {
+		return x.id != "" && y.id != "" && x.name == y.name
+	}
+	// 连写名称末字不同，需要至少两个字的共同词干。仅一个相同的首字可能来自普通修饰语。
+	a, b := x.name, y.name
+	al, an := utf8.DecodeLastRuneInString(a)
+	bl, bn := utf8.DecodeLastRuneInString(b)
+	if !unicode.Is(unicode.Han, al) || !unicode.Is(unicode.Han, bl) {
+		return false
+	}
+	if al != bl {
+		stem := a[:len(a)-an]
+		return stem == b[:len(b)-bn] && utf8.RuneCountInString(stem) >= 2
+	}
+	// 同尾的并列名称还需首字不同，一方包含另一方时保留原判断。
+	af, _ := utf8.DecodeRuneInString(a)
+	bf, _ := utf8.DecodeRuneInString(b)
+	return af != bf && !strings.Contains(a, b) && !strings.Contains(b, a)
+}
+
 // 同级只比较父路径。跨级时，较浅的标题本身可能是另一个案例，正文也归它所有。
 func differentSectionParents(top, candidate, targetCues []string) bool {
 	n := min(len(top), len(candidate)) - 1
@@ -1582,20 +1645,25 @@ func baselineSectionIndex(in *scheduleInput, topChunk Chunk, targetCues []string
 		if differentSectionParents(topChunk.Heading, c.Heading, targetCues) {
 			continue
 		}
-		if otherSectionGroup(topChunk.Heading, c.Heading, targetCues) == "" {
+		if !differentSiblingCases(topChunk.Heading, c.Heading) && otherSectionGroup(topChunk.Heading, c.Heading, targetCues) == "" {
 			return i
 		}
 		if fallback < 0 {
 			fallback = i
 		}
 	}
-	// 仅当现象下有可补读的同类子节，才不让其他分组阻止补读。
-	// 缺乏这一依据时保留首轮命中，避免有限的文件名额挤掉已有原因或措施。
+	// 仅在窗口内找到现象的同类子节或明确同名的兄弟节时，才替换归属不明的首轮依据。
+	// 例如“宕机原因”可能是说明性标题，不能仅凭它与“主机现象”用词不同就丢弃。
 	if fallback >= 0 {
 		n := len(topChunk.Heading)
+		label := siblingLabel(topChunk.Heading)
 		for id := range pendingNeighbors(in.View, topChunk, in.Chunks, in.BaselineItems, lines, targetCues) {
 			h := in.Chunks[id].Heading
-			if len(h) > n && slices.Equal(h[:n], topChunk.Heading) && containsAnyCue(h[len(h)-1], targetCues) {
+			if len(h) == 0 || !containsAnyCue(h[len(h)-1], targetCues) {
+				continue
+			}
+			if len(h) > n && slices.Equal(h[:n], topChunk.Heading) ||
+				len(h) == n && label.name != "" && siblingLabel(h) == label {
 				return -1
 			}
 		}
@@ -1614,7 +1682,7 @@ func pendingNeighbors(view View, top Chunk, allowed map[string]Chunk, baseline [
 			if _, ok := allowed[c.ID]; !ok || c.LineEnd < top.LineStart-lines || c.LineStart > top.LineEnd+lines {
 				continue
 			}
-			if !differentSectionParents(top.Heading, c.Heading, targetCues) {
+			if !differentSectionParents(top.Heading, c.Heading, targetCues) && !differentSiblingCases(top.Heading, c.Heading) {
 				pending[c.ID] = true
 			}
 		}
