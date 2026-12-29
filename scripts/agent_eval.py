@@ -39,7 +39,7 @@ import route_eval as reval
 ROOT = SCRIPT_DIR.parent
 AGENT_CASES_PATH = ROOT / 'examples/route-eval/agent_cases.json'
 SKILL_PATH = ROOT / 'skills/xrag-retrieval/SKILL.md'
-HARNESS_REVISION = '2026-12-20.c4.3'
+HARNESS_REVISION = '2026-12-29.c4.4'
 
 FAILURE_CATEGORIES = (
     'not_found',
@@ -1924,9 +1924,7 @@ class DeterministicPolicyExecutor(AgentExecutor):
             if (
                 k_total.get('value') == 0
                 and k_total.get('unit') == 'chunks'
-                and k_total.get('accuracy') == 'exact'
-                and k_total.get('calculation_complete') is True
-                and not k_cov.get('execution_partial')
+                and reval.exact_total_for_scope(k_total, k_cov)
             ):
                 return AgentSubmission(
                     verdict='answered',
@@ -2725,11 +2723,7 @@ class Grader:
                 continue
             tot = rec.total or {}
             cov = rec.coverage or {}
-            if tot.get('accuracy') != 'exact' or tot.get('calculation_complete') is not True:
-                continue
-            if cov.get('execution_partial'):
-                continue
-            if tot.get('scope') != want_scope:
+            if not reval.exact_total_for_scope(tot, cov, want_scope):
                 continue
             if tot.get('unit') == want_unit and tot.get('value') == want_val:
                 return True
@@ -2744,7 +2738,7 @@ class Grader:
         for rec in trace:
             if not rec.ok:
                 continue
-            if rec.tool not in ('files_tree', 'search_keyword'):
+            if rec.tool not in ('files_tree', 'search_keyword', 'files_grep'):
                 continue
             tot = rec.total or {}
             cov = rec.coverage or {}
@@ -2752,7 +2746,7 @@ class Grader:
                 continue
             if rec.cache_complete is False:
                 continue
-            if tot.get('calculation_complete') is True and tot.get('scope') != 'candidate':
+            if reval.exact_total_for_scope(tot, cov):
                 return True
         return False
 

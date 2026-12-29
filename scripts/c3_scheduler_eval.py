@@ -2,7 +2,7 @@
 """C3（有界调度，R12/T12）受控对照评测与 T12 安全边界验证脚本。
 
 严格遵循单因素与组合对照纪律：
-1. 在固定语料（seed=20261216, distractors=36）与固定判分器（scorer 2026-12-16.3 / suite 2026-12-16.2）
+1. 在固定语料（seed=20261216, distractors=36）与同一版 route_eval 判分器（suite 2026-12-16.2）
    上分别运行：Baseline、C3 单独（--enable-c3）、B3+C1+C2+C3 组合（--enable-c1 --enable-c2 --enable-c3）；
 2. 核验全部实验组在剥离实验路线后，490 条默认路线记录与基线 0 漂移；
 3. 在本机真实 xrag-server（HTTP MCP + 计数模拟模型）与 xrag mcp --local（stdio MCP）上运行 T12 全部停止与安全护栏验证；

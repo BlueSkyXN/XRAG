@@ -246,6 +246,46 @@ class RelationScoringTest(unittest.TestCase):
 
 
 class CountScoringTest(unittest.TestCase):
+    def test_file_count_routes_are_opt_in_and_use_the_returned_unit(self):
+        def handler(name, args):
+            unit = args.get('count_by') or args.get('grep_unit') or 'chunks'
+            return {'total': exact_total(3, unit), 'coverage': {'execution_partial': False},
+                    'items': [], 'returned': 0}, False
+
+        mcp = _FakeMCP(['ask', 'files_grep', 'search_keyword'], handler)
+        runner = r.Runner('local', mcp, _FakeModels(), '', semantic=False)
+        case = BY_ID['count-03']
+        normal = runner.count_routes(case)
+        mcp.calls.clear()
+        routes = runner.count_routes(case, compare_counts=True)
+        self.assertEqual(set(routes) - set(normal), {'keyword_files', 'grep_files'})
+        for name in ('keyword_files', 'grep_files'):
+            self.assertTrue(r.score_count(routes[name], case['expected_count'])['count_ok'])
+            self.assertFalse(r.score_count(routes[name], {'value': 3, 'unit': 'chunks'})['count_ok'])
+            self.assertEqual(routes[name]['steps'], 1)
+        calls = [args for _, args in mcp.calls if 'grep_unit' in args or 'count_by' in args]
+        self.assertEqual(len(calls), 2)
+        for args in calls:
+            self.assertEqual(args['filters'], case['plan']['filters'])
+            self.assertTrue(args['require_complete'])
+        self.assertEqual(calls[1]['pattern'], r'\bVSU\b')
+
+    def test_exact_count_and_empty_answer_require_consistent_coverage(self):
+        for coverage in ({'approximate': True}, {'scope_basis': 'candidate'}, {'execution_partial': True}):
+            body = {'total': exact_total(0, 'chunks'), 'items': [], 'returned': 0,
+                    'coverage': {'execution_partial': False, **coverage}}
+            self.assertIsNone(r.derive_count_then_tree({'body': body})['answer'])
+            score = r.score_case(BY_ID['absent-01'], {'grep': body}, '')['grep']
+            self.assertFalse(score['strict_zero_ok'])
+            self.assertFalse(r.score_condition(body, [], '')['exact'])
+            count = {**body, 'answer': 0, 'unit': 'chunks'}
+            self.assertFalse(r.score_count(count, {'value': 0, 'unit': 'chunks'})['count_ok'])
+        # 返回空页不能推断总数是零。
+        empty_page = {'total': exact_total(2, 'files'), 'items': [], 'returned': 0,
+                      'coverage': {'execution_partial': False}}
+        score = r.score_case(BY_ID['absent-01'], {'grep': empty_page}, '')['grep']
+        self.assertFalse(score['strict_zero_ok'])
+
     def test_count04_zero_value_strict_unit_positive_and_negative(self):
         case = BY_ID['count-04']  # expected_count = {unit: "files", value: 0}
 
