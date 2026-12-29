@@ -51,6 +51,7 @@ func TestRelaxedDictionaryQuery(t *testing.T) {
 		{"english fallback", "what is", `"what" OR "is"`, nil},
 		{"punctuation fallback", "怎么？", `"怎么"`, nil},
 		{"dictionary", "如何排查日志丢失", `"domain` + Hash("日志丢失")[:24] + `" OR "排查"`, []string{"日志丢失"}},
+		{"dictionary prefix in model number", "RX77 是什么", `"rx77"`, []string{"RX"}},
 		{"unknown identifier question", "ZXQ884422VOID 是什么", `"zxq884422void"`, nil},
 		{"single Han question", "锁是什么", `"锁"`, nil},
 		{"only single Han terms", "锁 门是什么", `"锁" OR "门"`, nil},
@@ -68,6 +69,29 @@ func TestRelaxedDictionaryQuery(t *testing.T) {
 				t.Fatalf("got %q, %v; want %q", got, err, tc.want)
 			}
 		})
+	}
+}
+
+func TestDictionaryQueryPreservesIdentifierBoundaries(t *testing.T) {
+	domain := func(word string) string { return "domain" + Hash(word)[:24] }
+	for _, tc := range []struct {
+		query      string
+		dict, want []string
+	}{
+		{"RX77 RX", []string{"RX"}, []string{domain("rx"), "rx77"}},
+		{"USB3.0 RX77-32 API_KEY", []string{"USB", "RX", "PI_"}, []string{"usb3.0", "rx77-32", "api_key"}},
+		{"设备RX77异常", []string{"设备RX", "设备", "77异常"}, []string{domain("设备"), "rx77", "异常"}},
+		{"设备RX77异常", []string{"设备RX77", "设备", "RX"}, []string{domain("设备rx77"), "异常"}},
+		{"深海阀Δ42", []string{"海阀", "Δ"}, []string{domain("海阀"), "深", "δ42"}},
+		{"RX77. RX77.1", []string{"RX77"}, []string{domain("rx77"), "rx77.1"}},
+	} {
+		if got := DictionaryTerms(tc.query, tc.dict, true); !slices.Equal(got, tc.want) {
+			t.Errorf("query=%q got=%v want=%v", tc.query, got, tc.want)
+		}
+	}
+	// 存量正文同时保留原词和词典词，无需重建索引。
+	if got := DictionaryTerms("RX77", []string{"RX"}, false); !slices.Equal(got, []string{"rx77", domain("rx")}) {
+		t.Errorf("document projection changed: %v", got)
 	}
 }
 

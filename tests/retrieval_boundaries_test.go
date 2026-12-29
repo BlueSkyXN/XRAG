@@ -170,3 +170,37 @@ func TestStrictIdentifierBoundaries(t *testing.T) {
 		}
 	}
 }
+
+func TestStrictIdentifierAcrossDictionariesAndSamePaths(t *testing.T) {
+	s, e := setup(t)
+	must(t, s.CreateKB(ctx, "other", "Other"))
+	kbs := []string{"demo", "other"}
+	plain := pubInKBWithDict(t, s, "demo", "manual.md", "# 北站\n设备RX77异常。\n## 跟进\n设备RX77异常已处理。", nil)
+	dict := []string{"RX", "设备"}
+	other := pubInKBWithDict(t, s, "other", "manual.md", "# 南站\n设备RX77异常。", dict)
+	pubInKBWithDict(t, s, "other", "near.md", "设备RX770异常。设备RX77-2异常。", dict)
+	tree := run(t, e, "files.tree", core.Request{Kbs: kbs, SaveScope: "required"})
+	for _, within := range []string{"", tree.Handle} {
+		req := core.Request{Kbs: kbs, Within: within, Q: "设备RX77异常", CountBy: "files", RequireComplete: true, Limit: 1, PerFile: 1, SaveScope: "required"}
+		got := run(t, e, "search.keyword", req)
+		if got.Total.Unit != "files" || *got.Total.Value != 2 || got.MatchedChunks == nil || *got.MatchedChunks != 3 || got.Returned != 1 || got.NextCursor == "" {
+			t.Fatalf("within=%t: got total=%s matched_chunks=%s, want 2 files / 3 chunks", within != "", core.JSON(got.Total), core.JSON(got.MatchedChunks))
+		}
+		checkSavedScope(t, e, got, core.SavedScope{Members: 2, Unit: "chunks", Basis: "candidate", Reason: "per_file"})
+		page := run(t, e, "results.page", core.Request{Kbs: kbs, ResultID: got.ResultID, Cursor: got.NextCursor})
+		if page.Returned != 1 || page.NextCursor != "" || got.Items[0].KB == page.Items[0].KB {
+			t.Fatal("missing same-path result from another KB")
+		}
+		for _, item := range []core.Item{got.Items[0], page.Items[0]} {
+			want := map[string]core.Document{"demo": plain, "other": other}[item.KB]
+			read := run(t, e, "files.read", core.Request{Kbs: kbs, Ref: item.Ref}).Data.(core.ReadData)
+			if read.KB != want.KB || read.Path != want.Path || read.Edition != want.Edition || !strings.Contains(read.Text, "设备RX77异常") {
+				t.Fatalf("wrong source for %s: %s/%s %q", item.KB, read.KB, read.Path, read.Text)
+			}
+		}
+		scoped := run(t, e, "files.grep", core.Request{Kbs: kbs, Within: got.Handle, Pattern: "RX77", GrepUnit: "files", RequireComplete: true})
+		if scoped.Total.Scope != "candidate" || *scoped.Total.Value != 2 || scoped.Returned != 2 {
+			t.Fatal(scoped.Total, scoped.Returned)
+		}
+	}
+}

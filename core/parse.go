@@ -1,6 +1,7 @@
 package core
 
 import (
+	"bytes"
 	"fmt"
 	"path"
 	"regexp"
@@ -150,6 +151,18 @@ func ParseWithLimit(kb, p, body, edition, source string, maxChars int) (Document
 	return d, nil
 }
 
+// end 已越过非汉字词元的首个字母或数字。建库与查询复用同一套词元边界。
+func wordEnd(s string, end int) int {
+	for end < len(s) {
+		r, n := utf8.DecodeRuneInString(s[end:])
+		if !(unicode.IsLetter(r) && !unicode.Is(unicode.Han, r) || unicode.IsDigit(r) || r == '_' || r == '-' || r == '.') {
+			break
+		}
+		end += n
+	}
+	return end
+}
+
 // Terms uses an explicitly documented bigram fallback, not gse or model semantics.
 func Terms(s string, query bool) []string {
 	// 以 UTF-8 字节区间切词，避免为每个单字和双字重复分配字符串。
@@ -183,13 +196,7 @@ func Terms(s string, query bool) []string {
 				a, b = b, b+n
 			}
 		case unicode.IsLetter(r) || unicode.IsDigit(r):
-			for end < len(s) {
-				next, n := utf8.DecodeRuneInString(s[end:])
-				if !(unicode.IsLetter(next) && !unicode.Is(unicode.Han, next) || unicode.IsDigit(next) || next == '_' || next == '-' || next == '.') {
-					break
-				}
-				end += n
-			}
+			end = wordEnd(s, end)
 			out = append(out, s[start:end])
 		}
 		start = end
@@ -356,15 +363,47 @@ func DictionaryTerms(text string, dictionary []string, query bool) []string {
 		}
 		return out
 	}
+	// 索引中有 RX77 和词典词 RX，却未必有单独的 77。词典不得从查询
+	// 中间切开原词。汉字仍按最长词优先匹配，句末点号、连接符不算词内。
+	inside := make([]bool, len(lower)+1)
+	for start := 0; start < len(lower); {
+		r, n := utf8.DecodeRuneInString(lower[start:])
+		end := start + n
+		if !unicode.Is(unicode.Han, r) && (unicode.IsLetter(r) || unicode.IsDigit(r)) {
+			end = wordEnd(lower, end)
+			word := strings.TrimRight(lower[start:end], ".-")
+			for i := start + 1; i < start+len(word); i++ {
+				inside[i] = true
+			}
+		}
+		start = end
+	}
+	remaining := []byte(lower)
 	matched := []string{}
 	for _, w := range words {
 		w = strings.ToLower(w)
-		if strings.Contains(lower, w) {
+		found := false
+		for pos := 0; w != "" && pos < len(remaining); {
+			i := bytes.Index(remaining[pos:], []byte(w))
+			if i < 0 {
+				break
+			}
+			start := pos + i
+			end := start + len(w)
+			if inside[start] || inside[end] {
+				pos = start + 1
+				continue
+			}
+			// 保持字节下标不变，后续短词不能再取走同一段。
+			clear(remaining[start:end])
+			found = true
+			pos = end
+		}
+		if found {
 			matched = append(matched, "domain"+Hash(w)[:24])
-			lower = strings.ReplaceAll(lower, w, " ")
 		}
 	}
-	return append(matched, Terms(lower, true)...)
+	return append(matched, Terms(string(remaining), true)...)
 }
 func DictionaryQuery(q string, words []string) (string, error) {
 	ts := Unique(DictionaryTerms(q, words, true))
