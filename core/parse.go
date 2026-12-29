@@ -346,27 +346,39 @@ func MatchFilter(c Chunk, f Filter) (bool, error) {
 	}
 }
 
-// Dictionary terms are exact domain tokens, not a model or an approximate semantic matcher.
-func DictionaryTerms(text string, dictionary []string, query bool) []string {
-	if len(dictionary) == 0 {
-		return Terms(text, query)
-	}
+func orderedDictionary(dictionary []string) []string {
 	words := Unique(dictionary)
 	sort.Slice(words, func(i, j int) bool { return len([]rune(words[i])) > len([]rune(words[j])) })
-	lower := strings.ToLower(text)
-	if !query {
-		out := Terms(text, false)
-		for _, w := range words {
-			if strings.Contains(lower, strings.ToLower(w)) {
-				out = append(out, "domain"+Hash(strings.ToLower(w))[:24])
-			}
-		}
+	return words
+}
+
+// Dictionary terms are exact domain tokens, not a model or an approximate semantic matcher.
+func DictionaryTerms(text string, dictionary []string, query bool) []string {
+	if query {
+		return dictionaryQueryTerms(text, dictionary, false)
+	}
+	out := Terms(text, false)
+	if len(dictionary) == 0 {
 		return out
 	}
-	// 索引中有 RX77 和词典词 RX，却未必有单独的 77。词典不得从查询
-	// 中间切开原词。汉字仍按最长词优先匹配，句末点号、连接符不算词内。
+	lower := strings.ToLower(text)
+	for _, w := range orderedDictionary(dictionary) {
+		if strings.Contains(lower, strings.ToLower(w)) {
+			out = append(out, "domain"+Hash(strings.ToLower(w))[:24])
+		}
+	}
+	return out
+}
+
+func dictionaryQueryTerms(text string, dictionary []string, relaxedDefinition bool) []string {
+	if len(dictionary) == 0 {
+		return Terms(text, true)
+	}
+	lower := strings.ToLower(text)
+	// 索引中有 RX77 和词典词 RX，却未必有单独的 77。严格查询不能
+	// 切开原词。汉字仍按最长词优先匹配，句末点号、连接符不算词内。
 	inside := make([]bool, len(lower)+1)
-	for start := 0; start < len(lower); {
+	for start := 0; !relaxedDefinition && start < len(lower); {
 		r, n := utf8.DecodeRuneInString(lower[start:])
 		end := start + n
 		if !unicode.Is(unicode.Han, r) && (unicode.IsLetter(r) || unicode.IsDigit(r)) {
@@ -380,7 +392,7 @@ func DictionaryTerms(text string, dictionary []string, query bool) []string {
 	}
 	remaining := []byte(lower)
 	matched := []string{}
-	for _, w := range words {
+	for _, w := range orderedDictionary(dictionary) {
 		w = strings.ToLower(w)
 		found := false
 		for pos := 0; w != "" && pos < len(remaining); {
@@ -441,9 +453,12 @@ func StripQuestion(q string) string {
 
 // RelaxedDictionaryQuery 用于问句召回；保留词典分词，按原顺序取前 48 个不同词元。
 func RelaxedDictionaryQuery(q string, words []string) (string, error) {
-	terms := DictionaryTerms(StripQuestion(q), words, true)
+	// 单编号查义沿用原来的领域词召回。只查完整词时，FTS 仍会拆分
+	// PRE_RT58、RT58.3 等近似编号，重复命中可能在截断前挤掉定义。
+	definition := len(words) != 0 && definitionCode(q) != ""
+	terms := dictionaryQueryTerms(StripQuestion(q), words, definition)
 	if len(terms) == 0 {
-		terms = DictionaryTerms(q, words, true)
+		terms = dictionaryQueryTerms(q, words, definition)
 	}
 	for i := range terms {
 		terms[i] = strings.TrimRight(terms[i], ".")

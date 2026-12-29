@@ -42,6 +42,38 @@ func TestAskQuestionRecallAndStrictKeyword(t *testing.T) {
 	}
 }
 
+func TestCodeDefinitionWithDictionaryPrefixAtCandidateLimit(t *testing.T) {
+	s, e := setup(t)
+	dict := []string{"RT"}
+	target := pubInKBWithDict(t, s, "demo", "manual.md", "RT58", dict)
+	pubInKBWithDict(t, s, "demo", "near.md", strings.Repeat("## 其他\nRT580 RT58.3 PRE_RT58 RT58-1\n", 501), dict)
+	view, err := s.Snapshot(ctx, []string{"demo"})
+	must(t, err)
+	hits, err := s.RelaxedLexical(ctx, view, "RT58 是什么")
+	must(t, err)
+	if len(hits) != 500 || hits[0].ID != target.Chunks[0].ID {
+		t.Errorf("expected manual.md first within the 500-candidate window, got %d candidates", len(hits))
+	}
+	tree := run(t, e, "files.tree", core.Request{SaveScope: "required"})
+	for _, h := range []string{"", tree.Handle} {
+		strict := run(t, e, "search.keyword", core.Request{Q: "RT58", Within: h, CountBy: "files", RequireComplete: true})
+		if *strict.Total.Value != 1 || strict.Items[0].Path != target.Path {
+			t.Fatalf("strict query lost the exact identifier, within=%t", h != "")
+		}
+		req := core.Request{Q: "RT58 是什么", Within: h, Semantic: boolP(false), Limit: 100}
+		got := run(t, e, "+ask", req)
+		if got.Returned == 0 || got.Items[0].ChunkID != target.Chunks[0].ID {
+			t.Errorf("definition missing at rank 1, within=%t", h != "")
+		}
+		req.Filters = []core.Filter{{Field: "path", Op: "eq", Value: "near.md"}}
+		for _, item := range run(t, e, "+ask", req).Items {
+			if item.Path != "near.md" {
+				t.Fatal("definition lookup crossed the requested scope")
+			}
+		}
+	}
+}
+
 func TestRelaxedLexicalCandidateWindowAndBM25(t *testing.T) {
 	s, _ := setup(t)
 	var body strings.Builder
