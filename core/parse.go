@@ -453,12 +453,16 @@ func StripQuestion(q string) string {
 
 // RelaxedDictionaryQuery 用于问句召回；保留词典分词，按原顺序取前 48 个不同词元。
 func RelaxedDictionaryQuery(q string, words []string) (string, error) {
-	// 单编号查义沿用原来的领域词召回。只查完整词时，FTS 仍会拆分
-	// PRE_RT58、RT58.3 等近似编号，重复命中可能在截断前挤掉定义。
-	definition := len(words) != 0 && definitionCode(q) != ""
-	terms := dictionaryQueryTerms(StripQuestion(q), words, definition)
+	terms := DictionaryTerms(StripQuestion(q), words, true)
 	if len(terms) == 0 {
-		terms = dictionaryQueryTerms(q, words, definition)
+		terms = DictionaryTerms(q, words, true)
+	}
+	// 单编号查义时，完整编号和词典拆词一起参与同一次 BM25 召回。
+	// 只留拆词会淹没同前缀编号，只留原词又会丢掉分开书写的资料。
+	if len(words) > 0 {
+		if code := definitionCode(q); code != "" {
+			terms = append(terms, dictionaryQueryTerms(code, words, true)...)
+		}
 	}
 	for i := range terms {
 		terms[i] = strings.TrimRight(terms[i], ".")
