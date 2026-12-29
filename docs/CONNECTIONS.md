@@ -111,6 +111,10 @@ direct 使用后端凭据。它可看到后端当时的 staging/retired 数据�
 
 简单 keyword/semantic/ask 可使用原生候选与按页取正文；`within`、复杂过滤或组合会转入有界元数据路径，上限 200,000 点。只匹配指定物理集合的资料域与模型身份。
 
+遇到 `REF_ORIGIN_MISMATCH` 或 `REF_IDENTITY_MISMATCH` 时，先核对 profile 中的资料域、KB、Qdrant 物理集合和 Neo4j 数据库。Qdrant 点 ID 要与载荷中的块 ID 一致，文件版、路径和文件摘要都要完整。按引用回读还会核对引用中记录的模型代际。Neo4j 只读取块元数据，正文请从对应的 Qdrant 集合或 Server 获取。
+
+Qdrant 扫描遇到重复点、游标循环、缺少 `points` 或空页仍指向下一页时会中止。请确认集合内容和后端分页响应，再重新检索。
+
 ### 旧集合启用稀疏词法
 
 主线 Server 的语义查询按文件版本登记的物理集合读取，支持旧集合与新集合并存；启用 direct 稀疏词法仍需以下构建与 Client 配置更新。

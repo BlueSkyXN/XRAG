@@ -60,6 +60,9 @@ func (d *Direct) Snapshot(ctx context.Context, kbs []string) (core.View, error) 
 	v.Origin = origin
 	byEdition := map[string]int{}
 	for _, c := range cs {
+		if c.KB != d.KB {
+			return core.View{}, core.Err("REF_ORIGIN_MISMATCH", "point belongs to a different knowledge base", 409)
+		}
 		idx, ok := byEdition[c.Edition]
 		if !ok {
 			idx = len(v.Documents)
@@ -71,6 +74,13 @@ func (d *Direct) Snapshot(ctx context.Context, kbs []string) (core.View, error) 
 	return v, nil
 }
 func (d *Direct) Epoch(ctx context.Context) (int64, error) { return 0, ctx.Err() }
+
+// 翻页、按引用阅读和重建保存范围都要核对同一块。旧引用可能没有模型代际。
+func matchesDirectRef(c core.Chunk, r core.Ref) bool {
+	return c.ID == r.ChunkID && c.KB == r.KB && c.Edition == r.Edition &&
+		c.Path == r.Path && c.FileHash == r.FileHash && (r.Generation == "" || c.Generation == r.Generation)
+}
+
 func (d *Direct) Read(ctx context.Context, r core.Ref) (core.Document, *core.Chunk, string, error) {
 	if r.ChunkID == "" {
 		return core.Document{}, nil, "", core.Err("MODE_UNSUPPORTED", "direct exposes chunks, not complete original files", 422)
@@ -90,7 +100,7 @@ func (d *Direct) Read(ctx context.Context, r core.Ref) (core.Document, *core.Chu
 		return core.Document{}, nil, "", core.Err("REF_GONE", "referenced point is no longer present", 410)
 	}
 	c := cs[0]
-	if c.ID != r.ChunkID || c.Edition != r.Edition || c.Path != r.Path || c.FileHash != r.FileHash || (r.Generation != "" && c.Generation != r.Generation) {
+	if !matchesDirectRef(c, r) {
 		return core.Document{}, nil, "", core.Err("REF_IDENTITY_MISMATCH", "point identity changed", 409)
 	}
 	doc := chunkDocument(c)
@@ -100,35 +110,23 @@ func (d *Direct) Lexical(ctx context.Context, v core.View, q string) ([]core.Ran
 	if d.Q == nil {
 		return nil, core.Err("CAPABILITY_UNAVAILABLE", "Neo4j-only profile provides graph operations, not text search", 422)
 	}
-	var result struct {
-		Result struct {
-			Points []struct {
-				ID string `json:"id"`
-			} `json:"points"`
-			Next any `json:"next_page_offset"`
-		} `json:"result"`
-	}
 	rs := []core.Ranked{}
-	var offset any
+	var pages qdrantScroll
 	for {
 		body := map[string]any{"filter": map[string]any{"must": []any{map[string]any{"key": "text", "match": map[string]any{"text": q}}}}, "limit": 256, "with_payload": false}
-		if offset != nil {
-			body["offset"] = offset
+		points, err := pages.page(ctx, d.Q, d.Collection, body)
+		if err != nil {
+			return nil, err
 		}
-		result.Result.Next = nil
-		if e := d.Q.call(ctx, "POST", "/collections/"+d.Collection+"/points/scroll", body, &result); e != nil {
-			return nil, e
-		}
-		for _, p := range result.Result.Points {
+		for _, p := range points {
 			rs = append(rs, core.Ranked{ID: p.ID})
 		}
 		if len(rs) > 10000 {
 			return nil, core.Err("RESULT_TOO_LARGE", "direct text filter exceeds limit", 422)
 		}
-		if result.Result.Next == nil {
+		if pages.next == nil {
 			break
 		}
-		offset = result.Result.Next
 	}
 	return rs, nil
 }

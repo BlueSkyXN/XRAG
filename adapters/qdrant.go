@@ -3,7 +3,6 @@ package adapters
 import (
 	"context"
 	"encoding/json"
-	"fmt"
 	"github.com/BlueSkyXN/XRAG/core"
 	"sort"
 	"strings"
@@ -171,54 +170,78 @@ func (q *Qdrant) Descriptor(ctx context.Context, collection string) (map[string]
 	}
 	return res.Result.Payload, nil
 }
+
+// 完整快照、过滤检索和紧凑视图都要检查分页是否前进，防止重复计数。
+type qdrantScroll struct {
+	next    *json.RawMessage
+	offsets map[string]bool
+	points  map[string]bool
+}
+
+func (s *qdrantScroll) page(ctx context.Context, q *Qdrant, collection string, body map[string]any) ([]directPoint, error) {
+	if s.points == nil {
+		s.points = map[string]bool{}
+		s.offsets = map[string]bool{}
+	}
+	if s.next != nil {
+		body["offset"] = s.next
+	}
+	var res struct {
+		Result struct {
+			Points []directPoint    `json:"points"`
+			Next   *json.RawMessage `json:"next_page_offset"`
+		} `json:"result"`
+	}
+	if err := q.call(ctx, "POST", "/collections/"+collection+"/points/scroll", body, &res); err != nil {
+		return nil, err
+	}
+	if res.Result.Points == nil {
+		return nil, core.Err("BACKEND_UNAVAILABLE", "missing points in scroll response", 503)
+	}
+	for _, p := range res.Result.Points {
+		if p.ID == "" || s.points[p.ID] {
+			return nil, core.Err("BACKEND_UNAVAILABLE", "missing or duplicate point in live scroll", 503)
+		}
+		s.points[p.ID] = true
+	}
+	s.next = res.Result.Next
+	if s.next != nil {
+		// 游标原样回传，避免较大整数经 float64 解码后改变值。
+		key := string(*s.next)
+		if len(res.Result.Points) == 0 || s.offsets[key] {
+			return nil, core.Err("BACKEND_UNAVAILABLE", "non-advancing scroll cursor", 503)
+		}
+		s.offsets[key] = true
+	}
+	return res.Result.Points, nil
+}
+
 func (q *Qdrant) Scroll(ctx context.Context, collection string) ([]core.Chunk, string, error) {
 	out := []core.Chunk{}
-	var offset any
+	var pages qdrantScroll
 	origin := ""
 	for {
-		var res struct {
-			Result struct {
-				Points []struct {
-					Payload json.RawMessage `json:"payload"`
-				} `json:"points"`
-				Next any `json:"next_page_offset"`
-			} `json:"result"`
+		points, err := pages.page(ctx, q, collection, map[string]any{"limit": 256, "with_payload": true, "with_vector": false})
+		if err != nil {
+			return nil, "", err
 		}
-		req := map[string]any{"limit": 256, "with_payload": true, "with_vector": false}
-		if offset != nil {
-			req["offset"] = offset
-		}
-		if e := q.call(ctx, "POST", "/collections/"+collection+"/points/scroll", req, &res); e != nil {
-			return nil, "", e
-		}
-		for _, pt := range res.Result.Points {
-			var c core.Chunk
-			if e := json.Unmarshal(pt.Payload, &c); e != nil {
+		for _, pt := range points {
+			c, pointOrigin, e := decodeDirectPoint(pt, collection)
+			if e != nil {
 				return nil, "", e
 			}
-			var m map[string]any
-			_ = json.Unmarshal(pt.Payload, &m)
-			if c.ID == "" || c.Edition == "" {
-				return nil, "", core.Err("MODEL_MISMATCH", "not an XRAG payload", 409)
+			if origin != "" && origin != pointOrigin {
+				return nil, "", core.Err("REF_ORIGIN_MISMATCH", "mixed data origins in collection", 409)
 			}
-			if x, ok := m["origin_id"].(string); ok {
-				if origin != "" && origin != x {
-					return nil, "", core.Err("REF_ORIGIN_MISMATCH", "mixed data origins in collection", 409)
-				}
-				origin = x
-			}
+			origin = pointOrigin
 			out = append(out, c)
 		}
 		if len(out) > 10000 {
 			return nil, "", core.Err("VIEW_TOO_LARGE", "direct mode limits scroll to 10000 chunks", 422)
 		}
-		if res.Result.Next == nil {
+		if pages.next == nil {
 			break
 		}
-		if fmt.Sprint(res.Result.Next) == fmt.Sprint(offset) {
-			return nil, "", core.Err("BACKEND_UNAVAILABLE", "non-advancing scroll cursor", 503)
-		}
-		offset = res.Result.Next
 	}
 	return out, origin, nil
 }

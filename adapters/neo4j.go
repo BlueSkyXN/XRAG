@@ -4,8 +4,8 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
-	"strings"
 	"github.com/BlueSkyXN/XRAG/core"
+	"strings"
 )
 
 type Neo4j struct {
@@ -85,6 +85,20 @@ func (n *Neo4j) Supports(ctx context.Context, v core.View) ([]core.Support, erro
 	return out, nil
 }
 
+func graphChunk(row []json.RawMessage, kb string) (core.Chunk, error) {
+	var c core.Chunk
+	if len(row) != 1 || json.Unmarshal(row[0], &c) != nil {
+		return core.Chunk{}, core.Err("BACKEND_UNAVAILABLE", "invalid graph chunk response", 503)
+	}
+	if c.ID == "" || c.KB != kb || c.Edition == "" || c.Path == "" {
+		return core.Chunk{}, core.Err("REF_IDENTITY_MISMATCH", "unexpected graph identity", 409)
+	}
+	c.Text = ""
+	c.TextMissing = true
+	c.MentionNames = []string{}
+	return c, nil
+}
+
 // Read an explicitly selected authority/KB as metadata only. Text is never stored in this graph.
 func (n *Neo4j) ReadChunks(ctx context.Context, kb string) (string, []core.Chunk, error) {
 	authority := n.Origin
@@ -108,15 +122,16 @@ func (n *Neo4j) ReadChunks(ctx context.Context, kb string) (string, []core.Chunk
 		return "", nil, core.Err("RESULT_TOO_LARGE", "graph metadata exceeds direct read limit; use Server query", 422)
 	}
 	out := []core.Chunk{}
+	seen := map[string]bool{}
 	for _, row := range values {
-		if len(row) != 1 {
-			return "", nil, core.Err("BACKEND_UNAVAILABLE", "invalid graph chunk response", 503)
-		}
-		var c core.Chunk
-		if err = json.Unmarshal(row[0], &c); err != nil {
+		c, err := graphChunk(row, kb)
+		if err != nil {
 			return "", nil, err
 		}
-		c.TextMissing = true
+		if seen[c.ID] {
+			return "", nil, core.Err("REF_IDENTITY_MISMATCH", "duplicate graph chunk", 409)
+		}
+		seen[c.ID] = true
 		out = append(out, c)
 	}
 	return authority, out, nil
@@ -151,18 +166,14 @@ func (n *Neo4j) ChunksByID(ctx context.Context, kb string, ids []string) ([]core
 			allowed[id] = true
 		}
 		for _, row := range values {
-			if len(row) != 1 {
-				return nil, core.Err("BACKEND_UNAVAILABLE", "invalid graph row", 503)
-			}
-			var c core.Chunk
-			if e = json.Unmarshal(row[0], &c); e != nil {
+			c, e := graphChunk(row, kb)
+			if e != nil {
 				return nil, e
 			}
-			if !allowed[c.ID] || c.KB != kb || c.Edition == "" {
+			if !allowed[c.ID] {
 				return nil, core.Err("REF_IDENTITY_MISMATCH", "unexpected graph identity", 409)
 			}
-			c.TextMissing = true
-			c.MentionNames = []string{}
+			delete(allowed, c.ID)
 			out = append(out, c)
 		}
 	}
