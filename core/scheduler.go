@@ -1564,6 +1564,8 @@ type sectionLabel struct {
 	ids     []sectionID
 }
 
+func (x sectionLabel) empty() bool { return x.name == "" && len(x.ids) == 0 }
+
 func (x sectionLabel) differentName(y sectionLabel) bool {
 	if x.name == y.name {
 		return false
@@ -1690,12 +1692,14 @@ func siblingLabel(heading []string) sectionLabel {
 			start, end = i, i+len(cue)
 		}
 	}
-	// 保留段名前的文字和冒号后的限定语，避免“主泵现象：北区”丢失泵名或区域。
+	// 段名前已有分组或错误码时，仍需保留分隔符或括号后的对象名。
 	name := strings.TrimFunc(title[:start], sectionSeparator)
 	after := title[end:]
 	sep := strings.IndexAny(after, ":：")
-	if sep < 0 && start == 0 {
-		sep = strings.IndexFunc(after, sectionSeparator)
+	if sep < 0 {
+		sep = strings.IndexFunc(after, func(r rune) bool {
+			return unicode.Is(unicode.Pd, r) || unicode.Is(unicode.Ps, r) || start == 0 && sectionSeparator(r)
+		})
 	}
 	var subject string
 	if sep >= 0 {
@@ -1740,10 +1744,27 @@ func conflictingSectionIDs(x, y sectionLabel) bool {
 		len(x.name) > an && x.name[an:] == y.name[bn:]
 }
 
-// 未命中的候选采用保守判断。即使是现象下的子节，也不能借用明确指向其他编号的依据。
-func differentSectionLabels(x, y sectionLabel, siblings bool) bool {
+// 父节可补齐“P-001 / 主泵现象”中缺失的编号，或“主泵 / E203 现象”中缺失的名称。
+// 普通文档标题不作为所有小节的对象名。
+func phenomenonLabels(top Chunk) (leaf, scoped sectionLabel) {
+	h := top.Heading
+	leaf = siblingLabel(h)
+	scoped = leaf
+	if len(h) > 1 && (len(leaf.ids) == 0 || leaf.name == "") {
+		parent := siblingLabel(h[:len(h)-1])
+		if len(leaf.ids) == 0 {
+			scoped.ids = parent.ids
+		}
+		if leaf.name == "" && (len(h) > 2 || h[0] != top.Title || len(parent.ids) > 0) {
+			scoped.name, scoped.subject = parent.name, parent.subject
+		}
+	}
+	return leaf, scoped
+}
+
+func differentSectionLabels(x, y sectionLabel, compareNames bool) bool {
 	return len(x.ids) > 0 && len(y.ids) > 0 && !slices.Equal(x.ids, y.ids) ||
-		siblings && x.differentName(y)
+		compareNames && x.differentName(y)
 }
 
 // 同级只比较父路径。跨级时，较浅的标题本身可能是另一个案例，正文也归它所有。
@@ -1773,7 +1794,12 @@ func otherSectionGroup(top, candidate, targetCues []string) string {
 
 func baselineSectionIndex(in *scheduleInput, topChunk Chunk, targetCues []string, lines int, singleTarget bool) (int, map[string]bool) {
 	fallback := -1
-	label := siblingLabel(topChunk.Heading)
+	leaf, scoped := phenomenonLabels(topChunk)
+	// 父级信息可排除冲突，只有小节本身无限定时，才用父级身份判断能否替换首轮依据。
+	label := leaf
+	if leaf.empty() {
+		label = scoped
+	}
 	for i, it := range in.BaselineItems {
 		c, ok := in.Chunks[it.ChunkID]
 		if !ok || it.External != nil || c.ID == topChunk.ID || c.KB != topChunk.KB || c.Path != topChunk.Path || c.Edition != topChunk.Edition {
@@ -1781,6 +1807,9 @@ func baselineSectionIndex(in *scheduleInput, topChunk Chunk, targetCues []string
 		}
 		if len(c.Heading) == 0 || !containsAnyCue(c.Heading[len(c.Heading)-1], targetCues) {
 			continue
+		}
+		if fallback < 0 {
+			fallback = i
 		}
 		if differentSectionParents(topChunk.Heading, c.Heading, targetCues) {
 			continue
@@ -1790,20 +1819,19 @@ func baselineSectionIndex(in *scheduleInput, topChunk Chunk, targetCues []string
 			!conflictingSectionIDs(label, candidate) && otherSectionGroup(topChunk.Heading, c.Heading, targetCues) == "" {
 			return i, nil
 		}
-		if fallback < 0 {
-			fallback = i
-		}
 	}
 	// 一次只能补一个块。兼问原因和处理时，保留首轮已有类别，只补缺失的另一类。
-	// 单类问题若需替换其他对象的命中，实际选块也只能从同名节或现象的子节中选。
+	// 即使首轮依据来自其他分组，也只允许明确匹配的段落替换它。
 	if singleTarget && fallback >= 0 {
 		n := len(topChunk.Heading)
 		matches := pendingNeighbors(in.View, topChunk, in.Chunks, in.BaselineItems, lines, targetCues)
 		for id := range matches {
 			h := in.Chunks[id].Heading
-			child := len(h) > n && slices.Equal(h[:n], topChunk.Heading)
-			same := len(h) == n && label.matches(siblingLabel(h))
-			if (!child && !same) || len(h) == 0 || !containsAnyCue(h[len(h)-1], targetCues) {
+			candidate := siblingLabel(h)
+			// 无限定的“现象 / 原因”可由共同的案例父级或直接子节确定归属。
+			shared := leaf.empty() && candidate.empty() && (len(h) == n && !label.empty() ||
+				len(h) > n && n > 0 && slices.Equal(h[:n], topChunk.Heading))
+			if len(h) == 0 || !containsAnyCue(h[len(h)-1], targetCues) || (!shared && !label.matches(candidate)) {
 				delete(matches, id)
 			}
 		}
@@ -1817,7 +1845,8 @@ func baselineSectionIndex(in *scheduleInput, topChunk Chunk, targetCues []string
 // 先用已加载的块位置排除已有候选。窗口内无新块时无需回读整份原文。
 func pendingNeighbors(view View, top Chunk, allowed map[string]Chunk, baseline []Item, lines int, targetCues []string) map[string]bool {
 	pending := map[string]bool{}
-	label := siblingLabel(top.Heading)
+	leaf, scoped := phenomenonLabels(top)
+	n := len(top.Heading)
 	for _, d := range view.Documents {
 		if d.KB != top.KB || d.Edition != top.Edition || d.Path != top.Path {
 			continue
@@ -1826,8 +1855,17 @@ func pendingNeighbors(view View, top Chunk, allowed map[string]Chunk, baseline [
 			if _, ok := allowed[c.ID]; !ok || c.LineEnd < top.LineStart-lines || c.LineStart > top.LineEnd+lines {
 				continue
 			}
-			if !differentSectionParents(top.Heading, c.Heading, targetCues) &&
-				!differentSectionLabels(label, siblingLabel(c.Heading), len(top.Heading) == len(c.Heading)) {
+			h := c.Heading
+			if differentSectionParents(top.Heading, h, targetCues) {
+				continue
+			}
+			// 候选在另一分组下时，先核对分组名。名称或编号是现象标题的子串不足以判同。
+			if n > 0 && len(h) > n && h[n-1] != top.Heading[n-1] && differentSectionLabels(scoped, siblingLabel(h[:n]), true) {
+				continue
+			}
+			// 现象本身无限定时，普通正文小节（如“记录”）不与继承的父名比较。
+			compareNames := !leaf.empty() || len(h) > 0 && containsAnyCue(h[len(h)-1], targetCues)
+			if !differentSectionLabels(scoped, siblingLabel(h), compareNames) {
 				pending[c.ID] = true
 			}
 		}

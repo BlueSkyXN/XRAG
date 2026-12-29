@@ -266,6 +266,11 @@ func checkSiblingReadback(t *testing.T, name, body, query, want string) {
 	if strings.HasPrefix(body, "## ") {
 		firstLine = 1
 	}
+	checkSectionReadback(t, name, body, query, want, firstLine)
+}
+
+func checkSectionReadback(t *testing.T, name, body, query, want string, firstLine int) {
+	t.Helper()
 	for _, e := range retrievalEngines(t, map[string]string{"manual.md": body}) {
 		t.Run(name+"/"+e.Mode, func(t *testing.T) {
 			req := core.Request{Q: query, Semantic: boolP(false)}
@@ -647,6 +652,10 @@ func TestScheduleTextQualifiers(t *testing.T) {
 		{"第1章 现象：主泵", "第2章 处理措施：备用主泵", "第3章 处理措施：主泵", how},
 		{"错误码 E203 现象：Beta pump", "错误码 E203 原因分析：Delta pump", "错误码 E203 原因分析：Beta pump", why},
 		{"错误码 E203 现象：Beta pump", "错误码 E203 处理措施：Delta pump", "错误码 E203 处理措施：Beta pump", how},
+		{"错误码 E203 现象 - 主泵", "错误码 E203 原因分析 - 备泵", "错误码 E203 原因分析 - 主泵", why},
+		{"错误码 E203 现象（主泵）", "错误码 E203 处理措施（备泵）", "错误码 E203 处理措施（主泵）", how},
+		{"Alarm E203 Symptom - Beta pump", "Alarm E203 Root cause - Delta pump", "Alarm E203 Root cause - Beta pump", why},
+		{"北区现象（主泵）", "北区原因（备泵）", "北区原因（主泵）", why},
 		{"北区主泵 E203 现象", "北区备泵 E203 原因", "北区主泵 E203 原因", why},
 		{"E203 北区主泵现象", "E203 北区备泵处理", "北区主泵 E203 处理", how},
 		{"Beta E203 symptom", "Delta E203 cause", "Beta E203 cause", why},
@@ -729,6 +738,76 @@ func TestScheduleQualifiedPreservesOccupiedSlots(t *testing.T) {
 	}
 }
 
+func TestScheduleNestedObjects(t *testing.T) {
+	const why = "为什么运行中断"
+	for _, tc := range []struct{ name, top, wrong, own, query string }{
+		{"child", "## 主泵现象", "### 备泵原因", "### 主泵原因", why},
+		{"child_body", "## 主泵现象", "### 备泵\n原因：", "### 主泵\n原因：", why},
+		{"child_shared_code", "## E203 主泵现象", "### E203 备泵原因", "### E203 主泵原因", why},
+		{"child_action", "## 主泵现象", "### 备泵处理", "### 主泵处理", "运行中断怎么办"},
+		{"parent_name", "## 主泵\n### 现象", "## 备泵原因", "## 主泵原因", why},
+		{"parent_id", "## P-001\n### 现象", "## P-002 原因", "## P-001 原因", why},
+		{"parent_id_named_leaf", "## P-001\n### 主泵现象", "## P-002 主泵原因", "## P-001 主泵原因", why},
+		{"parent_name_shared_code", "## 主泵\n### E203 现象", "## 备泵 E203 原因", "## 主泵 E203 原因", why},
+		{"parent_sibling", "## 主泵\n### 现象", "### 备泵原因", "### 主泵原因", why},
+		{"parent_sibling_id", "## P-001\n### 现象", "### P-002 原因", "### 原因", why},
+	} {
+		top := "# 手册\n" + tc.top + "\n运行中断。\n"
+		line := 2 + strings.Count(tc.top, "\n")
+		wrong, own := tc.wrong+"\n风扇停转。\n", tc.own+"\n电源松脱。\n"
+		if tc.query != why {
+			wrong, own = tc.wrong+"\n更换风扇。\n", tc.own+"\n重新接线。\n"
+		}
+		checkSectionReadback(t, tc.name+"/other_only", top+wrong, tc.query, "", line)
+		checkSectionReadback(t, tc.name+"/other_first", top+wrong+own, tc.query, own, line)
+		checkSectionReadback(t, tc.name+"/own_first", top+own+wrong, tc.query, own, line)
+		checkSectionReadback(t, tc.name+"/own_only", top+own, tc.query, own, line)
+	}
+}
+
+func TestScheduleProtectsBaselineAcrossDepths(t *testing.T) {
+	const symptom = "# 手册\n## 甲机现象\n运行中断。\n"
+	const detail = "## 乙机原因\n运行期间乙机造成甲机停机。\n"
+	const grouped = "# 手册\n## P-001\n### 现象\n运行中断。\n"
+	const existing = "## P-003\n### 原因\n运行期间阀门堵塞。\n"
+	for _, tc := range []struct{ name, top, neighbor, baseline, want string }{
+		{"other_child", symptom, "### 丙机原因\n风扇停转。\n", detail, ""},
+		{"unqualified_child", symptom, "### 原因\n风扇停转。\n", detail, ""},
+		{"other_group", grouped, "## P-002 原因\n风扇停转。\n", existing, ""},
+		{"unqualified_group", grouped, "## 原因\n风扇停转。\n", existing, ""},
+		{"own_child", symptom, "### 甲机原因\n电源松脱。\n", "## 乙机原因\n运行期间阀门堵塞。\n", "电源松脱"},
+		{"own_group", grouped, "## P-001 原因\n电源松脱。\n", existing, "电源松脱"},
+	} {
+		for _, e := range retrievalEngines(t, map[string]string{"manual.md": tc.top + tc.neighbor + tc.baseline}) {
+			t.Run(tc.name+"/"+e.Mode, func(t *testing.T) {
+				req := core.Request{Q: "为什么运行中断", Semantic: boolP(false), PerFile: 2}
+				base := run(t, e, "+ask", req)
+				if len(base.Items) != 2 || !strings.Contains(base.Items[0].Text, "运行中断") || !strings.Contains(base.Items[1].Text, "运行期间") {
+					t.Fatal("首轮应只命中现象和末段具体依据")
+				}
+				req.Schedule = boolP(true)
+				got := run(t, e, "+ask", req)
+				rep, ok := core.ExtractScheduleReport(got.Strategy)
+				if !ok || len(got.Items) != 2 || got.Items[0].Ref != base.Items[0].Ref {
+					t.Fatal("调度改变了首项或突破了每文件名额")
+				}
+				if tc.want == "" {
+					if rep.CallsUsed != 0 || rep.Readback != nil || rep.AddedCandidates != 0 || got.Items[1].Ref != base.Items[1].Ref {
+						t.Fatalf("来源不明或属于其他对象的段落挤掉了已有依据：%q", got.Items[1].Text)
+					}
+				} else if rep.CallsUsed != 1 || rep.AddedCandidates != 1 || rep.Readback == nil ||
+					got.Items[1].Ref != rep.Readback.AddedChunkRef || !strings.Contains(got.Items[1].Text, tc.want) {
+					t.Fatalf("未补回本案依据：%q", got.Items[1].Text)
+				}
+				read := run(t, e, "files.read", core.Request{Ref: got.Items[1].Ref}).Data.(core.ReadData)
+				if read.Text != got.Items[1].Text || read.Edition != base.Items[0].Edition || read.FileHash != base.Items[0].FileHash {
+					t.Fatal("引用未读回同一文件版的实际依据")
+				}
+			})
+		}
+	}
+}
+
 func TestScheduleMixedHeadingDepth(t *testing.T) {
 	const symptom = "甲机运行中断。\n"
 	const manual = "# 运维手册\n"
@@ -739,6 +818,9 @@ func TestScheduleMixedHeadingDepth(t *testing.T) {
 		{"other_body", deep + "## 乙机\n原因：风扇停转。", ""},
 		{"other_body_with_action_word", deep + "## 数据处理器\n原因：风扇停转。", ""},
 		{"other_subsection", manual + "## 甲机现象\n" + symptom + "## 乙机\n### 原因\n风扇停转。", ""},
+		{"other_number_prefix", manual + "## P-0010 现象\n" + symptom + "## P-001\n### 原因\n风扇停转。", ""},
+		{"other_name_substring", manual + "## 备用主泵现象\n" + symptom + "## 主泵\n### 原因\n风扇停转。", ""},
+		{"same_number", manual + "## P-001 现象\n" + symptom + "## P-001\n### 原因\n电源松脱。", "### 原因\n电源松脱。"},
 		{"other_group_after_symptom", manual + "## 现象\n" + symptom + "## 乙机\n### 原因\n风扇停转。", ""},
 		{"named_group_after_symptom", manual + "## 现象\n" + symptom + "## 甲机\n### 原因\n电源松脱。", "### 原因\n电源松脱。"},
 		{"nested_before_other_hit", manual + "## 现象\n" + symptom + "### 原因\n电源松脱。\n## 乙机\n### 原因\n乙机运行期间风扇停转。", "### 原因\n电源松脱。\n"},
