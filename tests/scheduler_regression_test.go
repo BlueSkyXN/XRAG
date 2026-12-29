@@ -380,6 +380,8 @@ func TestScheduleRetainsSpecificBaseline(t *testing.T) {
 		{"主机现象", "主机原因\n供电异常。", "宕机原因\n运行时接头松脱。", "为什么运行中断"},
 		{"甲机现象", "甲机原因\n供电异常。", "本机原因\n运行时接头松脱。", "为什么运行中断"},
 		{"P-001 故障现象", "P-001 原因\n供电异常。", "P-001 故障原因\n运行时接头松脱。", "为什么运行中断"},
+		{"P-001 现象", "P-001 原因\n待确认。", "E203 原因\n运行时 P-001 供电中断。", "为什么运行中断"},
+		{"P-001 现象", "P-001 处理\n重新接线。", "E203 处理\n运行时应给 P-001 断电复位。", "运行中断怎么办"},
 		{"P-001 故障现象", "P-001 故障原因\n供电异常。", "E203：P-001 故障原因\n运行时主机电源接头松脱。", "为什么运行中断"},
 		{"P-001 现象", "P-001 处理\n重新接线。", "P-001 E203 处理\n运行时检查主机电源接头。", "运行中断怎么办"},
 		{"P-001 现象", "P-001 原因\n供电异常。", "E203：P-002 原因\n运行期间接头松脱。", "为什么运行中断"},
@@ -653,6 +655,8 @@ func TestScheduleTextQualifiers(t *testing.T) {
 		{"错误码 E203 现象：Beta pump", "错误码 E203 原因分析：Delta pump", "错误码 E203 原因分析：Beta pump", why},
 		{"错误码 E203 现象：Beta pump", "错误码 E203 处理措施：Delta pump", "错误码 E203 处理措施：Beta pump", how},
 		{"错误码 E203 现象 - 主泵", "错误码 E203 原因分析 - 备泵", "错误码 E203 原因分析 - 主泵", why},
+		{"配电柜现象 / 东区", "配电柜原因 / 西区", "配电柜原因 / 东区", why},
+		{"配电柜现象／东区", "配电柜处理／西区", "配电柜处理／东区", how},
 		{"错误码 E203 现象（主泵）", "错误码 E203 处理措施（备泵）", "错误码 E203 处理措施（主泵）", how},
 		{"Alarm E203 Symptom - Beta pump", "Alarm E203 Root cause - Delta pump", "Alarm E203 Root cause - Beta pump", why},
 		{"北区现象（主泵）", "北区原因（备泵）", "北区原因（主泵）", why},
@@ -750,6 +754,8 @@ func TestScheduleNestedObjects(t *testing.T) {
 		{"parent_id_named_leaf", "## P-001\n### 主泵现象", "## P-002 主泵原因", "## P-001 主泵原因", why},
 		{"parent_name_shared_code", "## 主泵\n### E203 现象", "## 备泵 E203 原因", "## 主泵 E203 原因", why},
 		{"parent_sibling", "## 主泵\n### 现象", "### 备泵原因", "### 主泵原因", why},
+		{"parent_sibling_body", "## 主泵\n### 现象", "### 备泵\n原因：", "### 主泵\n原因：", why},
+		{"parent_sibling_action", "## 主泵\n### 现象", "### 旁路阀\n处理：", "### 主泵\n处理：", "运行中断怎么办"},
 		{"parent_sibling_id", "## P-001\n### 现象", "### P-002 原因", "### 原因", why},
 	} {
 		top := "# 手册\n" + tc.top + "\n运行中断。\n"
@@ -765,12 +771,44 @@ func TestScheduleNestedObjects(t *testing.T) {
 	}
 }
 
+func TestScheduleIntermediateGroup(t *testing.T) {
+	const why = "为什么屏幕反复熄灭"
+	const top = "# P-401 现象\n屏幕反复熄灭。\n"
+	const cause = "### 原因\n接线松动。\n"
+	checkSectionReadback(t, "other", top+"## P-402\n### 原因\n风扇磨损。\n", why, "", 1)
+	checkSectionReadback(t, "same", top+"## P-401\n"+cause, why, cause, 1)
+	checkSectionReadback(t, "other_parent_same_leaf", top+"## P-402\n### P-401 原因\n风扇磨损。\n", why, "", 1)
+	checkSectionReadback(t, "same_parent_other_leaf", top+"## P-401\n### P-402 原因\n风扇磨损。\n", why, "", 1)
+	const named = "# 主泵现象\n屏幕反复熄灭。\n"
+	checkSectionReadback(t, "other_name", named+"## 备泵\n### 原因\n风扇磨损。\n", why, "", 1)
+	checkSectionReadback(t, "same_name", named+"## 主泵\n"+cause, why, cause, 1)
+	const title = "# 主泵\n## 现象\n屏幕反复熄灭。\n"
+	const right = "## 主泵原因\n接线松动。\n"
+	const wrong = "## 备泵原因\n风扇磨损。\n"
+	checkSectionReadback(t, "title_other", title+wrong, why, "", 2)
+	checkSectionReadback(t, "title_same", title+right, why, right, 2)
+	checkSectionReadback(t, "title_other_first", title+wrong+right, why, right, 2)
+	checkSectionReadback(t, "sibling_body_same", "# 手册\n## 甲机\n### 现象\n甲机屏幕反复熄灭。\n### 甲机\n原因：接线松动。\n", why, "### 甲机\n原因：接线松动。\n", 3)
+}
+
 func TestScheduleProtectsBaselineAcrossDepths(t *testing.T) {
 	const symptom = "# 手册\n## 甲机现象\n运行中断。\n"
 	const detail = "## 乙机原因\n运行期间乙机造成甲机停机。\n"
 	const grouped = "# 手册\n## P-001\n### 现象\n运行中断。\n"
 	const existing = "## P-003\n### 原因\n运行期间阀门堵塞。\n"
+	const numbered = "# 手册\n## P-001 现象\n运行中断。\n"
+	const same = "## 补充说明\n### P-001 原因\n运行期间接头松动。\n"
+	const other = "## 补充说明\n### P-002 原因\n运行期间风扇停转。\n"
 	for _, tc := range []struct{ name, top, neighbor, baseline, want string }{
+		{"same_under_notes", numbered, "## P-001 原因\n供电异常。\n", same, ""},
+		{"same_after_child", numbered, "### P-001 原因\n供电异常。\n", same, ""},
+		{"same_inherited", grouped, "### 原因\n供电异常。\n", same, ""},
+		{"code_in_group", grouped, "### 原因\n待确认。\n", "### E203 原因\n运行期间 P-001 供电中断。\n", ""},
+		{"different_device_same_parent", grouped, "### 原因\n电源松脱。\n", "### P-002 原因\n运行期间风扇停转。\n", "电源松脱"},
+		{"same_leaf_wrong_group", numbered, "## P-001 原因\n电源松脱。\n", "## P-002\n### P-001 原因\n运行期间风扇停转。\n", "电源松脱"},
+		{"other_under_notes", numbered, "## P-001 原因\n电源松脱。\n", other, "电源松脱"},
+		{"other_inherited", grouped, "### 原因\n电源松脱。\n", other, "电源松脱"},
+		{"other_numbered_group", numbered, "## P-001 原因\n电源松脱。\n", existing, "电源松脱"},
 		{"other_child", symptom, "### 丙机原因\n风扇停转。\n", detail, ""},
 		{"unqualified_child", symptom, "### 原因\n风扇停转。\n", detail, ""},
 		{"other_group", grouped, "## P-002 原因\n风扇停转。\n", existing, ""},
@@ -808,6 +846,47 @@ func TestScheduleProtectsBaselineAcrossDepths(t *testing.T) {
 	}
 }
 
+func TestScheduleBaselineMentionsSubject(t *testing.T) {
+	for _, tc := range []struct {
+		name, top, neighbor, detail string
+		keep                        bool
+	}{
+		{"group_name", "## 甲机\n### 现象", "### 原因", "### 乙机原因\n乙机过载造成甲机屏幕熄灭。", true},
+		{"name", "## 甲机现象", "## 甲机原因", "## 乙机原因\n乙机过载造成甲机屏幕熄灭。", true},
+		{"number", "## P-401 现象", "## P-401 原因", "## P-402 原因\nP-402 过载造成 P-401 屏幕熄灭。", true},
+		{"longer_number", "## P-401 现象", "## P-401 原因", "## P-402 原因\nP-4010 的屏幕异常与电源故障有关。", false},
+	} {
+		nearby := tc.neighbor + "\n接线松动。\n"
+		body := "# 手册\n" + tc.top + "\n屏幕反复熄灭。\n" + nearby + tc.detail + "\n"
+		for _, e := range retrievalEngines(t, map[string]string{"manual.md": body}) {
+			t.Run(tc.name+"/"+e.Mode, func(t *testing.T) {
+				req := core.Request{Q: "为什么屏幕反复熄灭", Semantic: boolP(false), PerFile: 2}
+				base := run(t, e, "+ask", req)
+				if len(base.Items) != 2 || base.Items[1].Text != tc.detail+"\n" {
+					t.Fatal("首轮应命中现象和末段具体依据")
+				}
+				req.Schedule = boolP(true)
+				got := run(t, e, "+ask", req)
+				rep, ok := core.ExtractScheduleReport(got.Strategy)
+				if !ok || rep.CallsUsed > 1 || len(got.Items) != 2 || got.Items[0].Ref != base.Items[0].Ref {
+					t.Fatal("补查超出预算或改变首项")
+				}
+				if tc.keep {
+					if rep.Readback != nil || rep.AddedCandidates != 0 || got.Items[1].Ref != base.Items[1].Ref {
+						t.Fatal("首轮依据正文引用了当前对象，不应被替换")
+					}
+				} else if rep.Readback == nil || got.Items[1].Ref != rep.Readback.AddedChunkRef || got.Items[1].Text != nearby {
+					t.Fatal("不得把较长编号的前缀当作当前对象")
+				}
+				read := run(t, e, "files.read", core.Request{Ref: got.Items[1].Ref}).Data.(core.ReadData)
+				if read.Text != got.Items[1].Text || read.Edition != base.Items[0].Edition || read.FileHash != base.Items[0].FileHash {
+					t.Fatal("应读回同一版本的最终依据")
+				}
+			})
+		}
+	}
+}
+
 func TestScheduleMixedHeadingDepth(t *testing.T) {
 	const symptom = "甲机运行中断。\n"
 	const manual = "# 运维手册\n"
@@ -826,7 +905,9 @@ func TestScheduleMixedHeadingDepth(t *testing.T) {
 		{"nested_before_other_hit", manual + "## 现象\n" + symptom + "### 原因\n电源松脱。\n## 乙机\n### 原因\n乙机运行期间风扇停转。", "### 原因\n电源松脱。\n"},
 		{"parent_before_other_body", manual + "## 北区\n原因：电源松脱。\n### 现象\n" + symptom + "## 南区\n原因：风扇停转。", "## 北区\n原因：电源松脱。\n"},
 		{"nested_cause", manual + "## 甲机现象\n" + symptom + "### 原因\n电源松脱。", "### 原因\n电源松脱。"},
-		{"sibling_body", deep + "### 记录\n原因：电源松脱。", "### 记录\n原因：电源松脱。"},
+		// 两个小节只有标题不同，正文均未标明对象。不能仅凭同一父节把描述性标题当作同一对象。
+		{"sibling_body", deep + "### 记录\n原因：电源松脱。", ""},
+		{"sibling_body_conflict", deep + "### 乙泵\n原因：电源松脱。", ""},
 		{"root_cause", deep + "# 原因\n电源松脱。", "# 原因\n电源松脱。"},
 		{"no_heading", "现象：" + symptom + "# 原因\n电源松脱。", "# 原因\n电源松脱。"},
 	} {

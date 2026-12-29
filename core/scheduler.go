@@ -1250,7 +1250,10 @@ func (e *Engine) runBoundedSchedule(ctx context.Context, in scheduleInput) ([]It
 			}
 			// 行窗口可能只触及相邻块的标题；结果和后续翻页会交付整个块。
 			// 窗口与新增整块分别受同一上限约束，不能仅用交叠的几行估计成本。
-			adjChunk := selectAdjacentWindowChunk(doc.Chunks, *ch, *win, pending, targetCues, replacements != nil)
+			var adjChunk *Chunk
+			if replacements == nil || !baselineMentionsSubject(doc.Chunks, *ch, baseline, targetCues) {
+				adjChunk = selectAdjacentWindowChunk(doc.Chunks, *ch, *win, pending, targetCues, replacements != nil)
+			}
 			if adjChunk != nil {
 				extraChars = max(extraChars, utf8.RuneCountInString(adjChunk.Text))
 			}
@@ -1695,7 +1698,7 @@ func siblingLabel(heading []string) sectionLabel {
 	// 段名前已有分组或错误码时，仍需保留分隔符或括号后的对象名。
 	name := strings.TrimFunc(title[:start], sectionSeparator)
 	after := title[end:]
-	sep := strings.IndexAny(after, ":：")
+	sep := strings.IndexAny(after, ":：/／")
 	if sep < 0 {
 		sep = strings.IndexFunc(after, func(r rune) bool {
 			return unicode.Is(unicode.Pd, r) || unicode.Is(unicode.Ps, r) || start == 0 && sectionSeparator(r)
@@ -1731,7 +1734,15 @@ func conflictingSectionIDs(x, y sectionLabel) bool {
 		if i < 0 || j < 0 {
 			return i == j && a.suffix != "" && a.suffix == b.suffix
 		}
-		return i == 0 && j == 0 || i > 0 && j > 0 && a.key[i:] == b.key[j:]
+		if i == 0 && j == 0 {
+			// 设备编号和错误码可能同时成立。只用同一前缀下的编号差异判定首轮串案。
+			p, q := strings.IndexFunc(a.key, unicode.IsDigit), strings.IndexFunc(b.key, unicode.IsDigit)
+			if p < 0 || q < 0 {
+				return p == q
+			}
+			return a.key[:p] == b.key[:q]
+		}
+		return i > 0 && j > 0 && a.key[i:] == b.key[j:]
 	}
 	if x.name == y.name {
 		return false
@@ -1762,9 +1773,22 @@ func phenomenonLabels(top Chunk) (leaf, scoped sectionLabel) {
 	return leaf, scoped
 }
 
-func differentSectionLabels(x, y sectionLabel, compareNames bool) bool {
+func differentSectionLabels(x, y sectionLabel) bool {
 	return len(x.ids) > 0 && len(y.ids) > 0 && !slices.Equal(x.ids, y.ids) ||
-		compareNames && x.differentName(y)
+		x.differentName(y)
+}
+
+// 从候选的父节回溯到共同路径，不能跳过“现象 / 另一设备 / 原因”中的中间分组。
+func conflictingSectionGroup(top, candidate []string, label sectionLabel, conflicts func(sectionLabel, sectionLabel) bool) bool {
+	for n := len(candidate) - 1; n > 0; n-- {
+		if n <= len(top) && slices.Equal(top[:n], candidate[:n]) {
+			break
+		}
+		if conflicts(label, siblingLabel(candidate[:n])) {
+			return true
+		}
+	}
+	return false
 }
 
 // 同级只比较父路径。跨级时，较浅的标题本身可能是另一个案例，正文也归它所有。
@@ -1811,10 +1835,14 @@ func baselineSectionIndex(in *scheduleInput, topChunk Chunk, targetCues []string
 		if fallback < 0 {
 			fallback = i
 		}
+		candidate := siblingLabel(c.Heading)
+		// 其他栏目中的同对象依据也属于首轮。明确冲突的案例分组仍按原规则处理。
+		if scoped.matches(candidate) && !conflictingSectionGroup(topChunk.Heading, c.Heading, scoped, conflictingSectionIDs) {
+			return i, nil
+		}
 		if differentSectionParents(topChunk.Heading, c.Heading, targetCues) {
 			continue
 		}
-		candidate := siblingLabel(c.Heading)
 		if len(label.ids) > 1 || len(candidate.ids) > 1 ||
 			!conflictingSectionIDs(label, candidate) && otherSectionGroup(topChunk.Heading, c.Heading, targetCues) == "" {
 			return i, nil
@@ -1842,11 +1870,50 @@ func baselineSectionIndex(in *scheduleInput, topChunk Chunk, targetCues []string
 	return fallback, nil
 }
 
+// 另一设备也可能造成当前故障。只在即将替换时，用本次固定版本回读核对首轮已有依据的正文。
+// Server 的精简视图未必有正文，不能在筛选标题时直接依赖 Item.Text。
+func baselineMentionsSubject(chunks []Chunk, top Chunk, baseline []Item, targetCues []string) bool {
+	_, subject := phenomenonLabels(top)
+	if subject.empty() {
+		return false
+	}
+	hits := make(map[string]bool)
+	for _, it := range baseline[1:] {
+		if it.External == nil && it.KB == top.KB && it.Path == top.Path && it.Edition == top.Edition {
+			hits[it.ChunkID] = true
+		}
+	}
+	for _, c := range chunks {
+		if !hits[c.ID] || len(c.Heading) == 0 || !containsAnyCue(c.Heading[len(c.Heading)-1], targetCues) {
+			continue
+		}
+		body := c.Text
+		if chunkHeadingMarker(c) != "" {
+			_, body, _ = strings.Cut(body, "\n")
+		}
+		body = strings.ToLower(NormalizeCodeText(body))
+		if len(subject.ids) == 0 && strings.Contains(body, subject.name) {
+			return true
+		}
+		if len(subject.ids) == 1 {
+			mentioned, _ := sectionIdentifiers(body)
+			if slices.Contains(mentioned.ids, subject.ids[0]) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // 先用已加载的块位置排除已有候选。窗口内无新块时无需回读整份原文。
 func pendingNeighbors(view View, top Chunk, allowed map[string]Chunk, baseline []Item, lines int, targetCues []string) map[string]bool {
 	pending := map[string]bool{}
-	leaf, scoped := phenomenonLabels(top)
-	n := len(top.Heading)
+	_, scoped := phenomenonLabels(top)
+	// 文档标题只约束新段落的显式限定，不能单凭标题排除首轮命中。
+	subject := scoped
+	if subject.empty() && len(top.Heading) == 2 {
+		subject = siblingLabel(top.Heading[:1])
+	}
 	for _, d := range view.Documents {
 		if d.KB != top.KB || d.Edition != top.Edition || d.Path != top.Path {
 			continue
@@ -1859,13 +1926,11 @@ func pendingNeighbors(view View, top Chunk, allowed map[string]Chunk, baseline [
 			if differentSectionParents(top.Heading, h, targetCues) {
 				continue
 			}
-			// 候选在另一分组下时，先核对分组名。名称或编号是现象标题的子串不足以判同。
-			if n > 0 && len(h) > n && h[n-1] != top.Heading[n-1] && differentSectionLabels(scoped, siblingLabel(h[:n]), true) {
+			if conflictingSectionGroup(top.Heading, h, scoped, differentSectionLabels) {
 				continue
 			}
-			// 现象本身无限定时，普通正文小节（如“记录”）不与继承的父名比较。
-			compareNames := !leaf.empty() || len(h) > 0 && containsAnyCue(h[len(h)-1], targetCues)
-			if !differentSectionLabels(scoped, siblingLabel(h), compareNames) {
+			// 目标词在正文中时，标题仍然可以明确指向另一个对象。
+			if !differentSectionLabels(subject, siblingLabel(h)) {
 				pending[c.ID] = true
 			}
 		}
@@ -1905,7 +1970,7 @@ func selectAdjacentWindowChunk(docChunks []Chunk, citeChunk Chunk, win ReadWindo
 		}
 		if len(citeChunk.Heading) != len(c.Heading) && marker != "" && marker == chunkHeadingMarker(c) {
 			x, y := siblingLabel(citeChunk.Heading), siblingLabel(c.Heading)
-			if differentSectionLabels(x, y, true) || replacing && !x.matches(y) {
+			if differentSectionLabels(x, y) || replacing && !x.matches(y) {
 				continue
 			}
 		}
