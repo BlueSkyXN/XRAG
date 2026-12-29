@@ -195,7 +195,25 @@ Server 上的原文 `ref` 固定文件版本。普通更新后可继续读仍保
 ./bin/xrag files grep --profile team --data '{"pattern":"E20[0-9]"}'
 ```
 
-匹配引用指向原文区间，续查句柄则保存这些区间所在的块。如果有命中落在块外，默认返回全部匹配和说明，省略句柄。`save_scope=required` 会返回 `CAPABILITY_UNAVAILABLE`。此时可直接读命中引用，或用 `files.tree` 建立文件范围后再查。
+### 按匹配、行或文件查看原文
+
+Local 和 Server 的源码版支持 `--grep-unit`。例如，在演示资料里核对 `E203` 时，先确定要数的是出现次数、行数还是文件数。Direct 只读块，不提供 `files.grep`。使用旧版 Server 时，省略新参数可保留原来的逐处匹配。
+
+```bash
+./bin/xrag files grep '\bE203\b' --local examples/docs --kb demo --grep-unit lines --compact
+```
+
+| `--grep-unit` | 示例总数 | 每条结果的 `ref` 指向 |
+|---|---|---|
+| `matches`（默认） | 6 处 | 每处匹配的区间，表达式可跨行 |
+| `lines` | 4 行 | 命中行的可见原文，同一行只列一次 |
+| `files` | 2 份文件 | 每个命中文件版本的首个命中行，跨库同名文件分开计数 |
+
+`lines` 和 `files` 在每个可见行内单独匹配，行末换行符不计入引用。各模式都忽略零宽匹配。同一行有多个不连续的可见区段时，分别匹配，按行展示首个命中区段。要按编号词元而非 RE2 边界数文件，用 `search.keyword` 加 `count_by=files`。
+
+`matches` 和 `lines` 的续查句柄保存命中区间所在的块。命中未分块的文件头时，默认返回结果和说明，省略句柄。`save_scope=required` 会返回 `CAPABILITY_UNAVAILABLE`。此时可直接读命中引用。
+
+`files` 的句柄保留命中文件在输入范围内的内容。输入是整文件时可继续查该文件的其他段落；输入限于部分块时，只保留这些文件原本入选的块。统计时检查 `total.unit`、`total.scope` 和 `calculation_complete`，续查时检查 `saved_scope`。即使数量精确，`candidate` 范围内的零命中也只能说明候选中没找到。
 
 ## 范围与分页
 

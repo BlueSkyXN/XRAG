@@ -162,6 +162,22 @@ def browser_checks(base, key, op):
         ck('scoped empty search explains the available scope reset', '清除范围' in results.inner_text() and p.get_by_role('button', name='清除范围', exact=True).is_visible(), None, 'browser')
         p.get_by_role('button', name='清除范围', exact=True).click()
 
+        go(p, origin, '/search?action=files.grep')
+        units = p.get_by_role('group', name='正则结果单位')
+        query = p.get_by_label('正则表达式', exact=True)
+        query.fill(r'\bE203\b')
+        for label, unit, value, caption in [('命中行', 'lines', 4, '行'), ('命中文件', 'files', 2, '个文件')]:
+            units.get_by_role('button', name=label, exact=True).click()
+            with p.expect_response(lambda r: r.url.endswith('/v1/files/grep') and r.request.method == 'POST') as response:
+                query.press('Enter')
+            found = response.value.json()
+            results.get_by_role('heading', name=f'{value} {caption}').first.wait_for(timeout=10000)
+            ck(f'grep returns one source row per {unit}', found['total']['unit'] == unit
+               and found['returned'] == value and '你可以尝试' in found['items'][0]['text'], None, 'browser')
+        inspector.get_by_role('tab', name='调用').click()
+        ck('grep by file can be repeated from the CLI', '--grep-unit files' in inspector.inner_text(), None, 'browser')
+        p.screenshot(path=str(CHECKS / 'grep-files.png'))
+
         # 同一检索同时展示去重文件数、原始匹配块数与可续查的块范围。
         go(p, origin, '/search?action=search.keyword')
         p.get_by_role('button', name='统计文件数').click()

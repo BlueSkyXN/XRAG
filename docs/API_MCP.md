@@ -19,6 +19,12 @@ HTTP API 使用 `Authorization: Bearer API_KEY` 与 `Content-Type: application/j
 ./bin/xrag search keyword --profile team --data '{"kbs":["demo"],"q":"E203","limit":10,"trace":true}' --dry-run
 ```
 
+源码版的 `POST /v1/files/grep` 和 MCP `files_grep` 可用同一组参数逐行检索。下例按文件版本去重，每份只列首个命中行。把 `grep_unit` 改为 `lines` 可列出命中行；省略它时逐处匹配，可跨行。CLI 对应 `--grep-unit`。旧版客户端或服务请先核对工具输入 Schema。
+
+```json
+{"kbs":["demo"],"pattern":"\\bE203\\b","grep_unit":"files","require_complete":true,"compact":true}
+```
+
 常规检索响应包含 `items`、`total`、`coverage`、`result_id`、`next_cursor` 等字段，定义见 [响应 Schema](../contracts/response.schema.json) 和 [检索指南](RETRIEVAL.md)。管理路由、任务、图片描述各返回自己的对象，不能统一按检索响应解码。失败读取 `error.code/message/retryable`；检索也应检查 `failure` 与 `coverage.execution_partial`。
 
 CLI 加 `--format table` 时，有下一页就同时显示 `result_id` 和 `next_cursor`。单条原文还有后续内容时，表格列出续读所需的 `ref` 和 `next_offset`。传入 `context_lines` 后可在正文下方查看上下文及行号。

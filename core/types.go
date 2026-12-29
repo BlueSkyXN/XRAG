@@ -97,6 +97,7 @@ type Request struct {
 	Length          int      `json:"length,omitempty"`
 	ContextLines    int      `json:"context_lines,omitempty"`
 	Pattern         string   `json:"pattern,omitempty"`
+	GrepUnit        string   `json:"grep_unit,omitempty"`
 	ResultID        string   `json:"result_id,omitempty"`
 	Cursor          string   `json:"cursor,omitempty"`
 }

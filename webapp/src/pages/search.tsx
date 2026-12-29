@@ -9,7 +9,7 @@ import { useSession } from '../lib/session'
 import { cn, lineRange, tail } from '../lib/utils'
 import { Badge, Kbd, RouteTag } from '../components/badge'
 import { Button } from '../components/button'
-import { Chip } from '../components/chip'
+import { Chip, Segmented } from '../components/chip'
 import { CodeBlock, JsonBlock } from '../components/code'
 import { Dialog, DialogBody, DialogContent, DialogFooter, DialogTitle } from '../components/dialog'
 import { Field, Input } from '../components/input'
@@ -171,6 +171,7 @@ export default function SearchPage() {
   const [graph, setGraph] = useState(false)
   const [rerank, setRerank] = useState(false)
   const [countFiles, setCountFiles] = useState(false)
+  const [grepUnit, setGrepUnit] = useState<'matches' | 'lines' | 'files'>('matches')
   const [trace, setTrace] = useState(true)
   const [limit, setLimit] = useState(10)
   const [filters, setFilters] = useState<Filters>({})
@@ -236,6 +237,7 @@ export default function SearchPage() {
     if (trace) body.trace = true
     if (scope) body.within = scope.handle
     if (action === 'search.keyword' && countFiles) body.count_by = 'files'
+    if (action === 'files.grep' && grepUnit !== 'matches') body.grep_unit = grepUnit
     if (action === '+ask' && graph) body.graph = true
     if (action === '+ask' && rerank) body.rerank = true
     const f = Object.entries(filters)
@@ -345,11 +347,12 @@ export default function SearchPage() {
               {(Object.keys(actionLabels) as SearchAction[]).map(a => {
                 const s = actions.find(x => x.action === a)
                 const off = unavailable(a)
+                const hint = a === 'files.grep' && grepUnit === 'matches' ? '逐处匹配已发布原文，可跨行' : actionLabels[a].hint
                 return (
                   <MenuItem key={a} disabled={Boolean(off)} onSelect={() => setAction(a)} className="h-auto items-start py-1.5">
                     <span className="w-32 shrink-0 font-mono text-[12.5px]">{s?.cli ?? a}</span>
                     <span className="text-xs leading-relaxed text-dim">
-                      {actionLabels[a].label} · {off ?? actionLabels[a].hint}
+                      {actionLabels[a].label} · {off ?? hint}
                     </span>
                   </MenuItem>
                 )
@@ -378,6 +381,18 @@ export default function SearchPage() {
             <Chip pressed={countFiles} onClick={() => setCountFiles(v => !v)} title="同一文件只计一次，列表保留各处命中的原文">
               <code>--count-by files</code> 统计文件数
             </Chip>
+          )}
+          {action === 'files.grep' && (
+            <Segmented
+              label="正则结果单位"
+              value={grepUnit}
+              onChange={setGrepUnit}
+              options={[
+                { value: 'matches', label: '每处匹配', title: '列出每次匹配的原文，可跨行' },
+                { value: 'lines', label: '命中行', title: '逐行查找，同一行只显示一次' },
+                { value: 'files', label: '命中文件', title: '逐行查找，每份文件只显示首个命中行' }
+              ]}
+            />
           )}
           {action === '+ask' && (
             <Chip pressed={graph} onClick={() => setGraph(v => !v)} title="把显式关系涉及的文本块作为补充候选">

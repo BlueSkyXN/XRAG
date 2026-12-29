@@ -15,7 +15,7 @@ description: Use XRAG to search documents, inspect source-backed relationships, 
 | 同义、模糊表述 | 配置可用时 search_semantic；否则说明缺少模型 |
 | 自动合并候选 | `ask` 返回候选。`semantic=false` 跳过嵌入，图、重排和外部检索分别控制。`schedule=true` 最多追加一步，检查 `strategy.schedule.stop_reason`。问题同时要原因和措施时分别核对两类依据 |
 | 完整原文 | `files_read` 传单个 `ref` 固定版本，用 `data.next_offset` 续读。批量传 1–32 个原文 `refs`，按 `data.reads[].index` 对应输入，逐项检查 `status`。批量时 `returned=0`，用 `data.reads` 判断实际读到哪些内容 |
-| 跨块正则 | files_grep；按允许原文范围匹配，不拼接不连续范围 |
+| 正则与原文 | `files_grep` 默认逐处匹配，可跨行，不拼接不连续范围。工具支持 `grep_unit` 时，看原文行选 `lines`，按文件查或统计选 `files`。两者逐行匹配，后者每个文件版只展示首个命中行，续查仍受原范围限制 |
 | 对象/关系 | 用 `graph_entity` 确认实体。`graph_neighbors`、`graph_path` 可传 `include_evidence=true`。逐跳核实方向，按 `evidence_index` 核对 `data.evidence.reads`，0 是有效索引。缺少的依据用 `support_refs` 补读。需覆盖未入图的现场记录时，在相同范围内用 `search_keyword` 查正文 |
 | 继续结果页 | results_page(result_id,cursor)，不重搜冒充下一页 |
 | 限定资料 | 把上一次结果的 handle 作为 within；每条关系支撑也在范围内 |

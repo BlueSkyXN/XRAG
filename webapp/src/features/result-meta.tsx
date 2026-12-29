@@ -96,6 +96,7 @@ export const unitLabels: Record<string, string> = {
   chunks: '块',
   files: '个文件',
   matches: '处匹配',
+  lines: '行',
   relations: '条关系',
   paths: '条路径',
   entities: '个实体',
