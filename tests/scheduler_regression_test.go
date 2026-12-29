@@ -855,6 +855,9 @@ func TestScheduleBaselineMentionsSubject(t *testing.T) {
 		{"name", "## 甲机现象", "## 甲机原因", "## 乙机原因\n乙机过载造成甲机屏幕熄灭。", true},
 		{"number", "## P-401 现象", "## P-401 原因", "## P-402 原因\nP-402 过载造成 P-401 屏幕熄灭。", true},
 		{"longer_number", "## P-401 现象", "## P-401 原因", "## P-402 原因\nP-4010 的屏幕异常与电源故障有关。", false},
+		{"body_name", "## 甲机现象", "## 甲机原因", "## 乙机\n原因：乙机过载造成甲机屏幕熄灭。", true},
+		{"body_number", "## P-401 现象", "## P-401 原因", "## P-402\n原因：P-402 过载造成 P-401 屏幕熄灭。", true},
+		{"body_longer_number", "## P-401 现象", "## P-401 原因", "## P-402\n原因：P-4010 的屏幕异常与电源故障有关。", false},
 	} {
 		nearby := tc.neighbor + "\n接线松动。\n"
 		body := "# 手册\n" + tc.top + "\n屏幕反复熄灭。\n" + nearby + tc.detail + "\n"
@@ -881,6 +884,57 @@ func TestScheduleBaselineMentionsSubject(t *testing.T) {
 				read := run(t, e, "files.read", core.Request{Ref: got.Items[1].Ref}).Data.(core.ReadData)
 				if read.Text != got.Items[1].Text || read.Edition != base.Items[0].Edition || read.FileHash != base.Items[0].FileHash {
 					t.Fatal("应读回同一版本的最终依据")
+				}
+			})
+		}
+	}
+}
+
+func TestScheduleBodyOnlyEvidence(t *testing.T) {
+	const why = "为什么屏幕反复熄灭"
+	const both = "为什么屏幕反复熄灭，怎么办"
+	const cause = "## P-401 原因\n待确认。\n"
+	const action = "## P-401 处理\n检查接线。\n"
+	const detail = "### P-401\n原因：P-401 的屏幕异常是电源断路导致的。\n"
+	const resolution = "### P-401\n处理：P-401 的屏幕异常须断电复位。\n"
+	for _, tc := range []struct {
+		name, query, nearby, present, add string
+		perFile                           int
+	}{
+		{"cause", why, cause, detail, "", 2},
+		{"action", "屏幕反复熄灭怎么办", action, resolution, "", 2},
+		{"subject_in_heading", why, cause, "### P-401\n原因：屏幕供电断路。\n", "", 2},
+		{"different_target", why, cause, resolution, cause, 3},
+		{"full", both, cause + action, detail, "", 2},
+		{"missing_action", both, cause + action, detail, action, 3},
+		{"missing_cause", both, action + cause, resolution, cause, 3},
+	} {
+		body := "# 维修手册\n## P-401 现象\n屏幕反复熄灭。\n" + tc.nearby + "## 补充说明\n" + tc.present
+		for _, e := range retrievalEngines(t, map[string]string{"manual.md": body}) {
+			t.Run(tc.name+"/"+e.Mode, func(t *testing.T) {
+				req := core.Request{Q: tc.query, PerFile: tc.perFile, Semantic: boolP(false)}
+				base := run(t, e, "+ask", req)
+				if len(base.Items) != 2 || base.Items[0].LineStart != 2 || base.Items[1].Text != tc.present {
+					t.Fatal("首轮应命中现象和补充说明中的具体依据")
+				}
+				req.Schedule = boolP(true)
+				got := run(t, e, "+ask", req)
+				rep, ok := core.ExtractScheduleReport(got.Strategy)
+				if !ok || rep.CallsUsed > 1 || len(got.Items) < 2 || got.Items[0].Ref != base.Items[0].Ref || got.Items[len(got.Items)-1].Ref != base.Items[1].Ref {
+					t.Fatalf("调度不应挤掉首轮证据：stop=%s calls=%d", rep.StopReason, rep.CallsUsed)
+				}
+				if tc.add == "" {
+					if len(got.Items) != 2 || rep.Readback != nil || rep.AddedCandidates != 0 {
+						t.Fatal("不应补入重复类别或超出名额")
+					}
+				} else if len(got.Items) != 3 || rep.Readback == nil || rep.Readback.AddedChunkRef != got.Items[1].Ref || got.Items[1].Text != tc.add {
+					t.Fatal("有空位时只能补入缺失的类别")
+				}
+				for _, it := range got.Items[1:] {
+					read := run(t, e, "files.read", core.Request{Ref: it.Ref}).Data.(core.ReadData)
+					if read.Text != it.Text || read.Edition != base.Items[0].Edition || read.FileHash != base.Items[0].FileHash {
+						t.Fatal("固定引用未读回同版原文")
+					}
 				}
 			})
 		}

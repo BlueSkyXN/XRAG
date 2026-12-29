@@ -1064,7 +1064,7 @@ func (e *Engine) runBoundedSchedule(ctx context.Context, in scheduleInput) ([]It
 			report.Trigger = "causal_query_on_phenomenon_hit"
 
 			// 行窗口只限制补读，同一案例在窗口外已命中的依据也要保留。
-			var targetCues []string
+			var missing [][]string
 			var replacements map[string]bool
 			existing := -1
 			for _, cues := range targets {
@@ -1073,10 +1073,10 @@ func (e *Engine) runBoundedSchedule(ctx context.Context, in scheduleInput) ([]It
 					existing = idx
 				} else {
 					replacements = matches
-					targetCues = append(targetCues, cues...)
+					missing = append(missing, cues)
 				}
 			}
-			if len(targetCues) == 0 {
+			if len(missing) == 0 {
 				return finish(
 					baseline,
 					ScheduleStopNotTriggered,
@@ -1150,23 +1150,8 @@ func (e *Engine) runBoundedSchedule(ctx context.Context, in scheduleInput) ([]It
 			}
 
 			// Budget guard BEFORE calling e.Repo.Read.
-			need := 2 // 现象和待补段落
-			if existing >= 0 {
-				need++ // 同时询问原因和措施时，保留首轮已命中的另一段。
-			}
-			if in.Plan.PerFile > 0 && in.Plan.PerFile < need {
-				return finish(
-					baseline,
-					ScheduleStopBudgetExhausted,
-					fmt.Sprintf("per_file_%d_blocks_same_file_readback", in.Plan.PerFile),
-					fmt.Sprintf("Raise per_file to %d or call files_read on the top hit ref.", need),
-					true,
-					ScheduleStep{Step: 1, Action: ScheduleActionContextReadback, Decision: "stopped", Trigger: report.Trigger, BaselineHits: len(baseline)},
-					time.Since(stepStart),
-				)
-			}
-			if in.Plan.Capacity < need {
-				return finish(baseline, ScheduleStopBudgetExhausted, "result_capacity_exhausted", "Call files_read on the top hit ref.", true,
+			if detail, next := readbackSlotLimit(in.Plan, existing); detail != "" {
+				return finish(baseline, ScheduleStopBudgetExhausted, detail, next, true,
 					ScheduleStep{Step: 1, Action: ScheduleActionContextReadback, Decision: "stopped", Trigger: report.Trigger, BaselineHits: len(baseline)}, time.Since(stepStart))
 			}
 			if detail, next := budget.exhausted(); detail != "" {
@@ -1187,6 +1172,7 @@ func (e *Engine) runBoundedSchedule(ctx context.Context, in scheduleInput) ([]It
 				)
 			}
 
+			targetCues := slices.Concat(missing...)
 			pending := replacements
 			if pending == nil {
 				pending = pendingNeighbors(in.View, topChunk, in.Chunks, baseline, budget.ContextLines, targetCues)
@@ -1248,12 +1234,28 @@ func (e *Engine) runBoundedSchedule(ctx context.Context, in scheduleInput) ([]It
 					time.Since(stepStart),
 				)
 			}
-			// 行窗口可能只触及相邻块的标题；结果和后续翻页会交付整个块。
-			// 窗口与新增整块分别受同一上限约束，不能仅用交叠的几行估计成本。
+			// 精简视图可能没有正文。用这次同版回读逐类核对首轮，只给仍缺失的类别留补查名额。
+			if len(baseline) > 1 {
+				targetCues = targetCues[:0]
+				for _, cues := range missing {
+					if idx := baselineSubjectIndex(doc.Chunks, *ch, baseline, cues); idx >= 0 {
+						existing = idx
+					} else {
+						targetCues = append(targetCues, cues...)
+					}
+				}
+			}
 			var adjChunk *Chunk
-			if replacements == nil || !baselineMentionsSubject(doc.Chunks, *ch, baseline, targetCues) {
+			if len(targetCues) > 0 {
+				if detail, next := readbackSlotLimit(in.Plan, existing); detail != "" {
+					return finish(baseline, ScheduleStopBudgetExhausted, detail, next, true,
+						ScheduleStep{Step: 1, Action: ScheduleActionContextReadback, Decision: "stopped", Trigger: report.Trigger, Signature: sig, CallsUsed: report.CallsUsed, BaselineHits: len(baseline), TargetRefs: []string{topHit.Ref}},
+						time.Since(stepStart))
+				}
 				adjChunk = selectAdjacentWindowChunk(doc.Chunks, *ch, *win, pending, targetCues, replacements != nil)
 			}
+			// 行窗口可能只触及相邻块的标题；结果和后续翻页会交付整个块。
+			// 窗口与新增整块分别受同一上限约束，不能仅用交叠的几行估计成本。
 			if adjChunk != nil {
 				extraChars = max(extraChars, utf8.RuneCountInString(adjChunk.Text))
 			}
@@ -1870,39 +1872,66 @@ func baselineSectionIndex(in *scheduleInput, topChunk Chunk, targetCues []string
 	return fallback, nil
 }
 
-// 另一设备也可能造成当前故障。只在即将替换时，用本次固定版本回读核对首轮已有依据的正文。
-// Server 的精简视图未必有正文，不能在筛选标题时直接依赖 Item.Text。
-func baselineMentionsSubject(chunks []Chunk, top Chunk, baseline []Item, targetCues []string) bool {
+func readbackSlotLimit(plan QueryPlan, existing int) (detail, next string) {
+	need := 2 // 现象和待补段落
+	if existing >= 0 {
+		need++ // 同时询问原因和措施时，保留首轮已命中的另一段。
+	}
+	if plan.PerFile > 0 && plan.PerFile < need {
+		return fmt.Sprintf("per_file_%d_blocks_same_file_readback", plan.PerFile),
+			fmt.Sprintf("Raise per_file to %d or call files_read on the top hit ref.", need)
+	}
+	if plan.Capacity < need {
+		return "result_capacity_exhausted", "Call files_read on the top hit ref."
+	}
+	return "", ""
+}
+
+// 目标类别和对象都可以在标题或正文中。按首轮排名保留依据，不按文件中的先后顺序选择。
+func baselineSubjectIndex(chunks []Chunk, top Chunk, baseline []Item, targetCues []string) int {
 	_, subject := phenomenonLabels(top)
 	if subject.empty() {
-		return false
+		return -1
 	}
-	hits := make(map[string]bool)
-	for _, it := range baseline[1:] {
+	hits := make(map[string]int)
+	for i, it := range baseline[1:] {
 		if it.External == nil && it.KB == top.KB && it.Path == top.Path && it.Edition == top.Edition {
-			hits[it.ChunkID] = true
+			hits[it.ChunkID] = i + 1
 		}
 	}
+	if len(hits) == 0 {
+		return -1
+	}
+	best := -1
 	for _, c := range chunks {
-		if !hits[c.ID] || len(c.Heading) == 0 || !containsAnyCue(c.Heading[len(c.Heading)-1], targetCues) {
+		idx, hit := hits[c.ID]
+		if !hit || best >= 0 && idx >= best {
 			continue
 		}
 		body := c.Text
 		if chunkHeadingMarker(c) != "" {
 			_, body, _ = strings.Cut(body, "\n")
 		}
+		inHeading := len(c.Heading) > 0 && containsAnyCue(c.Heading[len(c.Heading)-1], targetCues)
+		if !inHeading && !containsAnyCue(body, targetCues) {
+			continue
+		}
+		if subject.matches(siblingLabel(c.Heading)) && !conflictingSectionGroup(top.Heading, c.Heading, subject, conflictingSectionIDs) {
+			best = idx
+			continue
+		}
 		body = strings.ToLower(NormalizeCodeText(body))
 		if len(subject.ids) == 0 && strings.Contains(body, subject.name) {
-			return true
+			best = idx
 		}
 		if len(subject.ids) == 1 {
 			mentioned, _ := sectionIdentifiers(body)
 			if slices.Contains(mentioned.ids, subject.ids[0]) {
-				return true
+				best = idx
 			}
 		}
 	}
-	return false
+	return best
 }
 
 // 先用已加载的块位置排除已有候选。窗口内无新块时无需回读整份原文。
