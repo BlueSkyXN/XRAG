@@ -526,6 +526,33 @@ class FailureAttributionTest(unittest.TestCase):
                                retrieved_paths=['cases/c1.md'])
             self.assertEqual(ok, self.grader.grade(case, claim, [row], self.group_c, self.budget)['passed'])
 
+    def test_absence_requires_the_actual_tool_directory(self):
+        case = CASES_BY_ID['agent-absent-02']
+        fields = [{'field': 'fields.products', 'op': 'eq', 'value': 'VSU'},
+                  {'field': 'fields.year', 'op': 'eq', 'value': 2023}]
+        sub = ae.AgentSubmission(verdict='absent_confirmed')
+        for prefix, ok in [('manual/cases', True), ('manual/cases/', True), ('cases', False),
+                           ('./manual/cases', False), ('manual/cases//', False), ('manual/cases/c1.md', False)]:
+            filters = fields + [{'field': 'path', 'op': 'prefix', 'value': prefix}]
+            rec = _make_record(tool='files_tree', arguments={'kbs': ['demo'], 'filters': filters},
+                               total=_exact_total(0, 'files'))
+            self.assertEqual(ok, self.grader.grade(case, sub, [rec], self.group_c, self.budget)['passed'], prefix)
+            self.assertEqual(prefix == 'cases', ae.Grader().grade(case, sub, [rec], self.group_c, self.budget)['passed'])
+
+    def test_scope_accepts_equivalent_closed_bounds_but_not_partial_ranges(self):
+        case = CASES_BY_ID['agent-absent-02']
+        sub = ae.AgentSubmission(verdict='absent_confirmed')
+        filters = [{'field': 'fields.products', 'op': 'eq', 'value': 'VSU'},
+                   {'field': 'kb', 'op': 'eq', 'value': 'demo'}]
+        for bounds, ok in [([('lte', 2023), ('gte', 2023)], True), ([('gte', 2023)], False),
+                           ([('gt', 2023), ('lte', 2023)], False), ([('gte', 2022), ('lte', 2023)], False)]:
+            fs = filters + [{'field': 'fields.year', 'op': op, 'value': v} for op, v in bounds]
+            rec = _make_record(tool='files_tree', arguments={'kbs': ['demo'], 'filters': fs}, total=_exact_total(0, 'files'))
+            self.assertEqual(ok, self.grader.grade(case, sub, [rec], self.group_c, self.budget)['passed'], bounds)
+        for q, ok in [('保修期 组件B', True), ('保修期 组件X', False)]:
+            rec = _make_record(arguments={'kbs': ['demo'], 'q': q}, total=_exact_total(0, 'chunks'))
+            self.assertEqual(ok, self.grader.grade(CASES_BY_ID['agent-absent-01'], sub, [rec], self.group_c, self.budget)['passed'])
+
     def test_zero_requires_the_correct_query_and_full_ancestry(self):
         case = CASES_BY_ID['agent-count-04']
         claim = ae.AgentSubmission(verdict='answered', answer='0 份文件',

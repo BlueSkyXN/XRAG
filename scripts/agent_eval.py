@@ -39,7 +39,7 @@ import route_eval as reval
 ROOT = SCRIPT_DIR.parent
 AGENT_CASES_PATH = ROOT / 'examples/route-eval/agent_cases.json'
 SKILL_PATH = ROOT / 'skills/xrag-retrieval/SKILL.md'
-HARNESS_REVISION = '2026-12-29.c4.7'
+HARNESS_REVISION = '2026-12-29.c4.8'
 
 FAILURE_CATEGORIES = (
     'not_found',
@@ -2817,7 +2817,8 @@ class Grader:
 
     def _matches_scope(self, trace: list[ToolCallRecord], index: int, scope: dict) -> bool:
         # total.scope 描述本次调用的计算范围。沿实际签发的 handle 追溯，合并所有祖先的限制。
-        fields = {}
+        expected = scope.get('fields', {})
+        conditions: dict[str, set[str]] = {}
         queried = False
         queries = scope.get('queries', [])
         while True:
@@ -2832,8 +2833,9 @@ class Grader:
             if any(args.get(k) for k in ('tag', 'linked_to', 'group_by', 'distinct_by', 'path', 'depth')):
                 return False
             if rec.tool == 'search_keyword':
-                q = ' '.join(str(args.get('q') or '').split()).casefold()
-                if queried or q not in [t.casefold() for t in queries]:
+                # 严格关键词是 AND 查询，空白分隔的完整关键词交换顺序仍是同一条件。
+                q = sorted(str(args.get('q') or '').casefold().split())
+                if queried or not any(q == sorted(t.casefold().split()) for t in queries):
                     return False
                 queried = True
             elif rec.tool == 'files_grep':
@@ -2843,20 +2845,33 @@ class Grader:
             for filt in args.get('filters') or []:
                 key, op, value = filt.get('field') or '', filt.get('op'), filt.get('value')
                 if key == 'path' and op == 'prefix' and scope.get('directory'):
-                    if canonical_path(str(value), self.path_prefix).rstrip('/') != scope['directory']:
+                    # 匹配工具实际使用的路径。PathMatch 只去掉一个尾斜杠，不补库前缀、不去掉 ./。
+                    if not isinstance(value, str) or value.removesuffix('/') != self.path_prefix + scope['directory']:
                         return False
                     continue
-                if not key.startswith('fields.') or op not in ('eq', 'in'):
+                if key == 'kb' and op in ('eq', 'in'):
+                    values = value if isinstance(value, list) else [value]
+                    if not all(isinstance(v, str) for v in values) or set(values) != set(scope['kbs']):
+                        return False
+                    continue
+                name = key.removeprefix('fields.')
+                if not key.startswith('fields.') or name not in expected:
                     return False
-                if isinstance(value, list) and len(value) == 1:
-                    value = value[0]
-                name = key[len('fields.'):]
-                if name in fields and fields[name] != value:
+                if op in ('eq', 'in'):
+                    if isinstance(value, list) and len(value) == 1:
+                        value = value[0]
+                    if value != expected[name]:
+                        return False
+                    conditions.setdefault(name, set()).add('eq')
+                elif op in ('gte', 'lte') and type(value) in (int, float) and value == expected[name]:
+                    # 两个闭区间端点必须同时落在目标值上；单侧限制不能证明等值。
+                    conditions.setdefault(name, set()).add(op)
+                else:
                     return False
-                fields[name] = value
             handle = args.get('within')
             if not handle:
-                return queried == bool(queries) and fields == scope.get('fields', {})
+                return (queried == bool(queries) and conditions.keys() == expected.keys()
+                        and all('eq' in ops or ops == {'gte', 'lte'} for ops in conditions.values()))
             index = next((i for i in range(index - 1, -1, -1)
                           if trace[i].ok and trace[i].tool != 'results_page' and trace[i].handle == handle), -1)
             if index < 0 or trace[index].raw_meta.get('saved_basis') != 'corpus':
