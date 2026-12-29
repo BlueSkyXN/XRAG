@@ -525,6 +525,48 @@ func (s *Store) QueryView(ctx context.Context, kbs []string, refs []core.Ref, wi
 	return s.QueryViewFiltered(ctx, kbs, refs, nil, withWiki)
 }
 
+// ExternalScope 与 QueryView 选取同一批已发布版本。缓存仍需保留版本引用以保护历史，
+// 容量检查和 trace 只需索引中的块数，无需读取 query_document.data。
+func (s *Store) ExternalScope(ctx context.Context, kbs []string) (core.IndexSelection, error) {
+	out := core.IndexSelection{Origin: s.Origin, Unit: "chunks"}
+	st := queryStats(ctx)
+	kbClause, args := buildInClause("f.kb", core.Unique(kbs))
+	err := s.DB.Tx(ctx, false, func(c *db.Conn) error {
+		var err error
+		out.Epoch, err = epoch(c)
+		if err != nil {
+			return err
+		}
+		return c.Each(`SELECT f.kb, f.path, f.active, m.hash,
+			(SELECT COUNT(*) FROM chunk WHERE edition=f.active) AS chunks
+			FROM file f JOIN edition_catalog m ON m.id=f.active
+			JOIN query_document q ON q.id=f.active
+			WHERE f.withdrawn=0 AND `+kbClause+`
+			AND NOT EXISTS(SELECT 1 FROM kb_options o WHERE o.kb=f.kb AND o.deleted=1)
+			ORDER BY f.kb, f.path`, args, func(row db.Row) error {
+			if st != nil {
+				st.CatalogRowsScanned++
+			}
+			out.Total += int(db.Int(row, "chunks"))
+			if err := checkQueryViewSize(len(out.Dependencies)+1, out.Total); err != nil {
+				return err
+			}
+			out.Dependencies = append(out.Dependencies, core.Ref{Origin: s.Origin,
+				KB: db.String(row, "kb"), Path: db.String(row, "path"),
+				Edition: db.String(row, "active"), FileHash: db.String(row, "hash")})
+			return nil
+		})
+	})
+	return out, err
+}
+
+func checkQueryViewSize(files, chunks int) error {
+	if chunks > 200000 || files > 50000 {
+		return core.Err("VIEW_TOO_LARGE", "query metadata exceeds 200000 chunks or 50000 files; select fewer knowledge bases", 422)
+	}
+	return nil
+}
+
 // QueryViewFiltered loads compact query metadata for only the editions matching filters
 // (and optional pinned refs). Single-file, directory-prefix, and fixed-edition filters
 // narrow the SQL read before loading query_document chunk metadata; metadata field filters
@@ -753,8 +795,8 @@ func scanQueryDocs(c *db.Conn, query string, args []any, targets map[string]core
 		chunks += len(d.Chunks)
 		// Explicit capacity, independent of result-window capacity. No partial
 		// metadata View is ever returned as a complete source range.
-		if chunks > 200000 || len(v.Documents) >= 50000 {
-			return core.Err("VIEW_TOO_LARGE", "query metadata exceeds 200000 chunks or 50000 files; select fewer knowledge bases", 422)
+		if err := checkQueryViewSize(len(v.Documents)+1, chunks); err != nil {
+			return err
 		}
 		if st != nil {
 			st.QueryDocsLoaded++
