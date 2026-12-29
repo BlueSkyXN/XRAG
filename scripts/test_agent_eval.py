@@ -335,6 +335,28 @@ class QueryHelpersTest(unittest.TestCase):
         executor.run(payload, sb)
         self.assertEqual('kb_discover', fake.calls[1][0])
 
+    def test_guided_code_lookup_cites_the_definition_instead_of_adjacent_headings(self):
+        path = 'manual/codes.md'
+        line = 'ZX-84 表示温度偏高。'
+        other = '## ZX840\n电源异常，与 ZX84 无关。'
+        fake = FakeMCPClient(responses={
+            'search_keyword': {'items': [{'path': path, 'ref': 'other', 'text': other}]},
+            'files_grep': {'items': [
+                {'path': path, 'ref': 'heading', 'kind': 'match', 'text': '## ZX-84'},
+                {'path': path, 'ref': 'line', 'kind': 'match', 'text': line},
+            ]},
+            'files_read': {'data': {'ref': 'line', 'path': path, 'text': line, 'window': {'text': other + '\n' + line}}},
+        })
+        next(t for t in fake.tools if t['name'] == 'files_grep')['inputSchema']['properties']['grep_unit'] = {'type': 'string'}
+        sb = ae.McpToolSandbox(fake, None, ae.BudgetTracker(ae.BudgetConfig()), mcp_profile='phase_a', authorized_kbs=['demo'])
+        result = ae.DeterministicPolicyExecutor().run({
+            'task': {'question': '旧版固件编号 ZX84 是什么？', 'kbs': ['demo']},
+            'instructions': sb.instructions, 'tools': sb.tool_schemas(), 'guidance': '核对原文',
+        }, sb)
+        self.assertEqual(line, result.answer)
+        self.assertEqual([{'path': path, 'ref': 'line'}], result.citations)
+        self.assertEqual(['line'], [args['ref'] for name, args in fake.calls if name == 'files_read'])
+
     def test_inline_graph_evidence_is_counted_and_read(self):
         source = {'path': 'manual/network.md', 'text': '节点及其出处', 'ref': 'src1'}
         fake = FakeMCPClient(responses={'graph_neighbors': {

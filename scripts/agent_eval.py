@@ -1402,6 +1402,10 @@ def _chunk_belongs_to_other_code(text: str, query_code: str) -> bool:
     return all(hc.replace('-', '').upper() != norm_q for hc in heading_codes)
 
 
+def _heading_only(text: str) -> bool:
+    return bool(re.fullmatch(r'#{1,6}[ \t]+[^\n]+', text.strip()))
+
+
 def _extract_symptom_keywords(question: str) -> str:
     candidates = ['运行记录', '八个小时', '报表', '时间', '时区', '断档', '证书', '默认超时', '保修期', '复发', '整改']
     found = [w for w in candidates if w in question]
@@ -2208,7 +2212,8 @@ class DeterministicPolicyExecutor(AgentExecutor):
         if has_skill_full_read:
             # Group D (Skill): search_keyword + bounded files_grep variant per SKILL.md
             sr = sandbox.call('search_keyword', {'q': code})
-            items = list((sr.get('data') or {}).get('items') or [])
+            items = [it for it in (sr.get('data') or {}).get('items') or []
+                     if not _chunk_belongs_to_other_code(it.get('text') or '', code)]
             if 'files_grep' in tools_by_name and (cues['wants_variants'] or not items):
                 pat = _fullwidth_variant_regex(code)
                 grep_args = {'pattern': pat}
@@ -2216,10 +2221,10 @@ class DeterministicPolicyExecutor(AgentExecutor):
                     grep_args['grep_unit'] = 'lines'
                 gr = sandbox.call('files_grep', grep_args)
                 g_items = (gr.get('data') or {}).get('items') or []
-                seen_paths = {it.get('path') for it in items if it.get('path')}
+                seen_paths = {(it.get('kb'), it.get('path')) for it in items if it.get('path')}
                 for gi in g_items:
                     gp = gi.get('path')
-                    if gp and gp not in seen_paths:
+                    if gp and (gi.get('kb'), gp) not in seen_paths and not _heading_only(gi.get('text') or ''):
                         items.append(gi)
         elif supports_ask_semantic:
             # Groups C, E, F: identical `ask(q=code, semantic=False)` call; ONLY Group F passes real C3 `schedule=True`.
@@ -2250,12 +2255,11 @@ class DeterministicPolicyExecutor(AgentExecutor):
             is_c3_variant = 'c3_code_variant' in (it.get('routes') or [])
             # Explicit files_read when grep match / truncated / Skill verification (C3 chunks already carry full text)
             if ref and (it.get('kind') == 'match' or it.get('content_truncated') or has_skill_full_read):
-                rd = sandbox.call('files_read', {'ref': ref, 'context_lines': 4})
+                rd = sandbox.call('files_read', {'ref': ref})
                 if rd.get('ok'):
                     d = (rd.get('data') or {}).get('data') or {}
-                    win_t = (d.get('window') or {}).get('text') or ''
-                    body_t = d.get('text') or ''
-                    text = win_t if (win_t and len(win_t) >= len(body_t)) else (body_t or text)
+                    # 编号相邻的段落可能描述另一故障，只摘录引用本身能定位的内容。
+                    text = d.get('text') or text
                     path = d.get('path') or path
             if text:
                 sec = text.strip() if (it.get('kind') == 'match' or is_c3_variant) else self._extract_code_section(text, code)
@@ -2317,7 +2321,8 @@ class DeterministicPolicyExecutor(AgentExecutor):
                 # 补回缺少的段落时，保留首轮已返回的同一版本原文。
                 for it in items[1:]:
                     if (it.get('path') == path and it.get('kb') == top.get('kb')
-                            and it.get('edition_id') == top.get('edition_id') and it.get('ref') and it.get('text')):
+                            and it.get('edition_id') == top.get('edition_id') and it.get('ref') and it.get('text')
+                            and not _heading_only(it['text'])):
                         text += '\n' + it['text'].strip()
                         citations.append({'path': path, 'ref': it['ref']})
 
