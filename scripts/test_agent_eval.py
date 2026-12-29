@@ -422,6 +422,52 @@ class FailureAttributionTest(unittest.TestCase):
                                     citations=[{'path': path, 'ref': 'new', 'version_tag': 'historical'}])
         self.assertFalse(self.grader.grade(case, forged, [old_only, current], self.group_c, self.budget)['citation_ok'])
 
+    def test_full_read_supports_precise_line_citations_only_in_the_same_edition(self):
+        case = CASES_BY_ID['agent-rel-03']
+        path = 'manual/graph/topology.md'
+        source = {'kb': 'demo', 'path': path, 'edition_id': 'ed1'}
+        lines = _doc_body('graph/topology.md').splitlines()
+        hits = [{**source, 'kind': 'match', 'ref': f'hop{i}', 'text': line}
+                for i, line in enumerate(row for row in lines if '--' in row)]
+        fake = FakeMCPClient(responses={
+            'files_grep': {'items': hits, 'total': _exact_total(len(hits), 'lines')},
+            'files_read': {'data': {**source, 'ref': 'whole', 'text': '\n'.join(lines), 'freshness': 'current'}},
+        })
+        sb = ae.McpToolSandbox(fake, None, ae.BudgetTracker(ae.BudgetConfig()), mcp_profile='phase_a', authorized_kbs=['demo'])
+        sb.call('files_grep', {'pattern': '使用|依赖', 'grep_unit': 'lines'})
+        sub = ae.AgentSubmission(verdict='answered', answer='通过组件B关联', entities=['组件B'],
+                                 citations=[{'ref': 'hop0'}, {'ref': 'hop2'}])
+
+        def passed():
+            return self.grader.grade(case, sub, sb.trace, self.group_c, self.budget)['passed']
+
+        self.assertFalse(passed())  # 此题要求显式回读。
+        sb.call('files_read', {'path': path})
+        self.assertTrue(passed())
+        first = sb.trace[0].chunk_entries[0]
+        for key, wrong in [('kb', 'other'), ('edition_id', 'ed2'), ('edition_id', None), ('path', 'graph/topology.md')]:
+            first[key] = wrong
+            self.assertFalse(passed(), (key, wrong))
+            first[key] = source[key]
+        sub.citations[0] = {'ref': 'hop1'}  # 同版同文件，但这行说明的是另一个网关。
+        self.assertFalse(passed())
+        sub.citations[0] = {'ref': 'hop0'}
+        sb.trace[1].read_entries[0]['text'] = hits[0]['text']
+        self.assertFalse(passed())  # 第二跳只在检索结果中出现。
+
+    def test_versioned_read_can_back_a_search_ref_with_the_same_edition(self):
+        path = 'manual/manual/config.md'
+        source = {'path': path, 'kb': 'demo', 'edition_id': 'edition', 'text': '默认超时为 60 秒'}
+        search = _make_record(retrieved_paths=[path], chunk_entries=[{**source, 'ref': 'chunk'}])
+        read = _make_record(tool='files_read', retrieved_paths=[path], read_entries=[
+            {**source, 'ref': 'file', 'version_tag': 'current'},
+        ])
+        sub = ae.AgentSubmission(verdict='answered', answer=source['text'], citations=[{'ref': 'chunk'}])
+        for edition, ok in [('edition', True), ('older', False), (None, False)]:
+            search.chunk_entries[0]['edition_id'] = edition
+            result = self.grader.grade(CASES_BY_ID['agent-version-01'], sub, [search, read], self.group_c, self.budget)
+            self.assertEqual(ok, result['passed'])
+
     def test_citations_must_cover_each_required_anchor(self):
         for task, answer, entities in [
             ('agent-code-03', '采集证书已过期，需要重新签发证书', ['E2031']),

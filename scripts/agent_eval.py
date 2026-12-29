@@ -39,7 +39,7 @@ import route_eval as reval
 ROOT = SCRIPT_DIR.parent
 AGENT_CASES_PATH = ROOT / 'examples/route-eval/agent_cases.json'
 SKILL_PATH = ROOT / 'skills/xrag-retrieval/SKILL.md'
-HARNESS_REVISION = '2026-12-29.c4.8'
+HARNESS_REVISION = '2026-12-29.c4.9'
 
 FAILURE_CATEGORIES = (
     'not_found',
@@ -1029,6 +1029,7 @@ class McpToolSandbox(ToolSandbox):
             read_entries.append({
                 'path': path,
                 'kb': source.get('kb'),
+                'edition_id': source.get('edition_id'),
                 'text': text,
                 'window_text': window,
                 'ref': ref_arg,
@@ -1062,6 +1063,7 @@ class McpToolSandbox(ToolSandbox):
                     chunk_entries.append({
                         'path': p or '',
                         'kb': it.get('kb'),
+                        'edition_id': it.get('edition_id'),
                         'text': clipped_t,
                         'kind': it.get('kind') or 'chunk',
                         'unit': (body.get('total') or {}).get('unit'),
@@ -2373,28 +2375,40 @@ def _recurrence_issues(answer: str, expected: dict[str, bool]) -> list[str]:
     return [f'recurrence_mismatch={name}' for name, positive in expected.items() if claims[name] != {positive}]
 
 
+def _source_edition(entry):
+    key = (entry.get('kb'), entry.get('path'), entry.get('edition_id'))
+    return key if all(key) else None
+
+
 def _evidence_sources(ev, reads, chunks, explicit_only):
-    """保留实际包含锚点的原文及其引用。上下文可以辅助判断，但单条引用只定位正文。"""
+    """是否读到了证据和哪些引用能直接定位证据，分别核对。"""
     path, anchor = ev['path'], ev['anchor']
     version = ev.get('version_tag')
     direct = []
-    in_window = False
+    read_editions = set()
+    is_read = False
     for rd in reads:
         if rd['canon_path'] != path or (version and rd.get('version_tag') != version):
             continue
-        if anchor in (rd.get('text') or ''):
+        in_body = anchor in (rd.get('text') or '')
+        if in_body or anchor in (rd.get('window_text') or ''):
+            is_read = True
+            if edition := _source_edition(rd):
+                read_editions.add(edition)
+        if in_body:
             direct.append(rd)
-        if anchor in (rd.get('window_text') or ''):
-            in_window = True
-    if not explicit_only and not version:
-        for ch in chunks:
-            if ch['canon_path'] != path or ch.get('kind') == 'file' or ch.get('content_truncated'):
-                continue
-            if ch.get('kind') == 'match' and ch.get('unit') not in ('lines', 'files'):
-                continue
-            if anchor in (ch.get('text') or ''):
-                direct.append(ch)
-    return direct, in_window
+    for ch in chunks:
+        if ch['canon_path'] != path or ch.get('kind') == 'file' or ch.get('content_truncated'):
+            continue
+        if ch.get('kind') == 'match' and ch.get('unit') not in ('lines', 'files'):
+            continue
+        # 读完同版文件后可以引用命中行。只读同路径的其他版本或无关段落不能替代阅读。
+        if (explicit_only or version) and _source_edition(ch) not in read_editions:
+            continue
+        if anchor in (ch.get('text') or ''):
+            direct.append(ch)
+            is_read = True
+    return is_read, direct
 
 
 class Grader:
@@ -2463,6 +2477,12 @@ class Grader:
                     **ce,
                     'canon_path': canonical_path(ce.get('path') or '', self.path_prefix),
                 })
+        # 检索结果通常没有 freshness。只从实际回读过的同库、同路径、同版本取得。
+        versions = {_source_edition(rd): rd['version_tag'] for rd in explicit_reads
+                    if _source_edition(rd) and rd.get('version_tag')}
+        for entry in chunk_reads:
+            if edition := _source_edition(entry):
+                entry['version_tag'] = versions.get(edition)
         # 有回读时以回读返回的库、路径和版本为准。不解析或跟随提交方自填的引用。
         sources_by_path: dict[str, set[str]] = {}
         for entry in chunk_reads + explicit_reads:
@@ -2525,8 +2545,7 @@ class Grader:
             req_for_j = bool(ev.get('required_for_judgment', True))
 
             is_retrieved = epath in retrieved_paths
-            direct, in_window = _evidence_sources(ev, explicit_reads, chunk_reads, require_explicit_read)
-            is_read = bool(direct) or in_window
+            is_read, direct = _evidence_sources(ev, explicit_reads, chunk_reads, require_explicit_read)
             if is_read and req_for_j and epath in rubric.get('expected_citations', ()):
                 citation_targets.append((len(evidence_status), direct))
 
