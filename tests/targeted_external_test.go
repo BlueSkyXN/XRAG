@@ -260,6 +260,79 @@ func TestTargetedExternalSelectionPageAndRead(t *testing.T) {
 	checkCalls(3, 4, 1)
 }
 
+func TestScheduledAskPerFileAcrossPeers(t *testing.T) {
+	var peers []adapters.ExternalConfig
+	for _, id := range []string{"one", "two", "three", "four"} {
+		up := productSetup(t)
+		pub(t, up.s, "shared.md", "E203 报警 "+id)
+		key, err := up.s.CreateKey(ctx, "peer", "reader", []string{"demo"})
+		must(t, err)
+		t.Setenv("XRAG_TEST_PEER_"+id, key)
+		peers = append(peers, adapters.ExternalConfig{ID: id, URL: up.url, Kbs: []string{"demo"}, Key: "env:XRAG_TEST_PEER_" + id})
+	}
+	for _, tc := range []struct {
+		name, local    string
+		peers, perFile int
+	}{
+		{"two_peers", "local.md", 2, 1},
+		{"default_limit", "local.md", 4, 0},
+		{"local_same_path", "shared.md", 1, 1},
+		{"different_paths", "local.md", 1, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := productSetup(t)
+			doc := pub(t, h.s, tc.local, "# 本地手册\nＥ２０３ 本地定义。")
+			setopts(t, h.s, store.KBSettings{Providers: &adapters.Config{External: peers}})
+			var ids []string
+			for _, peer := range peers[:tc.peers] {
+				ids = append(ids, peer.ID)
+			}
+			q := core.Request{Kbs: []string{"demo"}, Q: "E203", Semantic: boolP(false), External: boolP(true), ExternalProviders: ids, PerFile: tc.perFile}
+			ask := func() core.Response {
+				t.Helper()
+				status, body := h.request(t, "POST", "/v1/ask", q, h.key)
+				if status != http.StatusOK {
+					t.Fatalf("+ask 返回 %d", status)
+				}
+				var r core.Response
+				must(t, json.Unmarshal(body, &r))
+				return r
+			}
+			base := ask()
+			if base.Returned != tc.peers {
+				t.Fatalf("首轮应保留 %d 个来源，实际 %d", tc.peers, base.Returned)
+			}
+			q.Schedule = boolP(true)
+			got := ask()
+			rep, ok := core.ExtractScheduleReport(got.Strategy)
+			if !ok || rep.StopReason != core.ScheduleStopCompleted || rep.FallbackToBaseline || rep.CallsUsed != 1 || rep.AddedCandidates != 1 || got.Returned != tc.peers+1 {
+				t.Fatalf("编号补查未保留本地定义：stop=%s detail=%q added=%d returned=%d", rep.StopReason, rep.StopDetail, rep.AddedCandidates, got.Returned)
+			}
+			for i, id := range ids {
+				it := got.Items[i]
+				if it.External == nil || it.External.Provider != id || it.External.BindingKB != "demo" || it.External.Revision != peers[i].Revision() || it.Path != "shared.md" || it.Text != base.Items[i].Text {
+					t.Fatalf("来源 %s 的首轮命中或绑定发生变化", id)
+				}
+				read := targetedRequest(t, h, h.key, "files/read", map[string]any{"ref": it.Ref}, 200, "")["data"].(map[string]any)
+				if read["text"] != "E203 报警 "+id || read["ref"] != it.Ref {
+					t.Fatalf("未回读到来源 %s 的原文", id)
+				}
+			}
+			local := got.Items[tc.peers]
+			if local.External != nil || local.Path != tc.local || local.Edition != doc.Edition || local.FileHash != doc.FileHash || !strings.Contains(local.Text, "Ｅ２０３ 本地定义") {
+				t.Fatal("补查结果未指向本地定义的原文件版")
+			}
+			read := targetedRequest(t, h, h.key, "files/read", map[string]any{"ref": local.Ref}, 200, "")["data"].(map[string]any)
+			if read["edition_id"] != doc.Edition || read["text"] != local.Text {
+				t.Fatal("本地补查引用未能回读同一段定义")
+			}
+			other, err := h.s.CreateKey(ctx, "other", "reader", []string{"demo"})
+			must(t, err)
+			targetedRequest(t, h, other, "files/read", map[string]any{"ref": got.Items[0].Ref}, 403, "PERMISSION_DENIED")
+		})
+	}
+}
+
 func TestTargetedExternalAcrossMCP(t *testing.T) {
 	h := productSetup(t)
 	peer, graph := newTargetedPeer(t, "peer", ""), newTargetedPeer(t, "graph", "graphrag")

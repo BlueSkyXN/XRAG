@@ -684,7 +684,7 @@ func verifyScheduledItems(candidate []Item, chunks map[string]Chunk, allowedKBs 
 	if len(candidate) > capacity {
 		return fmt.Errorf("candidate count %d exceeds capacity %d", len(candidate), capacity)
 	}
-	per := map[string]int{}
+	per := map[resultFile]int{}
 	seen := map[string]bool{}
 	for _, it := range candidate {
 		key := itemKey(it)
@@ -693,10 +693,10 @@ func verifyScheduledItems(candidate []Item, chunks map[string]Chunk, allowedKBs 
 		}
 		seen[key] = true
 		if perFile > 0 {
-			pfKey := it.KB + ":" + it.Path
+			pfKey := fileForLimit(it)
 			per[pfKey]++
 			if per[pfKey] > perFile {
-				return fmt.Errorf("per_file limit %d exceeded for %s", perFile, pfKey)
+				return fmt.Errorf("per_file limit %d exceeded for %s:%s", perFile, it.KB, it.Path)
 			}
 		}
 		if it.External != nil {
