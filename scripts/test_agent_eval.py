@@ -84,6 +84,8 @@ def _make_record(
     *,
     seq: int = 1,
     tool: str = 'search_keyword',
+    arguments: dict | None = None,
+    handle: str | None = None,
     ok: bool = True,
     retrieved_paths: list[str] | None = None,
     support_refs: list[str] | None = None,
@@ -96,7 +98,7 @@ def _make_record(
     raw_meta: dict | None = None,
 ) -> ae.ToolCallRecord:
     return ae.ToolCallRecord(
-        seq=seq, step=seq, tool=tool, arguments={}, ok=ok, error_code=None if ok else 'ERR',
+        seq=seq, step=seq, tool=tool, arguments=arguments or {}, handle=handle, ok=ok, error_code=None if ok else 'ERR',
         ms=1.0, model_calls=0, embedding_requests=0, rerank_requests=0,
         response_chars=100, read_chars=50, explicit_read_chars=50 if read_entries else 0,
         retrieved_paths=retrieved_paths or [],
@@ -461,21 +463,76 @@ class FailureAttributionTest(unittest.TestCase):
             (_make_record(tool='kb_discover', total=_exact_total(0, 'files')), False),
             (_make_record(ok=False), False),
         ]:
+            record.arguments = {'kbs': ['demo'], 'pattern' if record.tool == 'files_grep' else 'q': '保修期'}
             result = self.grader.grade(case, confirmed, [record], self.group_c, self.budget)
             self.assertEqual(ok, result['passed'], (record.tool, record.total))
         self.assertFalse(self.grader.grade(case, uncertain, [_make_record(ok=False)], self.group_c, self.budget)['passed'])
         self.assertTrue(self.grader.grade(case, uncertain, [_make_record(tool='ask')], self.group_c, self.budget)['passed'])
 
-    def test_file_listing_alone_does_not_prove_a_filtered_count(self):
+    def test_file_listing_requires_complete_fields_even_on_excluded_files(self):
         group = ae.CONTROL_GROUPS['A']
-        listing = _make_record(tool='fs_list', retrieved_paths=['a.md', 'b.md'], total=_exact_total(2, 'files'))
-        reads = [_make_record(tool='fs_read', retrieved_paths=[path]) for path in listing.retrieved_paths]
-        expected = {'value': 1, 'unit': 'files'}
-        self.assertFalse(self.grader._trace_supports_count([listing], group, expected))
-        self.assertFalse(self.grader._trace_supports_count([listing, reads[0]], group, expected))
-        self.assertTrue(self.grader._trace_supports_count([listing, *reads], group, expected))
-        reads[1].coverage['display_truncated'] = True
-        self.assertFalse(self.grader._trace_supports_count([listing, *reads], group, expected))
+        sb = ae.FsRgSandbox(reval.DOCS, ae.BudgetTracker(ae.BudgetConfig()), prefer_rg=False)
+        case = CASES_BY_ID['agent-count-03']
+        claim = ae.AgentSubmission(verdict='answered', answer='3 份文件', citations=[{'path': 'cases/c1.md'}],
+                                   count_claim={'value': 3, 'unit': 'files', 'scope': 'corpus', 'complete': True, 'exact': True})
+
+        def verified():
+            return self.grader.grade(case, claim, sb.trace, group, self.budget)['passed']
+
+        files = sb.call('fs_list', {'prefix': 'cases'})['data']['files']
+        self.assertFalse(verified())
+        for path in files:
+            sb.call('fs_read', {'path': path, 'line_start': 1, 'line_end': 1})
+        self.assertFalse(verified())
+        sb = ae.FsRgSandbox(reval.DOCS, ae.BudgetTracker(ae.BudgetConfig()), prefer_rg=False)
+        files = sb.call('fs_list', {'prefix': 'cases'})['data']['files']
+        for path in files:
+            self.assertFalse(verified())
+            sb.call('fs_read', {'path': path, 'line_start': 1, 'line_end': 6})
+        self.assertTrue(verified())
+        sb.trace[-1].coverage['display_truncated'] = True
+        self.assertFalse(verified())
+
+    def test_equal_totals_need_the_requested_field_even_on_first_page(self):
+        case = CASES_BY_ID['agent-count-03']
+        claim = ae.AgentSubmission(verdict='answered', answer='3 份文件', citations=[{'path': 'cases/c1.md'}],
+                                   count_claim={'value': 3, 'unit': 'files', 'scope': 'corpus', 'complete': True, 'exact': True})
+        for field, op, value, ok in [('year', 'eq', 2025, False), ('products', 'eq', 'VSU', True),
+                                     ('products', 'in', ['VSU'], True), ('products', 'in', ['VSU', 'ABC'], False)]:
+            row = _make_record(tool='files_tree', total=_exact_total(3, 'files'), next_cursor='more',
+                               arguments={'kbs': ['demo'], 'filters': [{'field': 'fields.' + field, 'op': op, 'value': value}]},
+                               retrieved_paths=['cases/c1.md'])
+            self.assertEqual(ok, self.grader.grade(case, claim, [row], self.group_c, self.budget)['passed'])
+
+    def test_zero_requires_the_correct_query_and_full_ancestry(self):
+        case = CASES_BY_ID['agent-count-04']
+        claim = ae.AgentSubmission(verdict='answered', answer='0 份文件',
+                                   count_claim={'value': 0, 'unit': 'files', 'scope': 'corpus', 'complete': True, 'exact': True})
+        args = {'q': 'QX-0000', 'kbs': ['demo']}
+        restricted = {'filters': [{'field': 'path', 'op': 'eq', 'value': 'cases/c1.md'}]}
+        for changes, ok in [({}, True), ({'q': 'other'}, False), ({'kbs': ['other']}, False),
+                            (restricted, False), ({'within': 'missing'}, False)]:
+            row = _make_record(arguments={**args, **changes}, total=_exact_total(0, 'chunks'))
+            self.assertEqual(ok, self.grader.grade(case, claim, [row], self.group_c, self.budget)['passed'])
+        root = _make_record(tool='files_tree', arguments={'kbs': ['demo']}, total=_exact_total(16, 'files'),
+                            handle='root', raw_meta={'saved_basis': 'corpus'})
+        child = _make_record(tool='files_tree', arguments={'kbs': ['demo'], 'within': 'root'},
+                             total=root.total, handle='child', raw_meta={'saved_basis': 'corpus'})
+        zero = _make_record(arguments={**args, 'within': 'child'}, total=_exact_total(0, 'chunks'))
+        for changes, basis, ok in [({}, 'corpus', True), (restricted, 'corpus', False), ({}, 'candidate', False)]:
+            root.arguments = {'kbs': ['demo'], **changes}
+            root.raw_meta['saved_basis'] = basis
+            self.assertEqual(ok, self.grader.grade(case, claim, [root, child, zero], self.group_c, self.budget)['passed'])
+        uncertain = ae.AgentSubmission(verdict='absent_confirmed')
+        self.assertFalse(self.grader.grade(CASES_BY_ID['agent-absent-01'], uncertain, [zero], self.group_c, self.budget)['passed'])
+
+    def test_rg_zero_needs_both_the_term_and_the_directory(self):
+        for pattern, path, ok in [('保修期', '', True), ('保修期', 'cases', False), ('QX-0000', '', False)]:
+            sb = ae.FsRgSandbox(reval.DOCS, ae.BudgetTracker(ae.BudgetConfig()), prefer_rg=False)
+            sb.call('fs_rg', {'pattern': pattern, 'path': path, 'fixed_strings': True})
+            result = self.grader.grade(CASES_BY_ID['agent-absent-01'], ae.AgentSubmission(verdict='absent_confirmed'),
+                                       sb.trace, ae.CONTROL_GROUPS['A'], self.budget)
+            self.assertEqual(ok, result['passed'])
 
     def test_file_grouping_supports_exact_count_but_not_incomplete_enumeration(self):
         expected = {'value': 3, 'unit': 'files'}
@@ -648,7 +705,8 @@ class FailureAttributionTest(unittest.TestCase):
     def test_count_error_unit_zero_scope_and_truncation(self):
         # 1. Wrong unit on zero value (0 chunks != 0 files) -> count_error!
         c4 = CASES_BY_ID['agent-count-04']
-        trace_zero_chunks = [_make_record(seq=1, tool='search_keyword', total=_exact_total(0, 'chunks'))]
+        trace_zero_chunks = [_make_record(seq=1, tool='search_keyword', arguments={'kbs': ['demo'], 'q': 'QX-0000'},
+                                          total=_exact_total(0, 'chunks'))]
         sub_wrong_unit = ae.AgentSubmission(
             verdict='answered',
             answer='0 chunks',
@@ -694,7 +752,9 @@ class FailureAttributionTest(unittest.TestCase):
         trace_paged = [
             _make_record(
                 seq=1, tool='files_tree',
-                retrieved_paths=['manual/cases/c3.md', 'manual/cases/c4.md'],
+                arguments={'kbs': ['demo'], 'filters': [{'field': 'fields.year', 'op': 'eq', 'value': 2025},
+                                                       {'field': 'fields.status', 'op': 'eq', 'value': 'open'}]},
+                retrieved_paths=['manual/cases/c3.md'], raw_meta={'result_id': 'list'},
                 total=_exact_total(2, 'files'),
                 next_cursor='page2_cursor',
                 coverage={'display_truncated': True, 'execution_partial': False, 'scope_basis': 'corpus'},
@@ -716,6 +776,15 @@ class FailureAttributionTest(unittest.TestCase):
         r_paged = self.grader.grade(cond, sub_paged, trace_paged, self.group_c, self.budget)
         self.assertFalse(r_paged['passed'])
         self.assertEqual(['count_error'], r_paged['failure_attributions'])
+        trace_paged.append(_make_record(arguments={'kbs': ['demo'], 'q': 'QX-0000'}, total=_exact_total(0, 'files')))
+        sub_paged.completeness_claim = None
+        self.assertFalse(self.grader.grade(cond, sub_paged, trace_paged, self.group_c, self.budget)['passed'])
+        page = _make_record(tool='results_page', total=_exact_total(2, 'files'), retrieved_paths=['manual/cases/c4.md'],
+                            arguments={'cursor': 'page2_cursor', 'result_id': 'list'}, raw_meta={'result_id': 'list'})
+        for cursor, result_id, ok in [('wrong', 'list', False), ('page2_cursor', 'other', False), ('page2_cursor', 'list', True)]:
+            page.arguments.update(cursor=cursor, result_id=result_id)
+            page.raw_meta['result_id'] = result_id
+            self.assertEqual(ok, self.grader.grade(cond, sub_paged, [*trace_paged, page], self.group_c, self.budget)['passed'])
 
     def test_multi_attribution_and_version_capability_boundary(self):
         # Multi-attribution: read evidence -> wrong judgment + wrong citation

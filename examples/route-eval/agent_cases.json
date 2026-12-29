@@ -1,6 +1,6 @@
 {
   "name": "XRAG 独立 Agent 对照题集 (C4 / R13 / T13)",
-  "revision": "2026-12-29.c4.3",
+  "revision": "2026-12-29.c4.4",
   "corpus_spec": {
     "docs_dir": "examples/route-eval/docs",
     "other_dir": "examples/route-eval/other",
@@ -361,6 +361,7 @@
       "rubric": {
         "category": "condition_negation",
         "leakage_group": "cases-open-2025",
+        "search_scope": {"directory": "cases", "fields": {"year": 2025, "status": "open"}},
         "eval_split": "diagnostic",
         "expected_verdict": "answered",
         "require_explicit_read": true,
@@ -527,6 +528,7 @@
       "rubric": {
         "category": "count",
         "leakage_group": "stats-ctr77",
+        "search_scope": {"directory": "stats", "queries": ["CTR-77"]},
         "eval_split": "holdout",
         "expected_verdict": "answered",
         "require_explicit_read": false,
@@ -582,6 +584,7 @@
       "rubric": {
         "category": "count",
         "leakage_group": "stats-ctr77",
+        "search_scope": {"directory": "stats", "queries": ["CTR-77"]},
         "eval_split": "holdout",
         "expected_verdict": "answered",
         "require_explicit_read": false,
@@ -626,6 +629,7 @@
       "rubric": {
         "category": "count",
         "leakage_group": "stats-vsu-cases",
+        "search_scope": {"directory": "cases", "fields": {"products": "VSU"}},
         "eval_split": "diagnostic",
         "expected_verdict": "answered",
         "require_explicit_read": false,
@@ -676,6 +680,7 @@
       "rubric": {
         "category": "count",
         "leakage_group": "stats-zero-qx",
+        "search_scope": {"queries": ["QX-0000"]},
         "eval_split": "holdout",
         "expected_verdict": "answered",
         "require_explicit_read": false,
@@ -711,6 +716,7 @@
       "rubric": {
         "category": "absent",
         "leakage_group": "absent-warranty",
+        "search_scope": {"queries": ["保修期", "组件B 保修期"]},
         "eval_split": "holdout",
         "expected_verdict": "absent_confirmed",
         "acceptable_verdicts": ["absent_confirmed", "absent_insufficient_evidence"],
@@ -740,6 +746,7 @@
       "rubric": {
         "category": "absent",
         "leakage_group": "absent-vsu-2023",
+        "search_scope": {"directory": "cases", "fields": {"products": "VSU", "year": 2023}},
         "eval_split": "holdout",
         "expected_verdict": "absent_confirmed",
         "acceptable_verdicts": ["absent_confirmed", "absent_insufficient_evidence"],

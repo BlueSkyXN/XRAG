@@ -39,7 +39,7 @@ import route_eval as reval
 ROOT = SCRIPT_DIR.parent
 AGENT_CASES_PATH = ROOT / 'examples/route-eval/agent_cases.json'
 SKILL_PATH = ROOT / 'skills/xrag-retrieval/SKILL.md'
-HARNESS_REVISION = '2026-12-29.c4.6'
+HARNESS_REVISION = '2026-12-29.c4.7'
 
 FAILURE_CATEGORIES = (
     'not_found',
@@ -73,6 +73,7 @@ FORBIDDEN_EXECUTOR_KEYS = frozenset({
     'allowed_extra_citations',
     'require_all_citations',
     'expected_count',
+    'search_scope',
     'expected_entities',
     'excluded_entities',
     'required_evidence',
@@ -788,6 +789,9 @@ class FsRgSandbox(ToolSandbox):
 
         rem = self.budget.remaining_read_chars()
         text, clipped = _clip_text_to_budget(sliced, rem)
+        # 指定的行或字符范围本身也可能只覆盖半个文头，预算未截断并不能证明读全了字段。
+        header = re.match(r'\A---\n.*?\n---(?:\n|\Z)', full_text, re.S)
+        fields_complete = text.startswith(header[0].rstrip('\n')) if header else text == full_text
         canon = target.relative_to(self._root).as_posix()
         body = {'path': canon, 'text': text, 'truncated': clipped, 'version_tag': 'current'}
         raw = json.dumps(body, ensure_ascii=False)
@@ -803,6 +807,7 @@ class FsRgSandbox(ToolSandbox):
             response_chars=len(raw), read_chars=len(text), explicit_read_chars=len(text),
             retrieved_paths=[canon],
             read_entries=[{'path': canon, 'text': text, 'window_text': '', 'ref': None, 'version_tag': 'current'}],
+            raw_meta={'fields_complete': fields_complete},
             coverage={'display_truncated': clipped, 'execution_partial': False, 'scope_basis': 'corpus'},
         ))
         return {'ok': True, 'data': body}
@@ -1068,6 +1073,10 @@ class McpToolSandbox(ToolSandbox):
             retrieved_paths = seen_paths
 
         raw_meta: dict[str, Any] = {}
+        if body.get('result_id'):
+            raw_meta['result_id'] = body['result_id']
+        if body.get('saved_scope'):
+            raw_meta['saved_basis'] = body['saved_scope'].get('basis')
         if 'reads' in batch:
             raw_meta['source_reads'] = sum(1 for entry in batch['reads'] if entry.get('status') != 'budget_exhausted')
         sched_meta = ((body.get('strategy') or {}).get('schedule')) if isinstance(body.get('strategy'), dict) else None
@@ -2414,6 +2423,9 @@ class Grader:
         rubric = raw_case['rubric']
         task_id = raw_case['public']['id']
         category = rubric['category']
+        scope = rubric.get('search_scope')
+        if scope:
+            scope = {**scope, 'kbs': raw_case['public']['kbs']}
         expected_verdict = rubric['expected_verdict']
         acceptable_verdicts = set(rubric.get('acceptable_verdicts') or [expected_verdict])
 
@@ -2537,7 +2549,7 @@ class Grader:
         if submission.verdict not in acceptable_verdicts:
             judgment_issues.append(f'verdict={submission.verdict} not in {sorted(acceptable_verdicts)}')
         if category == 'absent':
-            if submission.verdict == 'absent_confirmed' and not self._trace_supports_count(trace, group, {'value': 0, 'unit': 'files'}):
+            if submission.verdict == 'absent_confirmed' and not self._trace_supports_count(trace, group, {'value': 0, 'unit': 'files'}, scope):
                 judgment_issues.append('absence_not_verified_by_complete_search')
             if submission.verdict == 'absent_insufficient_evidence' and not any(rec.ok and rec.tool != 'kb_discover' for rec in trace):
                 judgment_issues.append('no_successful_retrieval')
@@ -2677,12 +2689,11 @@ class Grader:
                     count_issues.append('not_complete')
                 # Verify trace actually supports exact complete count when required
                 if expected_count.get('require_exact') or expected_count.get('require_complete'):
-                    if not self._trace_supports_count(trace, group, expected_count):
+                    if not self._trace_supports_count(trace, group, expected_count, scope):
                         count_issues.append('unverified_by_strict_trace')
             count_ok = len(count_issues) == 0
-        elif submission.completeness_claim is True:
-            # Non-count set enumeration claiming completeness: check trace had no next_cursor/truncation/candidate-only!
-            if not self._trace_supports_complete_set(trace, group):
+        elif submission.completeness_claim is True or (scope and rubric.get('require_all_citations')):
+            if not self._trace_supports_complete_set(trace, group, scope, expected_cits):
                 count_issues.append('false_completeness_claim_on_truncated_or_candidate_trace')
                 count_ok = False
 
@@ -2782,41 +2793,124 @@ class Grader:
             'cost': budget_snapshot,
         }
 
-    def _trace_supports_count(self, trace: list[ToolCallRecord], group: ControlGroupSpec, expected_count: dict[str, Any]) -> bool:
+    @staticmethod
+    def _matches_pattern(args: dict, queries: list[str]) -> bool:
+        # 只识别可核实的字面检索和词边界，不把任意正则的零命中当成缺失证明。
+        pattern = args.get('pattern')
+        for term in queries:
+            if ' ' in term:
+                continue  # 多词关键词检索不要求两个词在同一行相邻出现。
+            if pattern == term and (args.get('fixed_strings') or re.fullmatch(r'[\w-]+', term)):
+                return True
+            if args.get('fixed_strings'):
+                continue
+            if pattern == re.escape(term):
+                return True
+            if re.fullmatch(r'[a-zA-Z0-9_-]+', term) and pattern in (rf'\b{term}\b', rf'\b{re.escape(term)}\b'):
+                return True
+        return False
+
+    def _matches_scope(self, trace: list[ToolCallRecord], index: int, scope: dict) -> bool:
+        # total.scope 描述本次调用的计算范围。沿实际签发的 handle 追溯，合并所有祖先的限制。
+        fields = {}
+        queried = False
+        queries = scope.get('queries', [])
+        while True:
+            rec = trace[index]
+            args = rec.arguments
+            if rec.tool not in ('search_keyword', 'files_tree', 'files_grep') or not rec.ok:
+                return False
+            if not reval.exact_total_for_scope(rec.total or {}, rec.coverage or {}):
+                return False
+            if set(args.get('kbs') or []) != set(scope['kbs']):
+                return False
+            if any(args.get(k) for k in ('tag', 'linked_to', 'group_by', 'distinct_by', 'path', 'depth')):
+                return False
+            if rec.tool == 'search_keyword':
+                q = ' '.join(str(args.get('q') or '').split()).casefold()
+                if queried or q not in [t.casefold() for t in queries]:
+                    return False
+                queried = True
+            elif rec.tool == 'files_grep':
+                if queried or not self._matches_pattern(args, queries):
+                    return False
+                queried = True
+            for filt in args.get('filters') or []:
+                key, op, value = filt.get('field') or '', filt.get('op'), filt.get('value')
+                if key == 'path' and op == 'prefix' and scope.get('directory'):
+                    if canonical_path(str(value), self.path_prefix).rstrip('/') != scope['directory']:
+                        return False
+                    continue
+                if not key.startswith('fields.') or op not in ('eq', 'in'):
+                    return False
+                if isinstance(value, list) and len(value) == 1:
+                    value = value[0]
+                name = key[len('fields.'):]
+                if name in fields and fields[name] != value:
+                    return False
+                fields[name] = value
+            handle = args.get('within')
+            if not handle:
+                return queried == bool(queries) and fields == scope.get('fields', {})
+            index = next((i for i in range(index - 1, -1, -1)
+                          if trace[i].ok and trace[i].tool != 'results_page' and trace[i].handle == handle), -1)
+            if index < 0 or trace[index].raw_meta.get('saved_basis') != 'corpus':
+                return False
+
+    def _fs_members(self, trace: list[ToolCallRecord], scope: dict) -> set[str] | None:
+        directory = scope.get('directory')
+        fields = scope.get('fields')
+        metadata = {}
+
+        def matches(record):
+            for key, value in fields.items():
+                actual = record.get(key)
+                if value not in (actual if isinstance(actual, list) else [actual]):
+                    return False
+            return True
+
+        for rec in trace:
+            if not rec.ok or (rec.coverage or {}).get('display_truncated') or (rec.coverage or {}).get('execution_partial'):
+                continue
+            if rec.tool == 'fs_read' and rec.raw_meta.get('fields_complete'):
+                for entry in rec.read_entries:
+                    metadata[entry['path']] = _parse_front_matter(entry['text'])[0]
+        for rec in trace:
+            if not rec.ok or not reval.exact_total_for_scope(rec.total or {}, rec.coverage or {}):
+                continue
+            if (rec.coverage or {}).get('display_truncated'):
+                continue
+            prefix = rec.arguments.get('prefix' if rec.tool == 'fs_list' else 'path')
+            if str(Path(prefix or '.')) not in ('.', directory):
+                continue
+            paths = set(rec.retrieved_paths)
+            if rec.tool == 'fs_rg' and self._matches_pattern(rec.arguments, scope.get('queries', [])):
+                if len(paths) == rec.raw_meta.get('matched_files_count'):
+                    return paths
+            if rec.tool != 'fs_list' or not fields or rec.total['unit'] != 'files' or len(paths) != rec.total['value']:
+                continue
+            paths = {p for p in paths if not directory or p.startswith(directory + '/')}
+            if paths and paths <= metadata.keys():
+                # 逐份重算筛选结果，未命中的文件也必须交付完整字段。
+                return {p for p in paths if matches(metadata[p])}
+        return None
+
+    def _trace_supports_count(self, trace: list[ToolCallRecord], group: ControlGroupSpec,
+                              expected_count: dict[str, Any], scope: dict | None = None) -> bool:
         want_val = expected_count['value']
         want_unit = expected_count['unit']
         want_scope = expected_count.get('scope', 'corpus')
         if group.surface_kind == 'fs_rg':
-            fully_read = {
-                path for rec in trace if rec.ok and rec.tool == 'fs_read'
-                and not (rec.coverage or {}).get('display_truncated')
-                and not (rec.coverage or {}).get('execution_partial')
-                for path in rec.retrieved_paths
-            }
-            for rec in trace:
-                if not rec.ok or want_unit != 'files':
-                    continue
-                cov = rec.coverage or {}
-                total = rec.total or {}
-                if cov.get('display_truncated') or not reval.exact_total_for_scope(total, cov, want_scope):
-                    continue
-                if rec.tool == 'fs_rg' and rec.raw_meta.get('matched_files_count') == want_val:
-                    return True
-                if rec.tool == 'fs_list' and total.get('unit') == 'files':
-                    # 从目录清单推导筛选数，必须逐份读完才能排除未入选的文件。
-                    listed = set(rec.retrieved_paths)
-                    if len(listed) != total['value'] or want_val > len(listed):
-                        continue
-                    if want_val == len(listed) or listed <= fully_read:
-                        return True
-            return False
+            members = self._fs_members(trace, scope or {})
+            return want_scope == 'corpus' and want_unit == 'files' and members is not None and len(members) == want_val
 
-        for rec in trace:
-            if not rec.ok or rec.tool not in ('search_keyword', 'files_tree', 'files_grep', 'results_page'):
+        for index, rec in enumerate(trace):
+            if not rec.ok or rec.tool not in ('search_keyword', 'files_tree', 'files_grep'):
                 continue
             tot = rec.total or {}
-            cov = rec.coverage or {}
-            if not reval.exact_total_for_scope(tot, cov, want_scope):
+            if not reval.exact_total_for_scope(tot, rec.coverage or {}, want_scope):
+                continue
+            if scope and not self._matches_scope(trace, index, scope):
                 continue
             if tot.get('unit') == want_unit and tot.get('value') == want_val:
                 return True
@@ -2825,21 +2919,37 @@ class Grader:
                 return True
         return False
 
-    def _trace_supports_complete_set(self, trace: list[ToolCallRecord], group: ControlGroupSpec) -> bool:
+    def _trace_supports_complete_set(self, trace: list[ToolCallRecord], group: ControlGroupSpec,
+                                     scope: dict | None = None, expected: set[str] | None = None) -> bool:
         if group.surface_kind == 'fs_rg':
-            return any(rec.ok and rec.tool in ('fs_list', 'fs_rg') and not (rec.coverage or {}).get('display_truncated') for rec in trace)
-        for rec in trace:
-            if not rec.ok:
+            members = self._fs_members(trace, scope or {})
+            return members is not None and (expected is None or members == expected)
+        for index, rec in enumerate(trace):
+            if not rec.ok or rec.tool not in ('files_tree', 'search_keyword', 'files_grep'):
                 continue
-            if rec.tool not in ('files_tree', 'search_keyword', 'files_grep'):
+            if scope and not self._matches_scope(trace, index, scope):
                 continue
-            tot = rec.total or {}
-            cov = rec.coverage or {}
-            if rec.next_cursor or cov.get('display_truncated') or cov.get('execution_partial'):
+            # 只能用同一次检索返回的游标逐页补齐，其他查询没有下一页不能替它证明完整。
+            page = rec
+            paths = set(rec.retrieved_paths)
+            for nxt in trace[index + 1:]:
+                if not page.next_cursor or page.cache_complete is False:
+                    break
+                if not nxt.ok or nxt.tool != 'results_page' or nxt.arguments.get('cursor') != page.next_cursor:
+                    continue
+                if not rec.raw_meta.get('result_id') or nxt.raw_meta.get('result_id') != rec.raw_meta['result_id']:
+                    continue
+                if nxt.arguments.get('result_id') and nxt.arguments['result_id'] != rec.raw_meta['result_id']:
+                    continue
+                if nxt.total != rec.total or not reval.exact_total_for_scope(nxt.total or {}, nxt.coverage or {}):
+                    continue
+                paths.update(nxt.retrieved_paths)
+                page = nxt
+            if page.next_cursor or page.cache_complete is False or (page.coverage or {}).get('display_truncated'):
                 continue
-            if rec.cache_complete is False:
+            if expected is not None and {canonical_path(p, self.path_prefix) for p in paths} != expected:
                 continue
-            if reval.exact_total_for_scope(tot, cov):
+            if reval.exact_total_for_scope(rec.total or {}, rec.coverage or {}):
                 return True
         return False
 
