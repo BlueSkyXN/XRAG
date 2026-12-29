@@ -25,6 +25,8 @@ DuckDB 提供 [SQLite](https://duckdb.org/docs/2.0/core_extensions/sqlite)、[Po
 - [pgvector](PGVECTOR.md) 用于 Server 的精确向量查询。先预览并同步指定库已发布的向量，再通过本地 libpq service 查询。镜像缺少候选时，对相应模型分组在 SQLite 重算。不会自动扫描其他业务表。
 - [Neo4j](CONNECTIONS.md#qdrant-与-neo4j) 保存显式关系及出处，适合查“设备通过哪个组件记录日志”。要问“这些项目反复出现什么故障”，可以另接 GraphRAG 的社区报告和 Global Search。
 
+考虑用 Redis 共享缓存或传递更新通知时，先[检查重复查询和任务等待](OPERATIONS.md#检查重复查询和任务等待)，查看重复检索次数和排队时长。当前无需运行 Redis。
+
 ## 发现和选择外部服务
 
 示例中的 `team` 是 [Server 连接](../README.md#第一次查询)。先确认自己有权把问题发到目标服务。Server 用管理员配置的上游身份执行请求，配置时要核对两个系统的可见范围。没有本地文件的库也能作为外部查询入口。
