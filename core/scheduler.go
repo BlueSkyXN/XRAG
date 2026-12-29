@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 )
 
@@ -551,6 +552,11 @@ var (
 		"处理", "措施", "解决", "修复", "处置", "整改", "resolution", "remediation", "fix", "mitigation",
 	}
 	causeOrActionCues = append(append([]string{}, causeSectionCues...), actionSectionCues...)
+	sectionCues       = slices.Concat(phenomenonCues, causeOrActionCues)
+	sectionOrdinal    = regexp.MustCompile(`^(?:第[\p{N}〇零一二三四五六七八九十百千]+[章节][.、:：]?|\p{N}+(?:\.\p{N}+)*[.、\p{Pe}\s]+|\p{Ps}(?:\p{N}+|\p{Han})\p{Pe}|\p{Han}、)\s*`)
+	sectionIDPrefix   = regexp.MustCompile(`\p{L}+$`)
+	sectionIDSuffix   = regexp.MustCompile(`^[\p{P}\s]*(\p{L}+)`)
+	sectionLetterID   = regexp.MustCompile(`^(?:[a-z]+[-_.])?[a-z]$`)
 )
 
 // 同时询问原因和措施时，必须分别核对两类依据。已找到其中一类只能消除对应的补读需求。
@@ -1057,17 +1063,20 @@ func (e *Engine) runBoundedSchedule(ctx context.Context, in scheduleInput) ([]It
 			report.FollowUpAction = ScheduleActionContextReadback
 			report.Trigger = "causal_query_on_phenomenon_hit"
 
-			// 行窗口限制补读，不限制对同一文件版已有证据的保护。
-			var targetCues []string
+			// 行窗口只限制补读，同一案例在窗口外已命中的依据也要保留。
+			var missing [][]string
+			var replacements map[string]bool
 			existing := -1
 			for _, cues := range targets {
-				if idx := baselineSectionIndex(baseline, topChunk, in.Chunks, cues); idx >= 0 {
+				idx, matches := baselineSectionIndex(&in, topChunk, cues, budget.ContextLines, len(targets) == 1)
+				if idx >= 0 {
 					existing = idx
 				} else {
-					targetCues = append(targetCues, cues...)
+					replacements = matches
+					missing = append(missing, cues)
 				}
 			}
-			if len(targetCues) == 0 {
+			if len(missing) == 0 {
 				return finish(
 					baseline,
 					ScheduleStopNotTriggered,
@@ -1141,23 +1150,8 @@ func (e *Engine) runBoundedSchedule(ctx context.Context, in scheduleInput) ([]It
 			}
 
 			// Budget guard BEFORE calling e.Repo.Read.
-			need := 2 // 现象和待补段落
-			if existing >= 0 {
-				need++ // 同时询问原因和措施时，保留首轮已命中的另一段。
-			}
-			if in.Plan.PerFile > 0 && in.Plan.PerFile < need {
-				return finish(
-					baseline,
-					ScheduleStopBudgetExhausted,
-					fmt.Sprintf("per_file_%d_blocks_same_file_readback", in.Plan.PerFile),
-					fmt.Sprintf("Raise per_file to %d or call files_read on the top hit ref.", need),
-					true,
-					ScheduleStep{Step: 1, Action: ScheduleActionContextReadback, Decision: "stopped", Trigger: report.Trigger, BaselineHits: len(baseline)},
-					time.Since(stepStart),
-				)
-			}
-			if in.Plan.Capacity < need {
-				return finish(baseline, ScheduleStopBudgetExhausted, "result_capacity_exhausted", "Call files_read on the top hit ref.", true,
+			if detail, next := readbackSlotLimit(in.Plan, existing); detail != "" {
+				return finish(baseline, ScheduleStopBudgetExhausted, detail, next, true,
 					ScheduleStep{Step: 1, Action: ScheduleActionContextReadback, Decision: "stopped", Trigger: report.Trigger, BaselineHits: len(baseline)}, time.Since(stepStart))
 			}
 			if detail, next := budget.exhausted(); detail != "" {
@@ -1178,7 +1172,11 @@ func (e *Engine) runBoundedSchedule(ctx context.Context, in scheduleInput) ([]It
 				)
 			}
 
-			pending := pendingNeighbors(in.View, topChunk, in.Chunks, baseline, budget.ContextLines)
+			targetCues := slices.Concat(missing...)
+			pending := replacements
+			if pending == nil {
+				pending = pendingNeighbors(in.View, topChunk, in.Chunks, baseline, budget.ContextLines, targetCues)
+			}
 			if len(pending) == 0 {
 				return finish(baseline, ScheduleStopNoNewEvidence, "no_new_adjacent_chunk_in_window", "", true,
 					ScheduleStep{Step: 1, Action: ScheduleActionContextReadback, Decision: "skipped", Trigger: report.Trigger, BaselineHits: len(baseline)}, time.Since(stepStart))
@@ -1236,9 +1234,28 @@ func (e *Engine) runBoundedSchedule(ctx context.Context, in scheduleInput) ([]It
 					time.Since(stepStart),
 				)
 			}
+			// 精简视图可能没有正文。用这次同版回读逐类核对首轮，只给仍缺失的类别留补查名额。
+			if len(baseline) > 1 {
+				targetCues = targetCues[:0]
+				for _, cues := range missing {
+					if idx := baselineSubjectIndex(doc.Chunks, *ch, baseline, cues); idx >= 0 {
+						existing = idx
+					} else {
+						targetCues = append(targetCues, cues...)
+					}
+				}
+			}
+			var adjChunk *Chunk
+			if len(targetCues) > 0 {
+				if detail, next := readbackSlotLimit(in.Plan, existing); detail != "" {
+					return finish(baseline, ScheduleStopBudgetExhausted, detail, next, true,
+						ScheduleStep{Step: 1, Action: ScheduleActionContextReadback, Decision: "stopped", Trigger: report.Trigger, Signature: sig, CallsUsed: report.CallsUsed, BaselineHits: len(baseline), TargetRefs: []string{topHit.Ref}},
+						time.Since(stepStart))
+				}
+				adjChunk = selectAdjacentWindowChunk(doc.Chunks, *ch, *win, pending, targetCues, replacements != nil)
+			}
 			// 行窗口可能只触及相邻块的标题；结果和后续翻页会交付整个块。
 			// 窗口与新增整块分别受同一上限约束，不能仅用交叠的几行估计成本。
-			adjChunk := selectAdjacentWindowChunk(doc.Chunks, *ch, *win, pending, targetCues)
 			if adjChunk != nil {
 				extraChars = max(extraChars, utf8.RuneCountInString(adjChunk.Text))
 			}
@@ -1544,28 +1561,405 @@ func mergeCodeVariantItems(baseline, variantItems []Item, exactMatchedKeys map[s
 	return merged, added, promoted, extraChars, targetRefs, budgetClipped
 }
 
-func baselineSectionIndex(baseline []Item, topChunk Chunk, allowed map[string]Chunk, targetCues []string) int {
-	for i, it := range baseline {
-		c, ok := allowed[it.ChunkID]
+type sectionID struct{ key, suffix string }
+
+type sectionLabel struct {
+	name    string
+	subject string // 与无编号标题比较时可单独对应的对象名
+	ids     []sectionID
+}
+
+func (x sectionLabel) empty() bool { return x.name == "" && len(x.ids) == 0 }
+
+func (x sectionLabel) differentName(y sectionLabel) bool {
+	if x.name == y.name {
+		return false
+	}
+	// 双方都有编号时，编号前后缀已经比较过，避免把段名修饰语和编号名称重复比较。
+	if len(y.ids) == 0 && x.subject != "" {
+		x.name = x.subject
+	}
+	if len(x.ids) == 0 && y.subject != "" {
+		y.name = y.subject
+	}
+	return x.name != "" && y.name != "" && x.name != y.name
+}
+
+func (x sectionLabel) matches(y sectionLabel) bool {
+	if len(x.ids) > 0 || len(y.ids) > 0 {
+		return slices.Equal(x.ids, y.ids) && !x.differentName(y)
+	}
+	return x.name != "" && x.name == y.name
+}
+
+func sectionSeparator(r rune) bool { return unicode.IsSpace(r) || unicode.IsPunct(r) }
+
+func standaloneSectionToken(token string) bool {
+	return len(token) == 1 || strings.IndexFunc(token, unicode.IsLetter) < 0
+}
+
+// “1号机现象”和“1号机原因”共用数字后的名称，段名不参与编号比较。
+func sectionNumberSuffix(s string, hasPrefix, nextNeedsName bool) (string, int) {
+	match := sectionIDSuffix.FindStringSubmatch(s)
+	if match == nil {
+		return "", 0
+	}
+	// “北区1 站点2”中把分开的名称留给下一编号，避免重复消费。
+	if hasPrefix && nextNeedsName && match[0] != match[1] &&
+		strings.TrimFunc(s[len(match[0]):], sectionSeparator) == "" && !containsAnyCue(match[1], sectionCues) {
+		return "", 0
+	}
+	for _, cue := range sectionCues {
+		if name, _, ok := strings.Cut(match[1], cue); ok {
+			return name, len(match[0])
+		}
+	}
+	return match[1], len(match[0])
+}
+
+// 按原顺序提取完整编号，同时保留未被编号及其前后缀占用的标题文字。
+func sectionIdentifiers(title string) (sectionLabel, string) {
+	var label sectionLabel
+	var text strings.Builder
+	copied := 0
+	prev := 0
+	spans := schedExtTokenRE.FindAllStringIndex(title, -1)
+	for i, span := range spans {
+		token := title[span[0]:span[1]]
+		hasDigit := strings.IndexFunc(token, unicode.IsDigit) >= 0
+		if !hasDigit && !sectionLetterID.MatchString(token) {
+			continue
+		}
+		before := title[prev:span[0]]
+		prev = span[1]
+		start, end := span[0], span[1]
+		id := sectionID{key: token}
+		// 同时保留独立数字两侧的名称。“北区：1号泵”与“北区：1号阀”仅后缀不同。
+		if standaloneSectionToken(token) {
+			left := strings.TrimRightFunc(before, sectionSeparator)
+			prefix := sectionIDPrefix.FindString(left)
+			if containsAnyCue(prefix, sectionCues) {
+				prefix = ""
+			} else if prefix != "" {
+				start -= len(before) - len(left) + len(prefix)
+			}
+			id.key = prefix + token
+			if hasDigit {
+				limit := len(title)
+				nextNeedsName := false
+				if i+1 < len(spans) {
+					next := spans[i+1]
+					limit = next[0]
+					nextNeedsName = standaloneSectionToken(title[next[0]:next[1]])
+				}
+				suffix, used := sectionNumberSuffix(title[prev:limit], prefix != "", nextNeedsName)
+				prev += used // 已用作后缀的名称不能再作为下一个数字的前缀。
+				if prefix == "" && suffix == "" && span[0] == 0 {
+					continue // 标题开头没有名称的数字仍按章节序号处理。
+				}
+				id.suffix = suffix
+				if suffix != "" {
+					// 扫描范围可能还包含段名，保留它以便解析“现象：…”等限定语。
+					end += strings.Index(title[end:prev], suffix) + len(suffix)
+				}
+			} else if prefix == "" {
+				continue
+			}
+			label.subject = prefix + id.suffix
+		}
+		label.ids = append(label.ids, id)
+		text.WriteString(title[copied:start])
+		text.WriteByte(' ')
+		copied = end
+	}
+	if len(label.ids) == 0 {
+		return label, title
+	}
+	if len(label.ids) > 1 {
+		label.subject = "" // 多编号时不猜哪一组前后缀代表对象。
+	}
+	text.WriteString(title[copied:])
+	return label, strings.TrimSpace(text.String())
+}
+
+// 取最早开始的段名，避免将“甲机故障现象”中的“故障”算作对象名。
+// 段名在前时，允许它在分隔符之前还有修饰语，例如“原因分析：主泵”。
+func siblingLabel(heading []string) sectionLabel {
+	if len(heading) == 0 {
+		return sectionLabel{}
+	}
+	title := strings.ToLower(NormalizeCodeText(strings.TrimSpace(heading[len(heading)-1])))
+	title = strings.TrimPrefix(title, sectionOrdinal.FindString(title))
+	label, title := sectionIdentifiers(title)
+	start, end := len(title), len(title)
+	for _, cue := range sectionCues {
+		if i := strings.Index(title, cue); i >= 0 && (i < start || i == start && i+len(cue) > end) {
+			start, end = i, i+len(cue)
+		}
+	}
+	// 段名前已有分组或错误码时，仍需保留分隔符或括号后的对象名。
+	name := strings.TrimFunc(title[:start], sectionSeparator)
+	after := title[end:]
+	sep := strings.IndexAny(after, ":：/／")
+	if sep < 0 {
+		sep = strings.IndexFunc(after, func(r rune) bool {
+			return unicode.Is(unicode.Pd, r) || unicode.Is(unicode.Ps, r) || start == 0 && sectionSeparator(r)
+		})
+	}
+	var subject string
+	if sep >= 0 {
+		target := strings.TrimFunc(after[sep:], sectionSeparator)
+		if len(label.ids) > 0 && name != "" {
+			subject = strings.Join(strings.Fields(target), " ")
+		}
+		name += " " + target
+	}
+	if strings.IndexFunc(name, unicode.IsLetter) >= 0 {
+		label.name = strings.Join(strings.Fields(name), " ")
+		label.subject = subject
+	}
+	return label
+}
+
+// 首轮命中包含多个编号时，无法断定哪个编号标识对象，保留原依据。
+func conflictingSectionIDs(x, y sectionLabel) bool {
+	if len(x.ids) > 0 || len(y.ids) > 0 {
+		if len(x.ids) != 1 || len(y.ids) != 1 {
+			return false
+		}
+		a, b := x.ids[0], y.ids[0]
+		if a.key == b.key {
+			return false // 只有后缀不同足以拒绝新增，不能据此替换已有依据。
+		}
+		// 数字在前时，只允许同一名称下的不同编号触发替换。裸数字本身不足以判断归属。
+		i, j := strings.IndexFunc(a.key, unicode.IsLetter), strings.IndexFunc(b.key, unicode.IsLetter)
+		if i < 0 || j < 0 {
+			return i == j && a.suffix != "" && a.suffix == b.suffix
+		}
+		if i == 0 && j == 0 {
+			// 设备编号和错误码可能同时成立。只用同一前缀下的编号差异判定首轮串案。
+			p, q := strings.IndexFunc(a.key, unicode.IsDigit), strings.IndexFunc(b.key, unicode.IsDigit)
+			if p < 0 || q < 0 {
+				return p == q
+			}
+			return a.key[:p] == b.key[:q]
+		}
+		return i > 0 && j > 0 && a.key[i:] == b.key[j:]
+	}
+	if x.name == y.name {
+		return false
+	}
+	// 天干作序号时，要求序号后的名称完全相同。
+	const ordinals = "甲乙丙丁戊己庚辛壬癸"
+	a, an := utf8.DecodeRuneInString(x.name)
+	b, bn := utf8.DecodeRuneInString(y.name)
+	return strings.ContainsRune(ordinals, a) && strings.ContainsRune(ordinals, b) &&
+		len(x.name) > an && x.name[an:] == y.name[bn:]
+}
+
+// 父节可补齐“P-001 / 主泵现象”中缺失的编号，或“主泵 / E203 现象”中缺失的名称。
+// 普通文档标题不作为所有小节的对象名。
+func phenomenonLabels(top Chunk) (leaf, scoped sectionLabel) {
+	h := top.Heading
+	leaf = siblingLabel(h)
+	scoped = leaf
+	if len(h) > 1 && (len(leaf.ids) == 0 || leaf.name == "") {
+		parent := siblingLabel(h[:len(h)-1])
+		if len(leaf.ids) == 0 {
+			scoped.ids = parent.ids
+		}
+		if leaf.name == "" && (len(h) > 2 || h[0] != top.Title || len(parent.ids) > 0) {
+			scoped.name, scoped.subject = parent.name, parent.subject
+		}
+	}
+	return leaf, scoped
+}
+
+func differentSectionLabels(x, y sectionLabel) bool {
+	return len(x.ids) > 0 && len(y.ids) > 0 && !slices.Equal(x.ids, y.ids) ||
+		x.differentName(y)
+}
+
+// 从候选的父节回溯到共同路径，不能跳过“现象 / 另一设备 / 原因”中的中间分组。
+func conflictingSectionGroup(top, candidate []string, label sectionLabel, conflicts func(sectionLabel, sectionLabel) bool) bool {
+	for n := len(candidate) - 1; n > 0; n-- {
+		if n <= len(top) && slices.Equal(top[:n], candidate[:n]) {
+			break
+		}
+		if conflicts(label, siblingLabel(candidate[:n])) {
+			return true
+		}
+	}
+	return false
+}
+
+// 同级只比较父路径。跨级时，较浅的标题本身可能是另一个案例，正文也归它所有。
+func differentSectionParents(top, candidate, targetCues []string) bool {
+	n := min(len(top), len(candidate)) - 1
+	if n < 0 {
+		return false
+	}
+	if len(candidate) < len(top) && !containsAnyCue(candidate[n], targetCues) {
+		n++
+	}
+	return !slices.Equal(top[:n], candidate[:n])
+}
+
+// 现象较浅时，区分它自己的子节与另一个分组下的子节。
+func otherSectionGroup(top, candidate, targetCues []string) string {
+	n := len(top)
+	if n == 0 || n >= len(candidate) {
+		return ""
+	}
+	group := candidate[n-1]
+	if strings.Contains(top[n-1], group) || containsAnyCue(group, targetCues) {
+		return ""
+	}
+	return group
+}
+
+func baselineSectionIndex(in *scheduleInput, topChunk Chunk, targetCues []string, lines int, singleTarget bool) (int, map[string]bool) {
+	fallback := -1
+	leaf, scoped := phenomenonLabels(topChunk)
+	// 父级信息可排除冲突，只有小节本身无限定时，才用父级身份判断能否替换首轮依据。
+	label := leaf
+	if leaf.empty() {
+		label = scoped
+	}
+	for i, it := range in.BaselineItems {
+		c, ok := in.Chunks[it.ChunkID]
 		if !ok || it.External != nil || c.ID == topChunk.ID || c.KB != topChunk.KB || c.Path != topChunk.Path || c.Edition != topChunk.Edition {
 			continue
 		}
-		if len(c.Heading) > 0 && containsAnyCue(c.Heading[len(c.Heading)-1], targetCues) {
-			return i
+		if len(c.Heading) == 0 || !containsAnyCue(c.Heading[len(c.Heading)-1], targetCues) {
+			continue
+		}
+		if fallback < 0 {
+			fallback = i
+		}
+		candidate := siblingLabel(c.Heading)
+		// 其他栏目中的同对象依据也属于首轮。明确冲突的案例分组仍按原规则处理。
+		if scoped.matches(candidate) && !conflictingSectionGroup(topChunk.Heading, c.Heading, scoped, conflictingSectionIDs) {
+			return i, nil
+		}
+		if differentSectionParents(topChunk.Heading, c.Heading, targetCues) {
+			continue
+		}
+		if len(label.ids) > 1 || len(candidate.ids) > 1 ||
+			!conflictingSectionIDs(label, candidate) && otherSectionGroup(topChunk.Heading, c.Heading, targetCues) == "" {
+			return i, nil
 		}
 	}
-	return -1
+	// 一次只能补一个块。兼问原因和处理时，保留首轮已有类别，只补缺失的另一类。
+	// 即使首轮依据来自其他分组，也只允许明确匹配的段落替换它。
+	if singleTarget && fallback >= 0 {
+		n := len(topChunk.Heading)
+		matches := pendingNeighbors(in.View, topChunk, in.Chunks, in.BaselineItems, lines, targetCues)
+		for id := range matches {
+			h := in.Chunks[id].Heading
+			candidate := siblingLabel(h)
+			// 无限定的“现象 / 原因”可由共同的案例父级或直接子节确定归属。
+			shared := leaf.empty() && candidate.empty() && (len(h) == n && !label.empty() ||
+				len(h) > n && n > 0 && slices.Equal(h[:n], topChunk.Heading))
+			if len(h) == 0 || !containsAnyCue(h[len(h)-1], targetCues) || (!shared && !label.matches(candidate)) {
+				delete(matches, id)
+			}
+		}
+		if len(matches) > 0 {
+			return -1, matches
+		}
+	}
+	return fallback, nil
+}
+
+func readbackSlotLimit(plan QueryPlan, existing int) (detail, next string) {
+	need := 2 // 现象和待补段落
+	if existing >= 0 {
+		need++ // 同时询问原因和措施时，保留首轮已命中的另一段。
+	}
+	if plan.PerFile > 0 && plan.PerFile < need {
+		return fmt.Sprintf("per_file_%d_blocks_same_file_readback", plan.PerFile),
+			fmt.Sprintf("Raise per_file to %d or call files_read on the top hit ref.", need)
+	}
+	if plan.Capacity < need {
+		return "result_capacity_exhausted", "Call files_read on the top hit ref."
+	}
+	return "", ""
+}
+
+// 目标类别和对象都可以在标题或正文中。按首轮排名保留依据，不按文件中的先后顺序选择。
+func baselineSubjectIndex(chunks []Chunk, top Chunk, baseline []Item, targetCues []string) int {
+	_, subject := phenomenonLabels(top)
+	if subject.empty() {
+		return -1
+	}
+	hits := make(map[string]int)
+	for i, it := range baseline[1:] {
+		if it.External == nil && it.KB == top.KB && it.Path == top.Path && it.Edition == top.Edition {
+			hits[it.ChunkID] = i + 1
+		}
+	}
+	if len(hits) == 0 {
+		return -1
+	}
+	best := -1
+	for _, c := range chunks {
+		idx, hit := hits[c.ID]
+		if !hit || best >= 0 && idx >= best {
+			continue
+		}
+		body := c.Text
+		if chunkHeadingMarker(c) != "" {
+			_, body, _ = strings.Cut(body, "\n")
+		}
+		inHeading := len(c.Heading) > 0 && containsAnyCue(c.Heading[len(c.Heading)-1], targetCues)
+		if !inHeading && !containsAnyCue(body, targetCues) {
+			continue
+		}
+		if subject.matches(siblingLabel(c.Heading)) && !conflictingSectionGroup(top.Heading, c.Heading, subject, conflictingSectionIDs) {
+			best = idx
+			continue
+		}
+		body = strings.ToLower(NormalizeCodeText(body))
+		if len(subject.ids) == 0 && strings.Contains(body, subject.name) {
+			best = idx
+		}
+		if len(subject.ids) == 1 {
+			mentioned, _ := sectionIdentifiers(body)
+			if slices.Contains(mentioned.ids, subject.ids[0]) {
+				best = idx
+			}
+		}
+	}
+	return best
 }
 
 // 先用已加载的块位置排除已有候选。窗口内无新块时无需回读整份原文。
-func pendingNeighbors(view View, top Chunk, allowed map[string]Chunk, baseline []Item, lines int) map[string]bool {
+func pendingNeighbors(view View, top Chunk, allowed map[string]Chunk, baseline []Item, lines int, targetCues []string) map[string]bool {
 	pending := map[string]bool{}
+	_, scoped := phenomenonLabels(top)
+	// 文档标题只约束新段落的显式限定，不能单凭标题排除首轮命中。
+	subject := scoped
+	if subject.empty() && len(top.Heading) == 2 {
+		subject = siblingLabel(top.Heading[:1])
+	}
 	for _, d := range view.Documents {
 		if d.KB != top.KB || d.Edition != top.Edition || d.Path != top.Path {
 			continue
 		}
 		for _, c := range d.Chunks {
-			if _, ok := allowed[c.ID]; ok && c.LineEnd >= top.LineStart-lines && c.LineStart <= top.LineEnd+lines {
+			if _, ok := allowed[c.ID]; !ok || c.LineEnd < top.LineStart-lines || c.LineStart > top.LineEnd+lines {
+				continue
+			}
+			h := c.Heading
+			if differentSectionParents(top.Heading, h, targetCues) {
+				continue
+			}
+			if conflictingSectionGroup(top.Heading, h, scoped, differentSectionLabels) {
+				continue
+			}
+			// 目标词在正文中时，标题仍然可以明确指向另一个对象。
+			if !differentSectionLabels(subject, siblingLabel(h)) {
 				pending[c.ID] = true
 			}
 		}
@@ -1576,17 +1970,40 @@ func pendingNeighbors(view View, top Chunk, allowed map[string]Chunk, baseline [
 	return pending
 }
 
-func selectAdjacentWindowChunk(docChunks []Chunk, citeChunk Chunk, win ReadWindow, pending map[string]bool, targetCues []string) *Chunk {
+// 文档跳过上级标题时，标题路径长度可能与实际层级不同。只认同版原文中与块标题相符的首行。
+func chunkHeadingMarker(c Chunk) string {
+	if len(c.Heading) == 0 {
+		return ""
+	}
+	line, _, _ := strings.Cut(c.Text, "\n")
+	marker, title, ok := strings.Cut(strings.TrimSpace(line), " ")
+	if !ok || strings.Trim(marker, "#") != "" || strings.TrimSpace(title) != c.Heading[len(c.Heading)-1] {
+		return ""
+	}
+	return marker
+}
+
+func selectAdjacentWindowChunk(docChunks []Chunk, citeChunk Chunk, win ReadWindow, pending map[string]bool, targetCues []string, replacing bool) *Chunk {
 	type candidate struct {
 		chunk Chunk
 		score int
 	}
 	cands := []candidate{}
+	marker := chunkHeadingMarker(citeChunk)
 	for _, c := range docChunks {
 		if !pending[c.ID] {
 			continue
 		}
 		if c.LineEnd < win.LineStart || c.LineStart > win.LineEnd {
+			continue
+		}
+		if len(citeChunk.Heading) != len(c.Heading) && marker != "" && marker == chunkHeadingMarker(c) {
+			x, y := siblingLabel(citeChunk.Heading), siblingLabel(c.Heading)
+			if differentSectionLabels(x, y) || replacing && !x.matches(y) {
+				continue
+			}
+		}
+		if group := otherSectionGroup(citeChunk.Heading, c.Heading, targetCues); group != "" && !strings.Contains(citeChunk.Text, group) {
 			continue
 		}
 		// Skip pure H1 document title headers preceding the phenomenon section.
