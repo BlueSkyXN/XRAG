@@ -354,6 +354,80 @@ class FailureAttributionTest(unittest.TestCase):
         self.group_c = ae.CONTROL_GROUPS['C']
         self.budget = ae.BudgetTracker(ae.BudgetConfig()).snapshot()
 
+    def test_grep_line_evidence_requires_the_delivered_text(self):
+        case = CASES_BY_ID['agent-fuzzy-01']
+        path = 'manual/cases/log-gap.md'
+        answer = '写入队列被长期占满，需要清理存储空间并调低采样频率。'
+        sub = ae.AgentSubmission(verdict='answered', answer=answer, citations=[{'path': path, 'ref': 'line'}])
+        for unit, clipped, ok in [('lines', False, True), ('files', False, True),
+                                  ('matches', False, False), ('lines', True, False)]:
+            response = {'total': _exact_total(1, unit), 'items': [
+                {'path': path, 'ref': 'line', 'kind': 'match', 'text': answer, 'content_truncated': clipped}
+            ]}
+            sb = ae.McpToolSandbox(FakeMCPClient(responses={'files_grep': response}), FakeModels(),
+                                   ae.BudgetTracker(ae.BudgetConfig()), mcp_profile='pr19', authorized_kbs=['demo'])
+            sb.call('files_grep', {'pattern': '队列', 'grep_unit': unit})
+            self.assertEqual(ok, self.grader.grade(case, sub, sb.trace, self.group_c, self.budget)['passed'], unit)
+
+    def test_citation_must_resolve_to_observed_source_and_version(self):
+        case = CASES_BY_ID['agent-version-02']
+        path = 'manual/manual/config.md'
+        trace = [_make_record(tool='files_read', retrieved_paths=[path], read_entries=[
+            {'path': path, 'kb': 'demo', 'ref': 'old', 'text': '默认超时为 30 秒', 'version_tag': 'historical'},
+            {'path': path, 'kb': 'demo', 'ref': 'new', 'text': '默认超时为 60 秒', 'version_tag': 'current'},
+            {'path': path, 'kb': 'other', 'ref': 'other', 'text': '另一库的同名手册', 'version_tag': 'historical'},
+            {'path': 'manual/other/config.md', 'kb': 'demo', 'ref': 'another', 'text': '其他手册'},
+        ])]
+        for ref in ['old', 'new', 'other', 'another', 'unknown']:
+            with self.subTest(ref=ref):
+                sub = ae.AgentSubmission(verdict='answered', answer='改版前默认超时为 30 秒',
+                                         citations=[{'path': path, 'ref': ref, 'kb': 'demo', 'version_tag': 'historical'}])
+                result = self.grader.grade(case, sub, trace, self.group_c, self.budget)
+                self.assertEqual(ref == 'old', result['citation_ok'])
+                self.assertEqual(ref == 'old', result['passed'])
+        for fields, valid in [({}, False), ({'kb': 'demo'}, True), ({'ref': 'old'}, True), ({'kb': 'missing'}, False)]:
+            sub = ae.AgentSubmission(verdict='answered', answer='改版前默认超时为 30 秒', citations=[{'path': path, **fields}])
+            self.assertEqual(valid, self.grader.grade(case, sub, trace, self.group_c, self.budget)['citation_ok'])
+        self.assertNotEqual(ae.canonical_path('../manual/manual/config.md', 'manual/'), 'manual/config.md')
+
+    def test_empty_page_does_not_imply_a_complete_zero(self):
+        for total, verdict in [
+            (_exact_total(0, 'files'), 'absent_confirmed'),
+            (_exact_total(0, 'files', 'candidate'), 'absent_insufficient_evidence'),
+            (_exact_total(1, 'files'), 'absent_insufficient_evidence'),
+        ]:
+            result = {'ok': True, 'data': {'total': total, 'coverage': {'execution_partial': False}}}
+            self.assertEqual(ae.DeterministicPolicyExecutor._empty_search(result).verdict, verdict)
+        self.assertEqual(ae.DeterministicPolicyExecutor._empty_search({'ok': False}).verdict, 'error')
+
+    def test_confirmed_absence_needs_a_complete_zero(self):
+        case = CASES_BY_ID['agent-absent-01']
+        confirmed = ae.AgentSubmission(verdict='absent_confirmed')
+        uncertain = ae.AgentSubmission(verdict='absent_insufficient_evidence')
+        for record, ok in [
+            (_make_record(total=_exact_total(0, 'chunks')), True),
+            (_make_record(tool='files_grep', total=_exact_total(0, 'lines')), True),
+            (_make_record(total=_exact_total(0, 'chunks', 'candidate')), False),
+            (_make_record(total=_exact_total(1, 'files')), False),
+            (_make_record(tool='kb_discover', total=_exact_total(0, 'files')), False),
+            (_make_record(ok=False), False),
+        ]:
+            result = self.grader.grade(case, confirmed, [record], self.group_c, self.budget)
+            self.assertEqual(ok, result['passed'], (record.tool, record.total))
+        self.assertFalse(self.grader.grade(case, uncertain, [_make_record(ok=False)], self.group_c, self.budget)['passed'])
+        self.assertTrue(self.grader.grade(case, uncertain, [_make_record(tool='ask')], self.group_c, self.budget)['passed'])
+
+    def test_file_listing_alone_does_not_prove_a_filtered_count(self):
+        group = ae.CONTROL_GROUPS['A']
+        listing = _make_record(tool='fs_list', retrieved_paths=['a.md', 'b.md'], total=_exact_total(2, 'files'))
+        reads = [_make_record(tool='fs_read', retrieved_paths=[path]) for path in listing.retrieved_paths]
+        expected = {'value': 1, 'unit': 'files'}
+        self.assertFalse(self.grader._trace_supports_count([listing], group, expected))
+        self.assertFalse(self.grader._trace_supports_count([listing, reads[0]], group, expected))
+        self.assertTrue(self.grader._trace_supports_count([listing, *reads], group, expected))
+        reads[1].coverage['display_truncated'] = True
+        self.assertFalse(self.grader._trace_supports_count([listing, *reads], group, expected))
+
     def test_file_grouping_supports_exact_count_but_not_incomplete_enumeration(self):
         expected = {'value': 3, 'unit': 'files'}
         for attrs, count, complete in [

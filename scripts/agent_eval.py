@@ -39,7 +39,7 @@ import route_eval as reval
 ROOT = SCRIPT_DIR.parent
 AGENT_CASES_PATH = ROOT / 'examples/route-eval/agent_cases.json'
 SKILL_PATH = ROOT / 'skills/xrag-retrieval/SKILL.md'
-HARNESS_REVISION = '2026-12-29.c4.4'
+HARNESS_REVISION = '2026-12-29.c4.5'
 
 FAILURE_CATEGORIES = (
     'not_found',
@@ -869,7 +869,6 @@ class McpToolSandbox(ToolSandbox):
         }
         if compact and not self._compact_tools:
             raise ValueError('目标 MCP 没有提供 compact 参数，请用支持精简响应的程序评测')
-        self._ref_to_path: dict[str, str] = {}
 
     def tool_schemas(self) -> list[dict[str, Any]]:
         return json.loads(json.dumps(self._schemas, ensure_ascii=False))
@@ -1021,14 +1020,13 @@ class McpToolSandbox(ToolSandbox):
             ref_arg = source.get('ref') or args.get('ref')
             if path:
                 retrieved_paths.append(path)
-                if ref_arg:
-                    self._ref_to_path[ref_arg] = path
             read_entries.append({
                 'path': path,
+                'kb': source.get('kb'),
                 'text': text,
                 'window_text': window,
                 'ref': ref_arg,
-                'version_tag': 'historical' if ref_arg in self._historical_refs else 'current',
+                'version_tag': source.get('freshness') or ('historical' if ref_arg in self._historical_refs else 'current'),
             })
         explicit_read_chars = read_chars
         if tool_name != 'files_read':
@@ -1039,8 +1037,6 @@ class McpToolSandbox(ToolSandbox):
                 if p:
                     if p not in seen_paths:
                         seen_paths.append(p)
-                    if it.get('ref'):
-                        self._ref_to_path[it['ref']] = p
                 for sr in it.get('support_refs') or []:
                     if sr and sr not in support_refs:
                         support_refs.append(sr)
@@ -1049,7 +1045,8 @@ class McpToolSandbox(ToolSandbox):
                     if ep and ep not in seen_paths:
                         seen_paths.append(ep)
                 t = it.get('text') or ''
-                if t:
+                # 文件列表也能签发引用。只记录实际返回的来源，不补读正文。
+                if t or (p and it.get('ref')):
                     clipped_t, was_c = _clip_text_to_budget(t, max(0, rem - read_chars))
                     read_chars += len(clipped_t)
                     if was_c:
@@ -1058,8 +1055,10 @@ class McpToolSandbox(ToolSandbox):
                         budget_clipped = True
                     chunk_entries.append({
                         'path': p or '',
+                        'kb': it.get('kb'),
                         'text': clipped_t,
                         'kind': it.get('kind') or 'chunk',
+                        'unit': (body.get('total') or {}).get('unit'),
                         'content_truncated': bool(it.get('content_truncated')) or was_c,
                         'ref': it.get('ref'),
                         'routes': list(it.get('routes') or []),
@@ -1533,6 +1532,8 @@ class DeterministicPolicyExecutor(AgentExecutor):
         if cues['is_absent_probe']:
             term = '保修期' if '保修期' in question else '出厂日期'
             rg = sandbox.call('fs_rg', {'pattern': term, 'fixed_strings': True})
+            if not rg.get('ok'):
+                return AgentSubmission(verdict='error', answer='目录检索失败。')
             if not (rg.get('data') or {}).get('matched_files'):
                 return AgentSubmission(
                     verdict='absent_confirmed',
@@ -1559,12 +1560,14 @@ class DeterministicPolicyExecutor(AgentExecutor):
 
     def _fs_filter_cases(self, cues: dict[str, Any], sandbox: ToolSandbox, *, count_only: bool) -> AgentSubmission:
         listed = sandbox.call('fs_list', {'prefix': 'cases'})
+        if not listed.get('ok'):
+            return AgentSubmission(verdict='error', answer='无法列出案例文件。')
         files = (listed.get('data') or {}).get('files') or []
         matched_docs: list[tuple[str, dict[str, Any], str]] = []
         for f in files:
             rd = sandbox.call('fs_read', {'path': f})
-            if not rd.get('ok'):
-                continue
+            if not rd.get('ok') or (rd.get('data') or {}).get('truncated'):
+                return AgentSubmission(verdict='error', answer='案例文件未读完，无法确认筛选结果。')
             text = (rd.get('data') or {}).get('text') or ''
             meta, body = _parse_front_matter(text)
             if not meta:
@@ -1786,10 +1789,8 @@ class DeterministicPolicyExecutor(AgentExecutor):
                 sr = sandbox.call('ask', {'q': question})
             data = sr.get('data') or {}
             items = data.get('items') or []
-            total = data.get('total') or {}
             if not items:
-                verdict = 'absent_confirmed' if (total.get('accuracy') == 'exact' and total.get('calculation_complete')) else 'absent_insufficient_evidence'
-                return AgentSubmission(verdict=verdict, answer='现有资料未提供该信息。')
+                return self._empty_search(sr)
             # Check if any returned snippet actually mentions the probed attribute
             probe = '保修期' if '保修期' in question else '出厂日期'
             if not any(probe in (it.get('text') or '') for it in items):
@@ -1814,6 +1815,16 @@ class DeterministicPolicyExecutor(AgentExecutor):
             has_skill_full_read=guided,
             sandbox=sandbox,
         )
+
+    @staticmethod
+    def _empty_search(result: dict[str, Any]) -> AgentSubmission:
+        if not result.get('ok'):
+            return AgentSubmission(verdict='error', answer='检索失败，无法确认是否有匹配。')
+        data = result['data']
+        total = data.get('total') or {}
+        if total.get('value') == 0 and reval.exact_total_for_scope(total, data.get('coverage') or {}):
+            return AgentSubmission(verdict='absent_confirmed', answer='指定范围内没有匹配。')
+        return AgentSubmission(verdict='absent_insufficient_evidence', answer='当前结果没有提供足够依据。')
 
     def _mcp_count(
         self,
@@ -2013,10 +2024,8 @@ class DeterministicPolicyExecutor(AgentExecutor):
         tree_res = sandbox.call('files_tree', {'filters': filters, 'save_scope': 'auto', 'require_complete': True})
         tree_data = tree_res.get('data') or {}
         tree_items = tree_data.get('items') or []
-        tree_total = tree_data.get('total') or {}
         if not tree_items:
-            verdict = 'absent_confirmed' if (tree_total.get('accuracy') == 'exact' and tree_total.get('calculation_complete')) else 'absent_insufficient_evidence'
-            return AgentSubmission(verdict=verdict, answer='在指定元数据过滤范围内严格检索确认无匹配案例。')
+            return self._empty_search(tree_res)
 
         # Read each matched file via files_read (preserving ref / path)
         read_docs: list[tuple[str, str, str | None]] = []
@@ -2332,7 +2341,9 @@ class DeterministicPolicyExecutor(AgentExecutor):
 def canonical_path(path: str, prefix: str) -> str:
     if not path:
         return ''
-    p = path.lstrip('./')
+    p = path
+    while p.startswith('./'):
+        p = p[2:]
     if prefix and p.startswith(prefix):
         p = p[len(prefix):]
     return p
@@ -2374,6 +2385,7 @@ class Grader:
 
         # Collect canonical retrieved paths and read texts from trace.
         retrieved_paths: set[str] = set()
+        observed_refs: dict[str, dict[str, Any]] = {}
         explicit_reads: list[dict[str, Any]] = []
         chunk_reads: list[dict[str, Any]] = []
         for rec in trace:
@@ -2389,6 +2401,7 @@ class Grader:
                     cp = canonical_path(resolved, self.path_prefix)
                     if cp:
                         retrieved_paths.add(cp)
+                        observed_refs[sr] = {'canon_path': cp}
             for re_entry in rec.read_entries:
                 explicit_reads.append({
                     **re_entry,
@@ -2399,6 +2412,13 @@ class Grader:
                     **ce,
                     'canon_path': canonical_path(ce.get('path') or '', self.path_prefix),
                 })
+        # 有回读时以回读返回的库、路径和版本为准。不解析或跟随提交方自填的引用。
+        sources_by_path: dict[str, set[str]] = {}
+        for entry in chunk_reads + explicit_reads:
+            if entry.get('kb') and entry['canon_path']:
+                sources_by_path.setdefault(entry['canon_path'], set()).add(entry['kb'])
+            if entry.get('ref') and entry['canon_path']:
+                observed_refs[entry['ref']] = entry
 
         # Handle tasks requiring version history on groups without version history (SPEC §7.2 & §7.3).
         if rubric.get('requires_version_history') and not group.supports_version_history:
@@ -2468,7 +2488,9 @@ class Grader:
                 for ch in chunk_reads:
                     if ch['canon_path'] != epath:
                         continue
-                    if ch.get('kind') in ('file', 'match') or ch.get('content_truncated'):
+                    if ch.get('kind') == 'file' or ch.get('content_truncated'):
+                        continue
+                    if ch.get('kind') == 'match' and ch.get('unit') not in ('lines', 'files'):
                         continue
                     if anchor in (ch.get('text') or ''):
                         is_read = True
@@ -2497,6 +2519,11 @@ class Grader:
         judgment_issues: list[str] = []
         if submission.verdict not in acceptable_verdicts:
             judgment_issues.append(f'verdict={submission.verdict} not in {sorted(acceptable_verdicts)}')
+        if category == 'absent':
+            if submission.verdict == 'absent_confirmed' and not self._trace_supports_count(trace, group, {'value': 0, 'unit': 'files'}):
+                judgment_issues.append('absence_not_verified_by_complete_search')
+            if submission.verdict == 'absent_insufficient_evidence' and not any(rec.ok and rec.tool != 'kb_discover' for rec in trace):
+                judgment_issues.append('no_successful_retrieval')
 
         want_entities = list(rubric.get('expected_entities') or [])
         excl_entities = set(rubric.get('excluded_entities') or [])
@@ -2524,13 +2551,30 @@ class Grader:
         # 3. Evaluate citations (provenance grounding, completeness, staleness/version).
         citation_issues: list[str] = []
         cited_paths: list[str] = []
+        req_vtag = rubric.get('required_version_tag')
         for c in submission.citations:
             cp = canonical_path(str(c.get('path') or ''), self.path_prefix)
             if cp:
                 cited_paths.append(cp)
+                ref = c.get('ref')
+                if ref is None:
+                    # 单库旧提交允许只给路径。跨库同名时至少给出库名或原始引用。
+                    kbs = sources_by_path.get(cp, set())
+                    if c.get('kb') and c['kb'] not in kbs:
+                        citation_issues.append(f'wrong_citation_kb={cp}')
+                    elif not c.get('kb') and len(kbs) > 1:
+                        citation_issues.append(f'ambiguous_citation_path={cp}')
+                else:
+                    source = observed_refs.get(ref) if isinstance(ref, str) else None
+                    version = req_vtag or c.get('version_tag')
+                    if not source or source['canon_path'] != cp:
+                        citation_issues.append(f'unverified_citation_ref={cp}')
+                    elif c.get('kb') and source.get('kb') != c['kb']:
+                        citation_issues.append(f'wrong_citation_kb={cp}')
+                    elif version and source.get('version_tag') and source['version_tag'] != version:
+                        citation_issues.append(f'wrong_citation_ref_version={cp}')
         cited_set = set(cited_paths)
         expected_cits = set(rubric.get('expected_citations') or [])
-        req_vtag = rubric.get('required_version_tag')
 
         # Fabricated / ungrounded citations (cited a file never retrieved/read in trace)
         ungrounded = sorted(p for p in cited_set if p not in retrieved_paths)
@@ -2583,7 +2627,7 @@ class Grader:
                 want_val = expected_count['value']
                 want_unit = expected_count['unit']
                 want_scope = expected_count.get('scope', 'corpus')
-                if claim.get('value') != want_val:
+                if type(claim.get('value')) is not int or claim.get('value') != want_val:
                     count_issues.append(f"wrong_value={claim.get('value')}!={want_val}")
                 if claim.get('unit') != want_unit:
                     count_issues.append(f"wrong_unit={claim.get('unit')}!={want_unit}")
@@ -2705,21 +2749,32 @@ class Grader:
         want_unit = expected_count['unit']
         want_scope = expected_count.get('scope', 'corpus')
         if group.surface_kind == 'fs_rg':
+            fully_read = {
+                path for rec in trace if rec.ok and rec.tool == 'fs_read'
+                and not (rec.coverage or {}).get('display_truncated')
+                and not (rec.coverage or {}).get('execution_partial')
+                for path in rec.retrieved_paths
+            }
             for rec in trace:
-                if not rec.ok:
+                if not rec.ok or want_unit != 'files':
                     continue
                 cov = rec.coverage or {}
-                if cov.get('display_truncated') or cov.get('execution_partial'):
+                total = rec.total or {}
+                if cov.get('display_truncated') or not reval.exact_total_for_scope(total, cov, want_scope):
                     continue
-                if rec.tool == 'fs_rg' and want_unit == 'files':
-                    if rec.raw_meta.get('matched_files_count') == want_val:
-                        return True
-                if rec.tool == 'fs_list' and want_unit == 'files':
+                if rec.tool == 'fs_rg' and rec.raw_meta.get('matched_files_count') == want_val:
                     return True
+                if rec.tool == 'fs_list' and total.get('unit') == 'files':
+                    # 从目录清单推导筛选数，必须逐份读完才能排除未入选的文件。
+                    listed = set(rec.retrieved_paths)
+                    if len(listed) != total['value'] or want_val > len(listed):
+                        continue
+                    if want_val == len(listed) or listed <= fully_read:
+                        return True
             return False
 
         for rec in trace:
-            if not rec.ok:
+            if not rec.ok or rec.tool not in ('search_keyword', 'files_tree', 'files_grep', 'results_page'):
                 continue
             tot = rec.total or {}
             cov = rec.coverage or {}
@@ -2727,8 +2782,8 @@ class Grader:
                 continue
             if tot.get('unit') == want_unit and tot.get('value') == want_val:
                 return True
-            # Strict exact complete 0 chunks -> 0 files derivation (SPEC §7.2)
-            if want_val == 0 and want_unit == 'files' and tot.get('value') == 0 and tot.get('unit') == 'chunks':
+            # 严格查无匹配可推出 0 份文件，非零时不能跨单位换算。
+            if want_val == 0 and want_unit == 'files' and tot.get('value') == 0 and tot.get('unit') in ('chunks', 'matches', 'lines'):
                 return True
         return False
 
