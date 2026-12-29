@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"sort"
+	"strings"
 	"testing"
 	"time"
 
@@ -239,5 +240,187 @@ func TestDirectScrollPreservesLargeOffset(t *testing.T) {
 	must(t, err)
 	if len(got) != 2 || got[1].ID != "b" {
 		t.Fatal(got)
+	}
+}
+
+func TestDirectSavedScopesKeepGenerationAcrossRoutes(t *testing.T) {
+	for _, action := range []string{"search.keyword", "search.semantic", "+ask"} {
+		t.Run(action, func(t *testing.T) {
+			e, d, f := direct8(t, 2)
+			first := run(t, e, action, core.Request{Q: "needle", Limit: 1, SaveScope: "required"})
+			second := run(t, e, action, core.Request{Q: "needle", Within: first.Handle, SaveScope: "required"})
+			filtered := run(t, e, action, core.Request{Q: "needle", SaveScope: "required",
+				Filters: []core.Filter{{Field: "path", Op: "prefix", Value: "file-000.md"}}})
+			if first.Handle == "" || second.Handle == "" || filtered.Handle == "" || filtered.Returned != 1 {
+				t.Fatal("expected three saved scopes and one prefix match")
+			}
+			legacy := decode(t, first.Items[0].Ref)
+			if legacy.Generation == "" {
+				t.Fatal("new result reference lost its generation")
+			}
+			legacy.Generation = ""
+			f.mu.Lock()
+			for _, point := range f.points {
+				point["generation"] = "another-generation"
+			}
+			f.mu.Unlock()
+			for _, scope := range []struct{ name, handle string }{
+				{"initial", first.Handle}, {"within", second.Handle}, {"prefix", filtered.Handle},
+			} {
+				t.Run(scope.name, func(t *testing.T) {
+					out, err := e.Run(ctx, "search.keyword", core.Request{
+						Kbs: []string{"demo"}, Q: "needle", Within: scope.handle,
+					}, "tester")
+					code(t, err, "REF_IDENTITY_MISMATCH")
+					if len(out.Items) != 0 {
+						t.Fatal("stale scope returned new text")
+					}
+				})
+			}
+			_, _, _, err := d.Read(ctx, decode(t, first.Items[0].Ref))
+			code(t, err, "REF_IDENTITY_MISMATCH")
+			_, c, _, err := d.Read(ctx, legacy)
+			must(t, err)
+			if c == nil || c.ID != legacy.ChunkID {
+				t.Fatal("old references without a generation must still identify their original chunk")
+			}
+		})
+	}
+}
+
+func TestDirectSemanticChecksPointGeneration(t *testing.T) {
+	for _, generation := range []string{"", "different-model"} {
+		for _, prefix := range []bool{false, true} {
+			t.Run(fmt.Sprintf("generation=%s/prefix=%v", generation, prefix), func(t *testing.T) {
+				e, _, f := direct8(t, 1)
+				for _, point := range f.points {
+					point["generation"] = generation
+				}
+				q := core.Request{Kbs: []string{"demo"}, Q: "needle"}
+				if prefix {
+					q.Filters = []core.Filter{{Field: "path", Op: "prefix", Value: "file-000.md"}}
+				}
+				got, err := e.Run(ctx, "search.semantic", q, "tester")
+				code(t, err, "MODEL_MISMATCH")
+				if len(got.Items) > 0 || got.Handle != "" {
+					t.Fatal("mismatched vector query issued results")
+				}
+			})
+		}
+	}
+}
+
+func TestDirectReissuingLegacyScopePinsCurrentGeneration(t *testing.T) {
+	e, d, f := direct8(t, 1)
+	initial := run(t, e, "search.keyword", core.Request{Q: "needle", SaveScope: "required"})
+	cached, err := d.GetCache(ctx, initial.Handle)
+	must(t, err)
+	var scope struct {
+		Refs  []core.Ref `json:"refs"`
+		IDs   []string   `json:"ids"`
+		Basis string     `json:"basis"`
+	}
+	must(t, json.Unmarshal(cached.Data, &scope))
+	if len(scope.Refs) != 1 {
+		t.Fatal("expected one saved chunk")
+	}
+	scope.Refs[0].Generation = ""
+	cached.Data = json.RawMessage(core.JSON(scope))
+	legacy := core.ID("h_")
+	must(t, d.PutCache(ctx, legacy, cached))
+	current := run(t, e, "search.keyword", core.Request{Q: "needle", Within: legacy, SaveScope: "required"})
+	if current.Returned != 1 || current.Handle == "" {
+		t.Fatal("legacy scope was not usable")
+	}
+	f.mu.Lock()
+	f.points[scope.Refs[0].ChunkID]["generation"] = "changed"
+	f.mu.Unlock()
+	_, err = e.Run(ctx, "search.keyword", core.Request{Kbs: []string{"demo"}, Q: "needle", Within: current.Handle}, "tester")
+	code(t, err, "REF_IDENTITY_MISMATCH")
+}
+
+func TestDirectScopedSemanticValidatesReturnedIDs(t *testing.T) {
+	for _, tc := range []struct{ name, want string }{
+		{"valid", ""}, {"outside", "BACKEND_FILTER_MISMATCH"}, {"duplicate", "BACKEND_UNAVAILABLE"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e, d, f := direct8(t, 2)
+			ids := map[string]string{}
+			for id, row := range f.points {
+				ids[row["path"].(string)] = id
+			}
+			points := []map[string]any{{"id": ids["file-000.md"], "score": 1}}
+			if tc.name == "outside" {
+				points = append(points, map[string]any{"id": ids["file-001.md"], "score": 0.5})
+			} else if tc.name == "duplicate" {
+				points = append(points, points[0])
+			}
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if strings.HasSuffix(r.URL.Path, "/points/query") {
+					json.NewEncoder(w).Encode(map[string]any{"result": map[string]any{"points": points}})
+					return
+				}
+				f.serve(w, r)
+			}))
+			defer srv.Close()
+			d.Q.Endpoint.URL = srv.URL
+			got, err := e.Run(ctx, "search.semantic", core.Request{Kbs: []string{"demo"}, Q: "needle",
+				Filters: []core.Filter{{Field: "path", Op: "prefix", Value: "file-000.md"}}}, "tester")
+			if tc.want == "" {
+				must(t, err)
+				if got.Returned != 1 || got.Items[0].Path != "file-000.md" {
+					t.Fatal("legitimate scoped hit missing")
+				}
+			} else {
+				code(t, err, tc.want)
+				if got.Returned != 0 || got.Handle != "" {
+					t.Fatal("malformed semantic response retained a hit")
+				}
+			}
+		})
+	}
+}
+
+func TestQdrantQueryDistinguishesEmptyFromMissingPoints(t *testing.T) {
+	for _, tc := range []struct{ name, reply string }{
+		{"missing-result", `{}`},
+		{"missing-points", `{"result":{}}`},
+		{"null-points", `{"result":{"points":null}}`},
+		{"empty", `{"result":{"points":[]}}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e, d, f := direct8(t, 1)
+			f.desc["lexical_schema"] = core.LexicalSchema
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if strings.HasSuffix(r.URL.Path, "/points/query") {
+					fmt.Fprint(w, tc.reply)
+					return
+				}
+				f.serve(w, r)
+			}))
+			defer srv.Close()
+			d.Q.Endpoint.URL = srv.URL
+			for _, route := range []string{"native", "scoped", "sparse"} {
+				t.Run(route, func(t *testing.T) {
+					action := "search.semantic"
+					q := core.Request{Kbs: []string{"demo"}, Q: "needle"}
+					if route == "scoped" {
+						q.Filters = []core.Filter{{Field: "path", Op: "prefix", Value: "file-000.md"}}
+					} else if route == "sparse" {
+						off := false
+						action, q.Semantic = "+ask", &off
+					}
+					result, err := e.Run(ctx, action, q, "tester")
+					if tc.name == "empty" {
+						must(t, err)
+					} else {
+						code(t, err, "BACKEND_UNAVAILABLE")
+					}
+					if result.Returned != 0 || result.Handle != "" {
+						t.Fatal("unexpected result or scope")
+					}
+				})
+			}
+		})
 	}
 }

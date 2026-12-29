@@ -104,11 +104,32 @@ func (q *Qdrant) Label() string    { return "qdrant_cosine" }
 func (q *Qdrant) Search(ctx context.Context, v core.View, text string) ([]core.Ranked, error) {
 	return q.searchCollection(ctx, v, text, "")
 }
-func (q *Qdrant) searchCollection(ctx context.Context, v core.View, text, physical string) ([]core.Ranked, error) {
-	vec, _, e := q.Embed.Embed(ctx, []string{text}, true)
-	if e != nil {
-		return nil, e
+
+// 检索零命中应返回空数组。缺少结果或 points 为 null 时无法判断是否命中。
+func (q *Qdrant) queryPoints(ctx context.Context, collection string, body map[string]any) ([]directPoint, error) {
+	var res struct {
+		Result struct {
+			Points []directPoint `json:"points"`
+		} `json:"result"`
 	}
+	if err := q.call(ctx, "POST", "/collections/"+collection+"/points/query", body, &res); err != nil {
+		return nil, err
+	}
+	if res.Result.Points == nil {
+		return nil, core.Err("BACKEND_UNAVAILABLE", "missing points in Qdrant query response", 503)
+	}
+	seen := make(map[string]bool, len(res.Result.Points))
+	for _, p := range res.Result.Points {
+		if p.ID == "" || seen[p.ID] {
+			return nil, core.Err("BACKEND_UNAVAILABLE", "missing or duplicate point in Qdrant query response", 503)
+		}
+		seen[p.ID] = true
+	}
+	return res.Result.Points, nil
+}
+
+func (q *Qdrant) searchCollection(ctx context.Context, v core.View, text, physical string) ([]core.Ranked, error) {
+	generation := q.Embed.Config.SemanticID()
 	perCollection := map[string][]string{}
 	for _, d := range v.Documents {
 		collection := physical
@@ -119,11 +140,15 @@ func (q *Qdrant) searchCollection(ctx context.Context, v core.View, text, physic
 			collection = q.Collection(d.KB)
 		}
 		for _, c := range d.Chunks {
-			if c.Generation != q.Embed.Config.SemanticID() {
+			if c.Generation != generation {
 				return nil, core.Err("MODEL_MISMATCH", "active file uses a different embedding profile", 409)
 			}
 			perCollection[collection] = append(perCollection[collection], c.ID)
 		}
+	}
+	vec, _, e := q.Embed.Embed(ctx, []string{text}, true)
+	if e != nil {
+		return nil, e
 	}
 	out := []core.Ranked{}
 	for collection, ids := range perCollection {
@@ -132,19 +157,18 @@ func (q *Qdrant) searchCollection(ctx context.Context, v core.View, text, physic
 			if end > len(ids) {
 				end = len(ids)
 			}
-			var res struct {
-				Result struct {
-					Points []struct {
-						ID    string  `json:"id"`
-						Score float64 `json:"score"`
-					} `json:"points"`
-				} `json:"result"`
-			}
-			e = q.call(ctx, "POST", "/collections/"+collection+"/points/query", map[string]any{"query": vec[0], "filter": map[string]any{"must": []any{map[string]any{"has_id": ids[start:end]}}}, "limit": 200, "with_payload": false}, &res)
+			points, e := q.queryPoints(ctx, collection, map[string]any{"query": vec[0], "filter": map[string]any{"must": []any{map[string]any{"has_id": ids[start:end]}}}, "limit": 200, "with_payload": false})
 			if e != nil {
 				return nil, e
 			}
-			for _, p := range res.Result.Points {
+			allowed := make(map[string]bool, end-start)
+			for _, id := range ids[start:end] {
+				allowed[id] = true
+			}
+			for _, p := range points {
+				if !allowed[p.ID] {
+					return nil, core.Err("BACKEND_FILTER_MISMATCH", "Qdrant returned a point outside the requested batch", 503)
+				}
 				out = append(out, core.Ranked{ID: p.ID, Score: p.Score})
 			}
 		}

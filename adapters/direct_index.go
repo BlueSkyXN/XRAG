@@ -342,6 +342,7 @@ func (d *Direct) selectIndex(ctx context.Context, action string, q core.Request,
 		filter["must"] = append(filter["must"].([]any), map[string]any{"has_id": ids})
 	}
 	var pts []directPoint
+	var generation string
 	metric := core.Unknown("chunks", "live backend query")
 	out.Metric = &metric
 	if action == "search.lexical" {
@@ -349,16 +350,10 @@ func (d *Direct) selectIndex(ctx context.Context, action string, q core.Request,
 		if len(vec.Indices) == 0 {
 			return out, core.Err("INVALID_ARGUMENT", "query needs at least one term", 400)
 		}
-		var res struct {
-			Result struct {
-				Points []directPoint `json:"points"`
-			} `json:"result"`
-		}
-		e = d.Q.call(ctx, "POST", "/collections/"+d.Collection+"/points/query", map[string]any{"using": core.LexicalVectorName, "query": vec, "filter": filter, "limit": min(core.DefaultAskCandidateWindow, capacity), "with_payload": directMetadataFields, "with_vector": false}, &res)
+		pts, e = d.Q.queryPoints(ctx, d.Collection, map[string]any{"using": core.LexicalVectorName, "query": vec, "filter": filter, "limit": min(core.DefaultAskCandidateWindow, capacity), "with_payload": directMetadataFields, "with_vector": false})
 		if e != nil {
 			return out, e
 		}
-		pts = res.Result.Points
 	} else if action == "search.semantic" {
 		if d.Q.Embed == nil {
 			return out, core.Err("CAPABILITY_UNAVAILABLE", "direct semantic requires its matching embedding model", 422)
@@ -367,16 +362,11 @@ func (d *Direct) selectIndex(ctx context.Context, action string, q core.Request,
 		if er != nil {
 			return out, er
 		}
-		var res struct {
-			Result struct {
-				Points []directPoint `json:"points"`
-			} `json:"result"`
-		}
-		e = d.Q.call(ctx, "POST", "/collections/"+d.Collection+"/points/query", map[string]any{"query": vec[0], "filter": filter, "limit": min(core.DefaultAskCandidateWindow, capacity), "with_payload": directMetadataFields, "with_vector": false}, &res)
+		generation = d.Q.Embed.Config.SemanticID()
+		pts, e = d.Q.queryPoints(ctx, d.Collection, map[string]any{"query": vec[0], "filter": filter, "limit": min(core.DefaultAskCandidateWindow, capacity), "with_payload": directMetadataFields, "with_vector": false})
 		if e != nil {
 			return out, e
 		}
-		pts = res.Result.Points
 		out.Approximate = true
 	} else {
 		must := filter["must"].([]any)
@@ -398,20 +388,18 @@ func (d *Direct) selectIndex(ctx context.Context, action string, q core.Request,
 	for _, id := range ids {
 		allowed[id] = true
 	}
-	seen := map[string]bool{}
 	per := map[string]int{}
 	items := []core.Item{}
 	for _, p := range pts {
 		if ids != nil && !allowed[p.ID] {
 			return out, core.Err("BACKEND_FILTER_MISMATCH", "backend returned a candidate outside the requested scope", 503)
 		}
-		if seen[p.ID] {
-			return out, core.Err("BACKEND_UNAVAILABLE", "duplicate candidate", 503)
-		}
-		seen[p.ID] = true
 		c, er := d.point(p)
 		if er != nil {
 			return out, er
+		}
+		if generation != "" && c.Generation != generation {
+			return out, core.Err("MODEL_MISMATCH", "Qdrant point uses a different embedding profile", 409)
 		}
 		ok, er := core.MatchesFilters(c, q.Filters)
 		if er != nil {

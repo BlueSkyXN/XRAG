@@ -1029,7 +1029,7 @@ func (e *Engine) Run(ctx context.Context, action string, q Request, owner string
 					h.View = View{}
 					for _, id := range selected {
 						if c, ok := chunks[id]; ok {
-							h.Refs = append(h.Refs, Ref{Origin: view.Origin, KB: c.KB, Path: c.Path, Edition: c.Edition, FileHash: c.FileHash, ChunkID: c.ID})
+							h.Refs = append(h.Refs, chunkRef(view.Origin, c))
 						}
 					}
 				}
