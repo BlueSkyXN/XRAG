@@ -354,6 +354,20 @@ class FailureAttributionTest(unittest.TestCase):
         self.group_c = ae.CONTROL_GROUPS['C']
         self.budget = ae.BudgetTracker(ae.BudgetConfig()).snapshot()
 
+    def test_file_grouping_supports_exact_count_but_not_incomplete_enumeration(self):
+        expected = {'value': 3, 'unit': 'files'}
+        for attrs, count, complete in [
+            ({}, True, True),
+            ({'display_truncated': True}, True, False),
+            ({'approximate': True}, False, False),
+            ({'scope_basis': 'candidate'}, False, False),
+            ({'execution_partial': True}, False, False),
+        ]:
+            trace = [_make_record(tool='files_grep', total=_exact_total(3, 'files'),
+                                  coverage={'execution_partial': False, **attrs})]
+            self.assertEqual(self.grader._trace_supports_count(trace, self.group_c, expected), count)
+            self.assertEqual(self.grader._trace_supports_complete_set(trace, self.group_c), complete)
+
     def test_clean_pass_has_zero_failure_attributions(self):
         case = CASES_BY_ID['agent-neg-02']
         trace = [

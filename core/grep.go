@@ -24,13 +24,17 @@ func allowedSpans(d Document, selected map[string]Chunk, length int) [][2]int {
 	return spans
 }
 
+// 续扫用的表达式在一次查询内按需编译，逐行匹配时也可复用。
+type grepMatcher struct {
+	re, continuation *regexp.Regexp
+}
+
 // 零宽命中不占结果名额。即使一行一个空匹配，也只保留有限的一批偏移。
-func grepMatchIndices(ctx context.Context, re *regexp.Regexp, text string, limit int) ([][]int, error) {
+func (g *grepMatcher) matchIndices(ctx context.Context, text string, limit int, firstOnly bool) ([][]int, error) {
 	n := min(limit, len(text)) + 1
-	batch := re.FindAllStringIndex(text, n)
+	batch := g.re.FindAllStringIndex(text, n)
 	hits := batch[:0]
 	base := 0
-	var continuation *regexp.Regexp
 	for {
 		end, empty := 0, false
 		for _, hit := range batch {
@@ -43,6 +47,9 @@ func grepMatchIndices(ctx context.Context, re *regexp.Regexp, text string, limit
 			}
 			hit[0], hit[1] = base+hit[0], end
 			hits = append(hits, hit)
+			if firstOnly {
+				return hits, nil
+			}
 		}
 		if len(batch) < n || end >= len(text) {
 			return hits, ctx.Err()
@@ -58,20 +65,46 @@ func grepMatchIndices(ctx context.Context, re *regexp.Regexp, text string, limit
 		}
 		_, width := utf8.DecodeLastRuneInString(text[:end])
 		base = end - width
-		if continuation == nil {
+		if g.continuation == nil {
 			var err error
-			continuation, err = regexp.Compile(`(?s:\A.)|` + re.String())
+			g.continuation, err = regexp.Compile(`(?s:\A.)|` + g.re.String())
 			if err != nil {
 				return nil, Err("INVALID_ARGUMENT", "expression too complex for a bounded grep", 400)
 			}
 		}
 		n = 1024
-		batch = continuation.FindAllStringIndex(text[base:], n+1)[1:]
+		batch = g.continuation.FindAllStringIndex(text[base:], n+1)[1:]
 	}
 }
 
-func grepDocument(ctx context.Context, re *regexp.Regexp, d Document, origin string, selected map[string]Chunk, whole bool, limit int) ([]Item, error) {
+// 按行查找只在可见区间内切行，不把匹配模式改写成 .*pattern.*。
+// 同一行出现再多次也只占一个名额，文件模式命中后无需继续枚举。
+func (g *grepMatcher) walkLines(ctx context.Context, text string, filesOnly bool, emit func(int, int) error) error {
+	for pos := 0; pos < len(text); {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		line, _, _ := strings.Cut(text[pos:], "\n")
+		end := pos + len(line)
+		if line != "" {
+			match, err := g.matchIndices(ctx, line, 1, true)
+			if err != nil {
+				return err
+			}
+			if len(match) > 0 {
+				if err := emit(pos, end); err != nil || filesOnly {
+					return err
+				}
+			}
+		}
+		pos = end + 1
+	}
+	return ctx.Err()
+}
+
+func (g *grepMatcher) document(ctx context.Context, d Document, origin string, selected map[string]Chunk, whole bool, unit string, limit int) ([]Item, error) {
 	var hits []Item
+	remaining := limit
 	// RE2 返回字节偏移，引用使用 Unicode 字符偏移。只扫描上次命中之后的文本，
 	// 避免每个命中都从文件头重新计算行号和字符数。
 	scan := func(text string, start, line int) error {
@@ -79,23 +112,39 @@ func grepDocument(ctx context.Context, re *regexp.Regexp, d Document, origin str
 			return err
 		}
 		prev := 0
-		indices, err := grepMatchIndices(ctx, re, text, limit-len(hits))
-		if err != nil {
-			return err
-		}
-		for _, hit := range indices {
-			gap, value := text[prev:hit[0]], text[hit[0]:hit[1]]
+		emit := func(from, to int) error {
+			gap, value := text[prev:from], text[from:to]
 			lo := start + utf8.RuneCountInString(gap)
 			hi := lo + utf8.RuneCountInString(value)
 			line += strings.Count(gap, "\n")
+			// 一行内不连续的已选块分开匹配，续查保留所有命中块，容量只计一行。
+			if unit != "lines" || len(hits) == 0 || hits[len(hits)-1].LineStart != line {
+				remaining--
+				if remaining < 0 {
+					return Err("RESULT_TOO_LARGE", "grep result count exceeds capacity; narrow scope", 422)
+				}
+			}
 			ref := Ref{Origin: origin, KB: d.KB, Path: d.Path, Edition: d.Edition, FileHash: d.FileHash, RangeStart: &lo, RangeEnd: &hi}
 			hits = append(hits, Item{
 				Kind: "match", KB: d.KB, Path: d.Path, Edition: d.Edition, FileHash: d.FileHash, Title: d.Title,
 				Text: value, LineStart: line, LineEnd: line + strings.Count(strings.TrimSuffix(value, "\n"), "\n"),
 				CharStart: lo, CharEnd: hi, Ref: EncodeRef(ref),
 			})
-			prev, start = hit[1], hi
+			prev, start = to, hi
 			line += strings.Count(value, "\n")
+			return nil
+		}
+		if unit != "matches" {
+			return g.walkLines(ctx, text, unit == "files", emit)
+		}
+		indices, err := g.matchIndices(ctx, text, remaining, false)
+		if err != nil {
+			return err
+		}
+		for _, hit := range indices {
+			if err := emit(hit[0], hit[1]); err != nil {
+				return err
+			}
 		}
 		return ctx.Err()
 	}
@@ -113,6 +162,9 @@ func grepDocument(ctx context.Context, re *regexp.Regexp, d Document, origin str
 		}
 		if err := scan(string(runes[span[0]:span[1]]), span[0], line); err != nil {
 			return nil, err
+		}
+		if unit == "files" && len(hits) != 0 {
+			break
 		}
 		prev = span[0]
 	}

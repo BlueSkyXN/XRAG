@@ -164,6 +164,9 @@ func PlanQuery(action string, q Request, caps PlanCapabilities, capacity int) (Q
 	if q.CountBy == "files" && caps.Mode == "direct" {
 		return QueryPlan{}, Err("CAPABILITY_UNAVAILABLE", "direct mode cannot count files; use Server or local", 422)
 	}
+	if q.GrepUnit != "" && (action != "files.grep" || (q.GrepUnit != "matches" && q.GrepUnit != "lines" && q.GrepUnit != "files")) {
+		return QueryPlan{}, Err("INVALID_ARGUMENT", "use grep_unit=matches, lines or files with files.grep", 400)
+	}
 	if action == "files.read" && (q.Length > 100000 || q.ContextLines < 0 || q.ContextLines > 500) {
 		return QueryPlan{}, Err("INVALID_ARGUMENT", "length must be at most 100000 and context_lines between 0 and 500", 400)
 	}

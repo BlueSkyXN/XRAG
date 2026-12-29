@@ -41,7 +41,7 @@
     "cli": "files grep",
     "tool": "files_grep",
     "group": "files",
-    "description": "在完整原文上做 RE2 正则匹配，可跨分块，适合找多种写法的编号或固定格式文本。total 是匹配次数。",
+    "description": "按 RE2 正则查原文。看上下文用 grep_unit=lines，一次返回命中行。统计并列出文件用 grep_unit=files，每份只给首个命中行。默认返回各处匹配，可跨行。精确统计加 require_complete=true。",
     "input": "files_grep.json"
   },
   {

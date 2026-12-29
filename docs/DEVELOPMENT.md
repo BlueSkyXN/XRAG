@@ -82,7 +82,9 @@ python3 scripts/route_eval.py --report /tmp/xrag-route-eval.json --summary /tmp/
 
 题集与合成资料在 [examples/route-eval/](../examples/route-eval/)，覆盖精确编号、模糊描述、实体关系、组合条件、统计、无答案和版本。脚本构建当前源码，启动临时 Server 与本机模拟模型，通过 MCP 运行各条路线，记录命中、计数、出处、步数、延迟和模型调用次数。Server 使用同语料的两个知识库，分别启用和关闭语义检索，另跑 Local。Direct 需要单独的 Qdrant 环境。
 
-要覆盖自动补查，两次运行都加 `--enable-c3`。保持题集、评分规则、随机种子和干扰文档数一致，把两次的 JSON 报告分别保存后比较。例如：
+要比较直接数文件的两种查法，加 `--compare-counts`。脚本为四道统计题追加 `keyword_files` 和 `grep_files`，分别用严格关键词和带 `\b` 边界的 RE2 表达式。两条路线都只取一条样例，按 `total` 核对完整文件数。`count-02` 问的是块数，返回 3 份文件不能算答对 5 个块。两种匹配规则只在这些样例上对照，含连接符的标识符等情况可能得到不同结果。
+
+要覆盖自动补查，两次运行都加 `--enable-c3`。保持题集、评分规则、路线开关、随机种子和干扰文档数一致，把两次的 JSON 报告分别保存后比较。例如：
 
 ```bash
 python3 -B scripts/route_eval.py --diff local/before-routes.json local/after-routes.json \

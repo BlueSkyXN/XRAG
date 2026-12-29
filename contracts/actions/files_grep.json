@@ -3,6 +3,11 @@
   "title": "files.grep",
   "type": "object",
   "properties": {
+    "grep_unit": {
+      "type": "string",
+      "enum": ["matches", "lines", "files"],
+      "description": "列表和总数的单位。matches（默认）按匹配区间，可跨行。lines 逐行匹配并返回命中行，同行只计一次。files 逐行匹配，每个文件版只返回首个命中行，续查保留命中文件在原范围内的内容。"
+    },
     "compact": {
       "description": "省略重复标识和常规诊断，默认关闭。",
       "type": "boolean"
@@ -67,7 +72,7 @@
       "maximum": 200000
     },
     "save_scope": {
-      "description": "auto（默认）仅在全部命中可用块表示且能完整保存时返回 handle。required 在匹配落到块外时报 CAPABILITY_UNAVAILABLE，超容量时报 HANDLE_TOO_LARGE。none 或零命中不返回 handle。",
+      "description": "auto（默认）在能完整保存时返回 handle。matches 和 lines 保存命中所在块，files 保留命中文件的原有范围。required 无法保存时会报错。none 或零命中不返回 handle。",
       "type": "string",
       "enum": [
         "auto",

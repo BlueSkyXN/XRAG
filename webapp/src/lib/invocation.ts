@@ -21,6 +21,7 @@ const flags: Record<string, string> = {
   max_chars: 'max-chars',
   count_by: 'count-by',
   include_evidence: 'include-evidence',
+  grep_unit: 'grep-unit',
   compact: 'compact',
   length: 'length',
   offset: 'offset',

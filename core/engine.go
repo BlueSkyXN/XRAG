@@ -410,24 +410,43 @@ func (e *Engine) Run(ctx context.Context, action string, q Request, owner string
 		if er != nil {
 			return resp, Err("INVALID_ARGUMENT", "invalid RE2 regular expression", 400)
 		}
-		unit = "matches"
+		matcher := grepMatcher{re: re}
+		unit = q.GrepUnit
+		if unit == "" {
+			unit = "matches"
+		}
+		treeWholeFiles = unit == "files" && fileScope
 		canSave := true
 		for _, d := range view.Documents {
-			fg := files[docIdentityKey(d)]
-			if fg == nil || (fg.totalChunks > 0 && len(fg.chunkIDs) == 0) {
+			key := docIdentityKey(d)
+			fg := files[key]
+			if fg == nil || matchedFileKeys[key] || (fg.totalChunks > 0 && len(fg.chunkIDs) == 0) {
 				continue
 			}
 			whole := fileScope && len(fg.chunkIDs) == fg.totalChunks
-			hits, er := grepDocument(ctx, re, d, view.Origin, chunks, whole, plan.Capacity-len(items))
+			hits, er := matcher.document(ctx, d, view.Origin, chunks, whole, unit, plan.Capacity-len(items))
 			if er != nil {
 				return resp, er
 			}
-			items = append(items, hits...)
-			if q.SaveScope != "none" && len(hits) > 0 {
+			if len(hits) == 0 {
+				continue
+			}
+			if unit == "files" {
+				// 首个命中行供核实，续查范围沿用命中文件原本可见的部分。
+				matchedFileKeys[key] = true
+				treeWholeFiles = treeWholeFiles && whole
+				if q.SaveScope != "none" {
+					selected = append(selected, fg.chunkIDs...)
+				}
+			} else if q.SaveScope != "none" {
 				ids, covered := grepChunks(d.Chunks, hits, chunks)
 				selected = append(selected, ids...)
 				canSave = canSave && covered
 			}
+			if unit == "lines" {
+				hits = slices.CompactFunc(hits, func(a, b Item) bool { return a.LineStart == b.LineStart })
+			}
+			items = append(items, hits...)
 		}
 		if !canSave {
 			if q.SaveScope == "required" {
@@ -902,12 +921,16 @@ func (e *Engine) Run(ctx context.Context, action string, q Request, owner string
 		} else {
 			var h scopeData
 			if treeWholeFiles {
-				if view.Compact {
+				if _, indexed := e.Repo.(IndexedReader); view.Compact || (indexed && action == "files.grep" && e.Mode == "server") {
 					refs := make([]Ref, 0, len(items))
 					for _, it := range items {
 						r, er := DecodeRef(it.Ref)
 						if er != nil {
 							return resp, er
+						}
+						// files.grep 的行引用只用于展示，整文件范围固定到该文件版。
+						if action == "files.grep" {
+							r.RangeStart, r.RangeEnd = nil, nil
 						}
 						refs = append(refs, r)
 					}

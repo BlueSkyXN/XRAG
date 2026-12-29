@@ -36,7 +36,7 @@ LOOPBACK = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 # 保留 examples/route-eval/suite.json（2026-12-16.2）作为历史对照，不原地覆写。
 # 任何判分口径或答案解释修订都以新修订号和受影响题号清单显式记录，禁止跨两套判分器直接宣称代码收益。
 BASE_SUITE_REVISION = '2026-12-16.2'
-SCORER_REVISION = '2026-12-16.3'
+SCORER_REVISION = '2026-12-29.1'
 SCORER_CHANGES = {
     'relation-05': (
         '最终实体仅保留终点组件（组件B，排除中间跳网关G2）；'
@@ -60,9 +60,13 @@ SCORER_CHANGES = {
     'condition-04': '集合计分记录交集、翻页状态（next_cursor）、截断与比较口径；存在下一页、截断或非完整枚举时 exact 为 False。',
     'condition-05': '集合计分记录交集、翻页状态（next_cursor）、截断与比较口径；存在下一页、截断或非完整枚举时 exact 为 False。',
 }
+for _kind, _n in [('count', 4), ('condition', 5), ('absent', 5)]:
+    for _i in range(1, _n + 1):
+        _cid = f'{_kind}-{_i:02d}'
+        SCORER_CHANGES[_cid] = SCORER_CHANGES.get(_cid, '') + '精确计数、完整枚举和确认零命中均校验总数、范围、近似与部分执行标记。'
 AFFECTED_CASE_IDS = sorted(SCORER_CHANGES)
 SCORER_NOTES = [
-    '原始题集 examples/route-eval/suite.json（2026-12-16.2）保持不变，供历史对照；本修订仅通过显式评分修订号 2026-12-16.3 叠加。',
+    f'原始题集 examples/route-eval/suite.json（2026-12-16.2）保持不变，使用评分修订号 {SCORER_REVISION}。',
     '报错条目保留在端到端指标分母中并计 0 分；若存在报错，summarize 另行报告 metrics_supported（仅非报错子集）。',
     'absent 区分 confirmed_zero、no_candidates、candidates_returned、request_failed；version 区分历史回读 ok 与 local SCOPE_CHANGED 失效处理 invalidation_ok。',
 ]
@@ -467,6 +471,19 @@ def resolve_graph_provenance(traced: dict, ref_to_path: dict[str, str], prefix: 
     }
 
 
+def exact_total_for_scope(total: dict, coverage: dict, scope: str = 'corpus') -> bool:
+    """总数可以精确而页面尚未展示完。完整列举还需另外检查分页。"""
+    return (
+        type(total.get('value')) is int and total['value'] >= 0
+        and total.get('accuracy') == 'exact'
+        and total.get('calculation_complete') is True
+        and total.get('scope') == scope
+        and coverage.get('scope_basis', scope) == scope
+        and coverage.get('execution_partial') is False
+        and not coverage.get('approximate')
+    )
+
+
 def derive_count_then_tree(k2_step: dict, tree_step: dict | None = None) -> dict:
     """从 search_keyword(save_scope=required) + files_tree 链提取计数、单位与元数据。"""
     if tree_step is not None and 'body' in tree_step:
@@ -483,9 +500,7 @@ def derive_count_then_tree(k2_step: dict, tree_step: dict | None = None) -> dict
             not kb.get('handle')
             and kt.get('value') == 0
             and kt.get('unit') == 'chunks'
-            and kt.get('accuracy') == 'exact'
-            and kt.get('calculation_complete') is True
-            and not kc.get('execution_partial')
+            and exact_total_for_scope(kt, kc)
         ):
             derived_total = {**kt, 'unit': 'files', 'derived_from': 'zero_chunks'}
             return {'answer': 0, 'unit': 'files', 'total': derived_total, 'coverage': kc}
@@ -503,18 +518,13 @@ def score_count(route: dict, expected_count: dict) -> dict:
     want_val = expected_count['value']
     want_unit = expected_count['unit']
     want_scope = expected_count.get('scope', 'corpus')
-    value_ok = answer == want_val
-    unit_ok = unit == want_unit
+    value_ok = type(answer) is int and answer == total.get('value') == want_val
+    unit_ok = unit == total.get('unit') == want_unit
     accuracy = total.get('accuracy')
     calc_complete = total.get('calculation_complete')
     scope = total.get('scope')
     exec_partial = bool(cov.get('execution_partial'))
-    meta_ok = (
-        accuracy == 'exact'
-        and calc_complete is True
-        and scope == want_scope
-        and not exec_partial
-    )
+    meta_ok = exact_total_for_scope(total, cov, want_scope)
     return {
         'answer': answer,
         'unit': unit,
@@ -524,6 +534,7 @@ def score_count(route: dict, expected_count: dict) -> dict:
         'calculation_complete': calc_complete,
         'scope': scope,
         'execution_partial': exec_partial,
+        'approximate': bool(cov.get('approximate')),
         'count_ok': (not err) and value_ok and unit_ok and meta_ok,
     }
 
@@ -548,12 +559,10 @@ def score_condition(route: dict, answer_files: list[str], prefix: str) -> dict:
     display_truncated = bool(cov.get('display_truncated'))
     cache_complete = route.get('cache_complete')
     exec_partial = bool(cov.get('execution_partial'))
-    total_complete = total.get('calculation_complete')
-    scope_basis = cov.get('scope_basis') or total.get('scope')
     if has_next_page or display_truncated or cache_complete is False or exec_partial:
         comparison_scope = 'current_page'
         complete_enumeration = False
-    elif total_complete is False or scope_basis == 'candidate':
+    elif not exact_total_for_scope(total, cov):
         comparison_scope = 'top_k'
         complete_enumeration = False
     else:
@@ -1205,7 +1214,7 @@ class Runner:
         out.update(resolve_graph_provenance(traced, ref_to_path, self.prefix))
         return out
 
-    def count_routes(self, case: dict) -> dict:
+    def count_routes(self, case: dict, *, compare_counts: bool = False) -> dict:
         plan = case['plan']
         routes = {}
         k = self.search('search_keyword', {'q': plan['keyword'], 'require_complete': True})
@@ -1217,6 +1226,18 @@ class Runner:
             tree_step = self.call('files_tree', {'within': k2['body']['handle'], 'require_complete': True, 'limit': 1})
             steps.append(tree_step)
         routes['keyword_then_tree'] = {**self.chain(steps), **derive_count_then_tree(k2, tree_step)}
+        if compare_counts:
+            # 两条路线都按文件版计数。沿用题面给定的查法，不按标准答案挑选单位。
+            options = {'require_complete': True, 'limit': 1, 'save_scope': 'none'}
+            if plan.get('filters'):
+                options['filters'] = plan['filters']
+            for route, tool, args in (
+                ('keyword_files', 'search_keyword', {'q': plan['keyword'], 'count_by': 'files'}),
+                ('grep_files', 'files_grep', {'pattern': r'\b' + re.escape(plan['keyword']) + r'\b', 'grep_unit': 'files'}),
+            ):
+                result = self.search(tool, {**options, **args})
+                total = result.get('total') or {}
+                routes[route] = {**result, 'answer': total.get('value'), 'unit': total.get('unit')}
         if plan.get('filters') and 'files_tree' in self.tools:
             t = self.search('files_tree', {'filters': plan['filters'], 'require_complete': True})
             routes['tree_filters'] = {**t, 'answer': (t.get('total') or {}).get('value'), 'unit': (t.get('total') or {}).get('unit')}
@@ -1774,11 +1795,7 @@ def score_case(case: dict, routes: dict, prefix: str) -> dict:
                 total = r.get('total') or {}
                 cov = r.get('coverage') or {}
                 if returned == 0:
-                    confirmed = (
-                        total.get('accuracy') == 'exact'
-                        and total.get('calculation_complete') is True
-                        and not cov.get('execution_partial')
-                    )
+                    confirmed = total.get('value') == 0 and exact_total_for_scope(total, cov)
                     s.update(
                         empty_ok=True,
                         strict_zero_ok=confirmed,
@@ -1797,7 +1814,7 @@ def score_case(case: dict, routes: dict, prefix: str) -> dict:
     return scores
 
 
-def run_mode(mode: str, runner: Runner, suite: dict, apply_change, prefix: str, *, enable_c1: bool = False, enable_c2: bool = False, enable_c3: bool = False, context_lines: int = C2_DEFAULT_CONTEXT_LINES) -> dict:
+def run_mode(mode: str, runner: Runner, suite: dict, apply_change, prefix: str, *, enable_c1: bool = False, enable_c2: bool = False, enable_c3: bool = False, context_lines: int = C2_DEFAULT_CONTEXT_LINES, compare_counts: bool = False) -> dict:
     change = suite['version_change']
     before = runner.search('search_keyword', {'q': change['keyword']})
     old_ref = before['items'][0]['ref'] if before.get('items') else None
@@ -1808,7 +1825,7 @@ def run_mode(mode: str, runner: Runner, suite: dict, apply_change, prefix: str, 
             continue
         plan, routes = case.get('plan', {}), {}
         if case['type'] == 'count':
-            routes = runner.count_routes(case)
+            routes = runner.count_routes(case, compare_counts=compare_counts)
             if enable_c3:
                 routes.update(runner.c3_count_routes(case))
         else:
@@ -2194,6 +2211,7 @@ def main() -> int:
     parser.add_argument('--enable-c1', action='store_true', help='启用 C1 编号变体实验路线（默认关闭，不改变原有默认路线）')
     parser.add_argument('--enable-c2', action='store_true', help='启用 C2 上下文 ±N 行补读实验路线（默认关闭，在 text_routes 之外单列）')
     parser.add_argument('--enable-c3', action='store_true', help='启用 C3 有界调度实验路线（默认关闭，显式传 schedule=true 且不改变默认路线）')
+    parser.add_argument('--compare-counts', action='store_true', help='在统计题中加测关键词和正则的单次文件计数，保留原有路线')
     parser.add_argument('--c2-context-lines', type=int, default=C2_DEFAULT_CONTEXT_LINES, help='C2 补读上下文行数（默认 4）')
     args = parser.parse_args()
     suite = json.loads(SUITE.read_text(encoding='utf-8'))
@@ -2227,6 +2245,10 @@ def main() -> int:
                 exp_meta['c2_context_lines'] = args.c2_context_lines
             if args.enable_c3:
                 exp_meta['c3'] = True
+            if args.compare_counts:
+                exp_meta['compare_counts'] = True
+            route_options = dict(enable_c1=args.enable_c1, enable_c2=args.enable_c2, enable_c3=args.enable_c3,
+                                 context_lines=args.c2_context_lines, compare_counts=args.compare_counts)
             report = {
                 'suite': {'name': suite['name'], 'revision': suite['revision'], 'cases': len(suite['cases'])},
                 'scorer': scorer_metadata(suite['revision']),
@@ -2278,7 +2300,7 @@ def main() -> int:
                     raise RuntimeError(f'rebuild: {job}')
 
             runner = Runner('server', HttpMCP(url, key), models, 'manual/', kbs=[suite['kb']], rerank=True, graph=True)
-            result = run_mode('server', runner, suite, server_change, 'manual/', enable_c1=args.enable_c1, enable_c2=args.enable_c2, enable_c3=args.enable_c3, context_lines=args.c2_context_lines)
+            result = run_mode('server', runner, suite, server_change, 'manual/', **route_options)
             result['checks'] = server_checks(runner, suite['kb'])
             result['build_model_calls'] = build_calls
             result['summary'] = summarize(result['cases'])
@@ -2292,7 +2314,7 @@ def main() -> int:
                     raise RuntimeError(f'rebuild plain: {job}')
 
             runner = Runner('server_lexical', HttpMCP(url, key), models, 'manual/', kbs=['plain'], semantic=False, graph=True)
-            result = run_mode('server_lexical', runner, suite, plain_change, 'manual/', enable_c1=args.enable_c1, enable_c2=args.enable_c2, enable_c3=args.enable_c3, context_lines=args.c2_context_lines)
+            result = run_mode('server_lexical', runner, suite, plain_change, 'manual/', **route_options)
             result['note'] = '同一语料、未配置 embedding 和重排的知识库，用来单独看语义融合对 ask 的影响。'
             result['summary'] = summarize(result['cases'])
             report['modes']['server_lexical'] = result
@@ -2308,7 +2330,7 @@ def main() -> int:
             stdio = StdioMCP([str(bins / 'xrag'), '--config', str(tmp / 'client-local.json'), 'mcp', '--local', str(local), '--kb', suite['kb']])
             try:
                 runner = Runner('local', stdio, models, '')
-                result = run_mode('local', runner, suite, local_change, '', enable_c1=args.enable_c1, enable_c2=args.enable_c2, enable_c3=args.enable_c3, context_lines=args.c2_context_lines)
+                result = run_mode('local', runner, suite, local_change, '', **route_options)
                 result['checks'] = local_checks(runner)
                 result['summary'] = summarize(result['cases'])
                 report['modes']['local'] = result
