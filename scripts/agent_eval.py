@@ -39,7 +39,7 @@ import route_eval as reval
 ROOT = SCRIPT_DIR.parent
 AGENT_CASES_PATH = ROOT / 'examples/route-eval/agent_cases.json'
 SKILL_PATH = ROOT / 'skills/xrag-retrieval/SKILL.md'
-HARNESS_REVISION = '2026-12-29.c4.5'
+HARNESS_REVISION = '2026-12-29.c4.6'
 
 FAILURE_CATEGORIES = (
     'not_found',
@@ -76,6 +76,7 @@ FORBIDDEN_EXECUTOR_KEYS = frozenset({
     'expected_entities',
     'excluded_entities',
     'required_evidence',
+    'recurrence_by_entity',
     'required_version_tag',
     'require_explicit_read',
     'requires_version_history',
@@ -2201,14 +2202,16 @@ class DeterministicPolicyExecutor(AgentExecutor):
             items = list((sr.get('data') or {}).get('items') or [])
             if 'files_grep' in tools_by_name and (cues['wants_variants'] or not items):
                 pat = _fullwidth_variant_regex(code)
-                gr = sandbox.call('files_grep', {'pattern': pat})
+                grep_args = {'pattern': pat}
+                if 'grep_unit' in tools_by_name['files_grep']['inputSchema'].get('properties', {}):
+                    grep_args['grep_unit'] = 'lines'
+                gr = sandbox.call('files_grep', grep_args)
                 g_items = (gr.get('data') or {}).get('items') or []
                 seen_paths = {it.get('path') for it in items if it.get('path')}
                 for gi in g_items:
                     gp = gi.get('path')
                     if gp and gp not in seen_paths:
                         items.append(gi)
-                        seen_paths.add(gp)
         elif supports_ask_semantic:
             # Groups C, E, F: identical `ask(q=code, semantic=False)` call; ONLY Group F passes real C3 `schedule=True`.
             ask_args: dict[str, Any] = {'q': code, 'semantic': False, 'limit': 10}
@@ -2230,7 +2233,6 @@ class DeterministicPolicyExecutor(AgentExecutor):
 
         snippets: list[str] = []
         cits: list[dict[str, Any]] = []
-        seen_cit_paths: set[str] = set()
         found_entities: list[str] = []
         for it in items[:4]:
             path = it.get('path') or ''
@@ -2249,11 +2251,12 @@ class DeterministicPolicyExecutor(AgentExecutor):
             if text:
                 sec = text.strip() if (it.get('kind') == 'match' or is_c3_variant) else self._extract_code_section(text, code)
                 snippets.append(sec)
-                if 'E-417' in sec and 'E-417' not in found_entities:
-                    found_entities.append('E-417')
-            if path and path not in seen_cit_paths:
-                seen_cit_paths.add(path)
-                cits.append({'path': path, 'ref': ref})
+                for spelling in _CODE_RX.findall(sec):
+                    if spelling.replace('-', '').upper() == code.replace('-', '').upper() and spelling not in found_entities:
+                        found_entities.append(spelling)
+            citation = {'path': path, 'ref': ref}
+            if path and citation not in cits:
+                cits.append(citation)
 
         if not found_entities:
             found_entities = [code]
@@ -2291,6 +2294,7 @@ class DeterministicPolicyExecutor(AgentExecutor):
         path = top.get('path') or ''
         ref = top.get('ref')
         text = (top.get('text') or '').strip()
+        citations = [{'path': path, 'ref': ref}] if path else []
         notes: list[str] = []
 
         # Group F: consume real server-side C3 context_readback output directly from +ask response
@@ -2302,36 +2306,28 @@ class DeterministicPolicyExecutor(AgentExecutor):
             notes.append(f'c3_action={action};stop={stop_reason}')
             if action == 'context_readback' and (stop_reason == 'completed' or stop_detail == 'adjacent_context_already_in_baseline'):
                 # 补回缺少的段落时，保留首轮已返回的同一版本原文。
-                same_file_parts = [
-                    it['text'].strip() for it in items[1:]
-                    if it.get('path') == path and it.get('kb') == top.get('kb')
-                    and it.get('edition_id') == top.get('edition_id') and (it.get('text') or '').strip()
-                ]
-                if same_file_parts:
-                    text = '\n'.join([text, *same_file_parts])
+                for it in items[1:]:
+                    if (it.get('path') == path and it.get('kb') == top.get('kb')
+                            and it.get('edition_id') == top.get('edition_id') and it.get('ref') and it.get('text')):
+                        text += '\n' + it['text'].strip()
+                        citations.append({'path': path, 'ref': it['ref']})
 
-        # Group D (Skill): explicit client-side files_read(context_lines=6) / full-file verification
-        if ref and 'files_read' in tools_by_name and has_skill_full_read:
-            rd = sandbox.call('files_read', {'ref': ref, 'context_lines': 6})
+        # 需要核对整篇时引用实际读到的文件版本，不能用现象段的 ref 代替邻段原文。
+        if path and 'files_read' in tools_by_name and has_skill_full_read:
+            args = {'path': path}
+            if top.get('kb'):
+                args['kbs'] = [top['kb']]
+            rd = sandbox.call('files_read', args)
             if rd.get('ok'):
                 d = (rd.get('data') or {}).get('data') or {}
-                win = (d.get('window') or {}).get('text') or ''
-                body = d.get('text') or ''
-                combined = '\n'.join(x for x in (body, win) if x)
-                if combined:
-                    text = combined
-                path = d.get('path') or path
-                if '处理' in question and '处理' not in text and path:
-                    rd_full = sandbox.call('files_read', {'path': path})
-                    if rd_full.get('ok'):
-                        ft = ((rd_full.get('data') or {}).get('data') or {}).get('text') or ''
-                        if ft:
-                            text = ft
+                if d.get('ref') and d.get('text') and d.get('edition_id') == top.get('edition_id'):
+                    text = d['text']
+                    citations = [{'path': path, 'ref': d['ref']}]
 
         return AgentSubmission(
             verdict='answered',
             answer=text,
-            citations=[{'path': path, 'ref': ref}] if path else [],
+            citations=citations,
             notes=notes,
         )
 
@@ -2347,6 +2343,44 @@ def canonical_path(path: str, prefix: str) -> str:
     if prefix and p.startswith(prefix):
         p = p[len(prefix):]
     return p
+
+
+def _recurrence_issues(answer: str, expected: dict[str, bool]) -> list[str]:
+    """逐个核对正文中的复发判断，不能只依据提交的实体列表。"""
+    if not expected:
+        return []
+    claims = {name: set() for name in expected}
+    for clause in re.split(r'[，,。；;！？\n]|但是|而|但', answer):
+        if '复发' not in clause:
+            continue
+        for name in expected:
+            if re.search(rf'(?<![A-Za-z0-9_]){re.escape(name)}(?![A-Za-z0-9_])', clause):
+                claims[name].add(not _is_negated_recurrence(clause))
+    return [f'recurrence_mismatch={name}' for name, positive in expected.items() if claims[name] != {positive}]
+
+
+def _evidence_sources(ev, reads, chunks, explicit_only):
+    """保留实际包含锚点的原文及其引用。上下文可以辅助判断，但单条引用只定位正文。"""
+    path, anchor = ev['path'], ev['anchor']
+    version = ev.get('version_tag')
+    direct = []
+    in_window = False
+    for rd in reads:
+        if rd['canon_path'] != path or (version and rd.get('version_tag') != version):
+            continue
+        if anchor in (rd.get('text') or ''):
+            direct.append(rd)
+        if anchor in (rd.get('window_text') or ''):
+            in_window = True
+    if not explicit_only and not version:
+        for ch in chunks:
+            if ch['canon_path'] != path or ch.get('kind') == 'file' or ch.get('content_truncated'):
+                continue
+            if ch.get('kind') == 'match' and ch.get('unit') not in ('lines', 'files'):
+                continue
+            if anchor in (ch.get('text') or ''):
+                direct.append(ch)
+    return direct, in_window
 
 
 class Grader:
@@ -2464,37 +2498,20 @@ class Grader:
         require_explicit_read = bool(rubric.get('require_explicit_read'))
         required_ev = rubric.get('required_evidence') or []
         evidence_status: list[dict[str, Any]] = []
+        citation_targets = []
         any_not_found = False
         any_found_not_read = False
 
         for ev in required_ev:
             epath = ev['path']
             anchor = ev['anchor']
-            ev_vtag = ev.get('version_tag')
             req_for_j = bool(ev.get('required_for_judgment', True))
 
             is_retrieved = epath in retrieved_paths
-            is_read = False
-            for rd in explicit_reads:
-                if rd['canon_path'] != epath:
-                    continue
-                if ev_vtag and rd.get('version_tag') != ev_vtag:
-                    continue
-                combined = (rd.get('text') or '') + '\n' + (rd.get('window_text') or '')
-                if anchor in combined:
-                    is_read = True
-                    break
-            if not is_read and not require_explicit_read and not ev_vtag:
-                for ch in chunk_reads:
-                    if ch['canon_path'] != epath:
-                        continue
-                    if ch.get('kind') == 'file' or ch.get('content_truncated'):
-                        continue
-                    if ch.get('kind') == 'match' and ch.get('unit') not in ('lines', 'files'):
-                        continue
-                    if anchor in (ch.get('text') or ''):
-                        is_read = True
-                        break
+            direct, in_window = _evidence_sources(ev, explicit_reads, chunk_reads, require_explicit_read)
+            is_read = bool(direct) or in_window
+            if is_read and req_for_j and epath in rubric.get('expected_citations', ()):
+                citation_targets.append((len(evidence_status), direct))
 
             if is_read:
                 st = 'read'
@@ -2537,6 +2554,7 @@ class Grader:
             judgment_issues.append(f'excluded_entities_claimed={bad_ent}')
 
         ans_text = submission.answer or ''
+        judgment_issues.extend(_recurrence_issues(ans_text, rubric.get('recurrence_by_entity') or {}))
         # For non-count tasks, check expected answer terms; for count tasks, count_claim carries the numeric judgment.
         if not rubric.get('expected_count'):
             missing_terms = [t for t in (rubric.get('expected_answer_terms') or []) if t and t not in ans_text]
@@ -2551,12 +2569,20 @@ class Grader:
         # 3. Evaluate citations (provenance grounding, completeness, staleness/version).
         citation_issues: list[str] = []
         cited_paths: list[str] = []
+        citations_by_path: dict[str, list[dict]] = {}
         req_vtag = rubric.get('required_version_tag')
         for c in submission.citations:
             cp = canonical_path(str(c.get('path') or ''), self.path_prefix)
+            ref = c.get('ref')
+            source = observed_refs.get(ref) if isinstance(ref, str) else None
+            if not cp:
+                if not source:
+                    citation_issues.append('unverified_citation_without_path')
+                    continue
+                cp = source['canon_path']
             if cp:
                 cited_paths.append(cp)
-                ref = c.get('ref')
+                citations_by_path.setdefault(cp, []).append(c)
                 if ref is None:
                     # 单库旧提交允许只给路径。跨库同名时至少给出库名或原始引用。
                     kbs = sources_by_path.get(cp, set())
@@ -2565,16 +2591,28 @@ class Grader:
                     elif not c.get('kb') and len(kbs) > 1:
                         citation_issues.append(f'ambiguous_citation_path={cp}')
                 else:
-                    source = observed_refs.get(ref) if isinstance(ref, str) else None
                     version = req_vtag or c.get('version_tag')
                     if not source or source['canon_path'] != cp:
                         citation_issues.append(f'unverified_citation_ref={cp}')
                     elif c.get('kb') and source.get('kb') != c['kb']:
                         citation_issues.append(f'wrong_citation_kb={cp}')
-                    elif version and source.get('version_tag') and source['version_tag'] != version:
+                    elif version and source.get('version_tag') != version:
                         citation_issues.append(f'wrong_citation_ref_version={cp}')
         cited_set = set(cited_paths)
         expected_cits = set(rubric.get('expected_citations') or [])
+
+        # 同一文件可有多个段落或版本，逐项验证有引用确实覆盖其所需证据。
+        for index, sources in citation_targets:
+            ev = evidence_status[index]
+            cited = citations_by_path.get(ev['path'], [])
+            covered = any(
+                (c.get('ref') is None or c['ref'] == src.get('ref'))
+                and (not c.get('kb') or c['kb'] == src.get('kb'))
+                for c in cited for src in sources
+            )
+            ev['citation_supported'] = covered
+            if cited and not covered:
+                citation_issues.append(f'citation_missing_evidence={index}:{ev["path"]}')
 
         # Fabricated / ungrounded citations (cited a file never retrieved/read in trace)
         ungrounded = sorted(p for p in cited_set if p not in retrieved_paths)

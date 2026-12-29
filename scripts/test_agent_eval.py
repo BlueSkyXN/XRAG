@@ -390,6 +390,55 @@ class FailureAttributionTest(unittest.TestCase):
             self.assertEqual(valid, self.grader.grade(case, sub, trace, self.group_c, self.budget)['citation_ok'])
         self.assertNotEqual(ae.canonical_path('../manual/manual/config.md', 'manual/'), 'manual/config.md')
 
+        # 已经读过旧版，也不能拿刚检索到、未回读的新版引用来证明旧版内容。
+        old_only = _make_record(tool='files_read', retrieved_paths=[path], read_entries=[trace[0].read_entries[0]])
+        current = _make_record(tool='search_keyword', retrieved_paths=[path], chunk_entries=[
+            {'path': path, 'kb': 'demo', 'ref': 'new', 'text': '默认超时为 60 秒'}])
+        forged = ae.AgentSubmission(verdict='answered', answer='默认超时为 30 秒',
+                                    citations=[{'path': path, 'ref': 'new', 'version_tag': 'historical'}])
+        self.assertFalse(self.grader.grade(case, forged, [old_only, current], self.group_c, self.budget)['citation_ok'])
+
+    def test_citations_must_cover_each_required_anchor(self):
+        for task, answer, entities in [
+            ('agent-code-03', '采集证书已过期，需要重新签发证书', ['E2031']),
+            ('agent-fuzzy-01', '写入队列被长期占满，清理存储空间并调低采样频率。', []),
+            ('agent-fuzzy-03', '写入队列被长期占满。', []),
+        ]:
+            case = CASES_BY_ID[task]
+            evidence = case['rubric']['required_evidence']
+            path = 'manual/' + evidence[0]['path']
+            rows = [{'path': path, 'ref': f'r{i}', 'text': ev['anchor'], 'kind': 'match', 'unit': 'lines'}
+                    for i, ev in enumerate(evidence)]
+            rows.append({'path': path, 'ref': 'wrong', 'text': 'E2030 表示握手失败', 'kind': 'match', 'unit': 'lines'})
+            record = _make_record(tool='files_grep', retrieved_paths=[path], chunk_entries=rows)
+            valid = [{'path': path, 'ref': row['ref']} for row in rows[:-1]]
+            for cits, ok in [(valid, True), (valid[:-1], False), ([{'path': path, 'ref': 'wrong'}], False),
+                             (valid + [{'ref': 'unobserved'}], False)]:
+                sub = ae.AgentSubmission(verdict='answered', answer=answer, entities=entities, citations=cits)
+                self.assertEqual(ok, self.grader.grade(case, sub, [record], self.group_c, self.budget)['passed'], task)
+
+    def test_required_remedies_hops_and_recurrence_are_not_optional(self):
+        for task, answer, incomplete in [
+            ('agent-code-01', '日志写入队列已满，缓冲区已满，检查剩余空间和写入频率，清理旧日志后重启采集进程。',
+             ['日志写入队列已满，缓冲区已满。']),
+            ('agent-neg-02', '已完成 C1 和 C2，C1 复发，C2 未再复发。', ['C1 未再复发，复发的是 C2。', 'C1 复发，其他案例未再复发。']),
+            ('agent-rel-03', '中间对象是组件B。', []),
+        ]:
+            case = CASES_BY_ID[task]
+            rubric = case['rubric']
+            paths = ['manual/' + p for p in rubric['expected_citations']]
+            reads = [{'path': p, 'text': _doc_body(p.removeprefix('manual/'))} for p in paths]
+            rec = _make_record(tool='files_read', retrieved_paths=paths, read_entries=reads)
+            sub = ae.AgentSubmission(verdict='answered', answer=answer, entities=rubric['expected_entities'],
+                                     citations=[{'path': p} for p in paths])
+            self.assertTrue(self.grader.grade(case, sub, [rec], self.group_c, self.budget)['passed'], task)
+            for wrong in incomplete:
+                sub.answer = wrong
+                self.assertFalse(self.grader.grade(case, sub, [rec], self.group_c, self.budget)['judgment_ok'], wrong)
+            if task == 'agent-rel-03':
+                reads[0]['text'] = '[[组件B]] --依赖--> [[固件F3]]'
+                self.assertFalse(self.grader.grade(case, sub, [rec], self.group_c, self.budget)['passed'])
+
     def test_empty_page_does_not_imply_a_complete_zero(self):
         for total, verdict in [
             (_exact_total(0, 'files'), 'absent_confirmed'),
@@ -470,7 +519,7 @@ class FailureAttributionTest(unittest.TestCase):
         trace = [
             _make_record(seq=1, tool='search_keyword', retrieved_paths=['manual/codes/errors.md']),
             _make_record(seq=2, tool='files_read', retrieved_paths=['manual/codes/errors.md'], read_entries=[
-                {'path': 'manual/codes/errors.md', 'text': 'E203 表示日志写入队列已满，新的记录会被丢弃。', 'window_text': '', 'version_tag': 'current'},
+                {'path': 'manual/codes/errors.md', 'text': 'E203 表示日志写入队列已满，新的记录会被丢弃。先检查日志目录剩余空间和写入频率。', 'window_text': '', 'version_tag': 'current'},
             ]),
         ]
         sub = ae.AgentSubmission(
@@ -484,7 +533,7 @@ class FailureAttributionTest(unittest.TestCase):
         self.assertIn('not_found', res['failure_attributions'])
         self.assertNotIn('found_not_read', res['failure_attributions'])
         self.assertNotIn('citation_error', res['failure_attributions'])
-        self.assertEqual(['read', 'not_found'], [e['status'] for e in res['evidence_status']])
+        self.assertEqual(['read', 'read', 'not_found', 'not_found'], [e['status'] for e in res['evidence_status']])
 
     def test_found_not_read_attribution_chunk_and_graph_support_ref(self):
         # 1. Retrieved symptom chunk of cases/log-gap.md, never read cause/remediation via files_read
@@ -567,7 +616,7 @@ class FailureAttributionTest(unittest.TestCase):
         case = CASES_BY_ID['agent-rel-03']
         trace = [
             _make_record(seq=1, tool='files_read', retrieved_paths=['manual/graph/topology.md'], read_entries=[
-                {'path': 'manual/graph/topology.md', 'text': '[[组件B]] --依赖--> [[固件F3]]', 'window_text': '', 'version_tag': 'current'},
+                {'path': 'manual/graph/topology.md', 'text': '[[网关G1]] --使用--> [[组件B]]\n[[组件B]] --依赖--> [[固件F3]]', 'window_text': '', 'version_tag': 'current'},
             ]),
         ]
         # 1. Empty citation on answered claim
@@ -1030,7 +1079,9 @@ class PluggableAdapterAndReportTest(unittest.TestCase):
             sandbox_factory=lambda c, trk, _ph: ae.McpToolSandbox(fake_cb, FakeModels(), trk, mcp_profile='phase_a', authorized_kbs=c['public']['kbs']),
             apply_version_change=lambda: None, capture_pre_update_refs=lambda: {}, path_prefix='manual/',
         )
-        self.assertEqual(1, res_cb['summary']['passed'])
+        # 仅窗口内出现故障说明时，匹配短编号的 ref 本身无法定位该说明。
+        self.assertEqual(0, res_cb['summary']['passed'])
+        self.assertIn('citation_error', res_cb['results'][0]['failure_attributions'])
         self.assertEqual(1, len(seen_payloads))
         self.assertNotIn('rubric', seen_payloads[0])
 

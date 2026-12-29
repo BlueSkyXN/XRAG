@@ -1,6 +1,6 @@
 {
   "name": "XRAG 独立 Agent 对照题集 (C4 / R13 / T13)",
-  "revision": "2026-12-16.c4.2",
+  "revision": "2026-12-29.c4.3",
   "corpus_spec": {
     "docs_dir": "examples/route-eval/docs",
     "other_dir": "examples/route-eval/other",
@@ -64,14 +64,24 @@
             "required_for_judgment": true
           },
           {
+            "path": "codes/errors.md",
+            "anchor": "检查日志目录剩余空间和写入频率",
+            "required_for_judgment": true
+          },
+          {
             "path": "codes/legacy-scan.md",
             "anchor": "Ｅ２０３ 出现时表示缓冲区已满",
+            "required_for_judgment": true
+          },
+          {
+            "path": "codes/legacy-scan.md",
+            "anchor": "清理旧日志后重启采集进程",
             "required_for_judgment": true
           }
         ],
         "expected_entities": ["E203"],
         "excluded_entities": ["E2030", "E2031"],
-        "expected_answer_terms": ["日志写入队列已满", "缓冲区已满"],
+        "expected_answer_terms": ["日志写入队列已满", "缓冲区已满", "剩余空间", "写入频率", "清理旧日志", "重启采集进程"],
         "forbidden_answer_terms": ["远程采集服务握手失败", "采集证书已过期"],
         "expected_citations": ["codes/errors.md", "codes/legacy-scan.md"],
         "allowed_extra_citations": ["cases/c1.md"],
@@ -136,6 +146,11 @@
           {
             "path": "codes/errors.md",
             "anchor": "E2031 表示采集证书已过期",
+            "required_for_judgment": true
+          },
+          {
+            "path": "codes/errors.md",
+            "anchor": "重新签发证书",
             "required_for_judgment": true
           }
         ],
@@ -323,6 +338,7 @@
         "expected_entities": ["C1"],
         "excluded_entities": ["C2"],
         "expected_answer_terms": ["C1", "未再复发"],
+        "recurrence_by_entity": {"C1": true, "C2": false},
         "forbidden_answer_terms": ["C2 属于整改后复发", "C1 和 C2 均复发", "C1、C2 都复发"],
         "expected_citations": ["cases/c1.md", "cases/c2.md"],
         "require_all_citations": true,
@@ -476,7 +492,14 @@
         "required_evidence": [
           {
             "path": "graph/topology.md",
+            "anchor": "[[网关G1]] --使用--> [[组件B]]",
+            "hop": 1,
+            "required_for_judgment": true
+          },
+          {
+            "path": "graph/topology.md",
             "anchor": "[[组件B]] --依赖--> [[固件F3]]",
+            "hop": 2,
             "required_for_judgment": true
           }
         ],
