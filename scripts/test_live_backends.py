@@ -113,6 +113,31 @@ class LiveBindingTests(unittest.TestCase):
 
 
 class DirectRecallBaselineComparisonTests(unittest.TestCase):
+    def test_definition_requires_exact_source_and_preserves_all_other_results(self):
+        path = 'manual/errors.md'
+        case = {'expected': [{'path': path, 'anchor': 'E203 表示'}]}
+        rows = [
+            {'path': path, 'chunk_id': 'a', 'score': .9, 'text': '## E2030\n别把 E203 表示的含义混淆'},
+            {'path': 'overview.md', 'chunk_id': 'b', 'score': .7, 'text': '## E203\nE203 表示示例'},
+            {'path': path, 'chunk_id': 'c', 'score': .6, 'text': '## E203\nE203 表示队列满'},
+        ]
+
+        def measured(items, heading='E203'):
+            return direct_recall_eval.measure({'items': items, 'returned': len(items), 'total': {}, 'strategy': {}},
+                                              case, heading=heading)
+
+        before = measured(rows)
+        expected = direct_recall_eval.expected_order(before)
+        self.assertEqual(before['definition_rank'], 3)
+        self.assertEqual(measured([rows[2], rows[0], rows[1]]), expected)
+        self.assertNotEqual(before, expected)
+        self.assertIsNone(direct_recall_eval.expected_order(measured(rows[:2])))
+        self.assertIsNone(direct_recall_eval.expected_order(measured(rows + rows[-1:])))
+        self.assertNotEqual(measured([rows[2], rows[1], rows[0]]), expected)
+        self.assertNotEqual(measured([{**rows[2], 'score': .8}, *rows[:2]]), expected)
+        self.assertNotEqual(measured([{**rows[2], 'chunk_id': 'd'}, *rows[:2]]), expected)
+        self.assertEqual(direct_recall_eval.expected_order(measured(rows, None)), measured(rows, None))
+
     def _sample(self):
         return {
             'hit_at_5': True,

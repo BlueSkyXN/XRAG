@@ -42,12 +42,16 @@
             "type": "string"
           },
           "op": {
-            "description": "eq 等于，字段值是列表时含该值即匹配；in 等于数组中任一值；prefix 仅用于 path，按目录匹配（manual 匹配 manual/ 下的文件）。",
+            "description": "eq 等于，字段值是列表时含该值即匹配；in 等于数组中任一值；prefix 仅用于 path，按目录匹配（manual 匹配 manual/ 下的文件）。 gt、gte、lt、lte 仅比较 fields.<属性> 中同类型的 JSON 数字或 YYYY-MM-DD 日期，支持 Server 和 local。",
             "type": "string",
             "enum": [
               "eq",
               "in",
-              "prefix"
+              "prefix",
+              "gt",
+              "gte",
+              "lt",
+              "lte"
             ]
           },
           "value": {

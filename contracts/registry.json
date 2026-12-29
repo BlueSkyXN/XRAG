@@ -5,7 +5,7 @@
     "cli": "kb discover",
     "tool": "kb_discover",
     "group": "core",
-    "description": "查看知识库的文件数、块数、可过滤字段和配置能力。需要确认库、字段或可用能力时调用。已知目标库时可直接用关键词或引用查询。",
+    "description": "查看知识库的文件数、块数、可过滤字段和配置能力。Server 的 data.by_kb 分库列出已发布来源、向量后端配置和可选外部服务 ID，不发起外部请求。已知目标库时可直接用关键词或引用查询。",
     "input": "kb_discover.json"
   },
   {
@@ -16,6 +16,24 @@
     "group": "core",
     "description": "严格关键词检索，所有词都须出现。默认数匹配块，数文件用 count_by=files、require_complete=true，检查 total 的单位和范围。Server、local 可精确计数，direct 总数未知。要列出命中文件，把完整命中范围的 handle 作为 files_tree 的 within。",
     "input": "search_keyword.json"
+  },
+  {
+    "action": "search.notes",
+    "path": "/v1/search/notes",
+    "cli": "search notes",
+    "tool": "search_notes",
+    "group": "core",
+    "description": "按笔记标题、别名、路径、章节或 ^块ID 找 Markdown，或用 tag 查层级标签、linked_to 查反向链接。条件可叠加，每份文件只列一次。正文检索用 search_keyword 或 +ask。",
+    "input": "search_notes.json"
+  },
+  {
+    "action": "data.aggregate",
+    "path": "/v1/data/aggregate",
+    "cli": "data aggregate",
+    "tool": "data_aggregate",
+    "group": "core",
+    "description": "对可见文件分组计数，可按业务字段去重。总文件数看 data.matched_files，全局去重数看 data.distinct_count，total 计组数。每组 support_refs 可回读至多 3 份样本。",
+    "input": "data_aggregate.json"
   },
   {
     "action": "search.semantic",
@@ -140,7 +158,7 @@
     "cli": "search external",
     "tool": "search_external",
     "group": "external",
-    "description": "检索知识库已登记的外部知识服务，返回实时结果并保留来源服务的绑定信息。",
+    "description": "检索已登记的外部知识服务，用 external_providers 指定目标。生成综述只作线索，按候选原文 ref 单条调用 files_read 核实。",
     "input": "search_external.json"
   },
   {

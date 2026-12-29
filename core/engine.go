@@ -162,6 +162,7 @@ func (e *Engine) Run(ctx context.Context, action string, q Request, owner string
 			return resp, err
 		}
 		data["version"] = Version
+		data["document_queries"] = e.Mode == "server" || e.Mode == "local"
 		data["semantic"] = e.Semantic != nil
 		data["graph"] = e.Mode == "server" || e.Graph != nil
 		data["external"] = e.External != nil
@@ -181,8 +182,14 @@ func (e *Engine) Run(ctx context.Context, action string, q Request, owner string
 	fqr, hasFilteredCompact := e.Repo.(FilteredCompactReader)
 	canCompact := plan.CanCompact
 	filtersPreValidated := false
+	catalogOnly := false
 	if q.Within == "" {
-		if canCompact {
+		if reader, ok := e.Repo.(interface {
+			AggregateView(context.Context, []string, []Filter) (View, error)
+		}); ok && canCompact && action == "data.aggregate" {
+			view, err = reader.AggregateView(ctx, q.Kbs, q.Filters)
+			filtersPreValidated, catalogOnly = true, true
+		} else if canCompact {
 			if hasFilteredCompact && len(q.Filters) > 0 {
 				view, err = fqr.QueryViewFiltered(ctx, q.Kbs, nil, q.Filters, action == "+context")
 				filtersPreValidated = true
@@ -199,6 +206,10 @@ func (e *Engine) Run(ctx context.Context, action string, q Request, owner string
 			} else {
 				view, err = qr.QueryView(ctx, q.Kbs, nil, action == "+context")
 			}
+		} else if reader, ok := e.Repo.(interface {
+			SnapshotFiltered(context.Context, []string, []Filter) (View, error)
+		}); ok && e.Mode == "local" && len(q.Filters) > 0 && action != "scope.expand" && action != "kb.discover" {
+			view, err = reader.SnapshotFiltered(ctx, q.Kbs, q.Filters)
 		} else {
 			view, err = e.Repo.Snapshot(ctx, q.Kbs)
 		}
@@ -264,18 +275,14 @@ func (e *Engine) Run(ctx context.Context, action string, q Request, owner string
 			allowed[id] = true
 		}
 	}
-	type fileGroup struct {
-		doc         Document
-		totalChunks int
-		chunkIDs    []string
-	}
 	chunks := map[string]Chunk{}
 	files := map[string]*fileGroup{}
 	allKB := map[string]bool{}
 	fileScope := (q.Within == "" || withinWholeFiles) && e.Mode != "direct"
+	countDocuments := action == "data.aggregate" && fileScope
 	for _, d := range view.Documents {
 		allKB[d.KB] = true
-		if len(d.Chunks) == 0 {
+		if countDocuments || len(d.Chunks) == 0 {
 			if !fileScope {
 				continue
 			}
@@ -284,6 +291,10 @@ func (e *Engine) Run(ctx context.Context, action string, q Request, owner string
 				return resp, er
 			}
 			if !matches {
+				continue
+			}
+			if countDocuments {
+				files[docIdentityKey(d)] = &fileGroup{doc: d}
 				continue
 			}
 		}
@@ -337,7 +348,12 @@ func (e *Engine) Run(ctx context.Context, action string, q Request, owner string
 	treeWholeFiles := false
 	matchedFileKeys := map[string]bool{}
 	trace := []Step{{Stage: "published_view", Count: len(chunks), Note: "file editions selected before retrieval"}}
-	if view.Compact {
+	if countDocuments {
+		if catalogOnly {
+			resp.Strategy["execution"] = "file_catalog_aggregate"
+		}
+		trace = []Step{{Stage: "file_catalog", Count: len(files), Status: ExecStatusExecuted}}
+	} else if view.Compact {
 		resp.Strategy["execution"] = "metadata_projection_then_page_hydration"
 		// 两个阶段均报告已发布范围的块数，不因省略本地块的加载而变成零。
 		if externalScope != nil {
@@ -373,31 +389,76 @@ func (e *Engine) Run(ctx context.Context, action string, q Request, owner string
 		}
 		sort.Strings(fs)
 		resp.Data = map[string]any{"version": Version, "origin_id": view.Origin, "documents": len(view.Documents), "chunks": n, "fields": fs, "semantic": e.Semantic != nil, "graph": e.Mode == "server" || e.Graph != nil, "graph_backend": "explicit supports, or configured Neo4j", "keyword": map[string]any{"server": "SQLite FTS5 BM25, character/bigram fallback", "local": "scan heuristic", "direct": "Qdrant payload text filtering"}[e.Mode], "knowledge_write": e.Mode == "server", "investigation_in_core": false, "wiki_generation": "requires configured chat endpoint", "mode_limits": "MD/TXT; +ask retrieves, does not answer"}
+		resp.Data.(map[string]any)["document_queries"] = e.Mode == "server" || e.Mode == "local"
 		resp.Total = Count(len(view.Documents), "files", basis)
 		return resp, nil
-	case "files.tree":
-		unit = "files"
-		keys := make([]string, 0, len(files))
-		for k := range files {
-			keys = append(keys, k)
+	case "data.aggregate":
+		unit = "groups"
+		if basis == "candidate" && q.RequireComplete {
+			return resp, Err("INCOMPLETE_RESULT", "a candidate handle cannot provide complete document counts; filter the corpus or use a complete file scope", 422)
 		}
-		sort.Strings(keys)
+		var byKB map[string]int
+		items, resp.Data, byKB, err = aggregateFiles(q, view.Origin, files, chunks, fileScope)
+		if err != nil {
+			return resp, err
+		}
+		recordPerKBCounts(obs, q.Kbs, "aggregate_files", byKB)
+		trace = append(trace, Step{Stage: "group_documents", Count: len(items), Status: ExecStatusExecuted})
+	case "search.notes", "files.tree":
+		unit = "files"
+		keys := orderedFiles(files)
+		if action == "search.notes" && view.Compact {
+			if err := e.prepareNotes(ctx, view.Origin, files, keys); err != nil {
+				return resp, err
+			}
+		}
+		var target backlinkTarget
+		if action == "search.notes" && q.LinkedTo != "" && len(keys) > 0 {
+			target, err = e.backlinkTarget(ctx, q)
+			if err != nil {
+				return resp, err
+			}
+		}
 		allComplete := fileScope
 		for _, k := range keys {
 			fg := files[k]
-			if fg.totalChunks > 0 && len(fg.chunkIDs) == 0 {
-				continue
+			var item Item
+			if action == "search.notes" {
+				hit, match := matchNote(q, target, view.Origin, fg, chunks, fileScope)
+				if match == noteMiss {
+					continue
+				}
+				if match == noteCandidate {
+					complete = false
+				}
+				item = hit
+			} else {
+				item = fileItem(fg.doc, view.Origin)
+				if !fileScope || len(fg.chunkIDs) != fg.totalChunks {
+					// 块范围只能签发入选块的引用。目录条目仍按文件去重。
+					c := chunks[fg.chunkIDs[0]]
+					item.Ref = EncodeRef(chunkRef(view.Origin, c))
+					item.LineStart, item.LineEnd = c.LineStart, c.LineEnd
+				}
 			}
 			if len(fg.chunkIDs) != fg.totalChunks {
 				allComplete = false
 			}
 			matchedFileKeys[k] = true
-			d := fg.doc
 			selected = append(selected, fg.chunkIDs...)
-			items = append(items, Item{Kind: "file", KB: d.KB, Path: d.Path, Edition: d.Edition, FileHash: d.FileHash, Title: d.Title, Fields: d.Fields, Ref: EncodeRef(Ref{Origin: view.Origin, KB: d.KB, Path: d.Path, Edition: d.Edition, FileHash: d.FileHash})})
+			items = append(items, item)
 		}
 		treeWholeFiles = len(items) > 0 && allComplete
-		recordPerKBCounts(obs, q.Kbs, "files_tree", countItemsByKB(items))
+		if action == "search.notes" {
+			if !complete {
+				resp.Notes = append(resp.Notes, ambiguousBacklinkNote)
+			}
+			sort.SliceStable(items, func(i, j int) bool { return items[i].Score > items[j].Score })
+			recordPerKBCounts(obs, q.Kbs, "notes", countItemsByKB(items))
+			trace = append(trace, Step{Stage: "note_metadata", Count: len(items), Status: ExecStatusExecuted})
+		} else {
+			recordPerKBCounts(obs, q.Kbs, "files_tree", countItemsByKB(items))
+		}
 	case "files.grep":
 		pattern := q.Pattern
 		if pattern == "" {
@@ -479,6 +540,7 @@ func (e *Engine) Run(ctx context.Context, action string, q Request, owner string
 			}
 			items = appendRanks(rs, e.Semantic.Label())
 			recordMissingPerKBCounts(obs, q.Kbs, "semantic", countItemsByKB(items))
+			trace = append(trace, Step{Stage: "semantic", Count: len(items), IDs: itemIDs(items, 30), Status: ExecStatusExecuted})
 			resp.Strategy["semantic"] = true
 			complete = false
 			resp.Coverage.Approximate = true
@@ -647,6 +709,22 @@ func (e *Engine) Run(ctx context.Context, action string, q Request, owner string
 					items = Fuse(routes)
 				}
 				trace = append(trace, Step{Stage: "fusion", Count: len(items), IDs: itemIDs(items, 30), Status: ExecStatusExecuted})
+				if (e.Mode == "local" || e.Mode == "server") && !plan.Graph.Enabled && !plan.External.Enabled {
+					var n int
+					items, n, er = e.navigate(ctx, q.Q, view, items, files, chunks)
+					if er != nil {
+						return resp, er
+					}
+					if n > 0 {
+						recordPerKBCounts(obs, q.Kbs, "exact_name", countItemsByKB(items[:n]))
+						trace = append(trace, Step{Stage: "exact_name", Count: n, IDs: itemIDs(items[:n], 30), Status: ExecStatusExecuted})
+					}
+				}
+				if (e.Mode == "local" || e.Mode == "server") && !plan.Rerank.Enabled && !plan.Graph.Enabled && !plan.External.Enabled {
+					if n := preferCodeHeadings(q.Q, items, chunks); n > 0 {
+						trace = append(trace, Step{Stage: "exact_code_heading", Count: n, IDs: itemIDs(items[:n], 30), Status: ExecStatusExecuted})
+					}
+				}
 				if plan.Rerank.Enabled {
 					if view.Compact {
 						if plan.RerankWindow > 0 && len(items) > plan.RerankWindow {
@@ -794,6 +872,7 @@ func (e *Engine) Run(ctx context.Context, action string, q Request, owner string
 			return resp, er
 		}
 		recordMissingPerKBCounts(obs, q.Kbs, "external", countItemsByKB(items))
+		trace = append(trace, Step{Stage: "external", Count: len(items), Status: ExecStatusExecuted})
 		unit = "external_results"
 		complete = false
 		resp.Coverage.Consistency = "upstream_live"
@@ -901,6 +980,9 @@ func (e *Engine) Run(ctx context.Context, action string, q Request, owner string
 		resp.Total = Unknown(unit, cls.MetricBasis)
 	}
 	if q.RequireComplete && !complete {
+		if action == "search.notes" {
+			return resp, Err("INCOMPLETE_RESULT", "A Wiki link has two possible targets. Run without require_complete to inspect the candidate links.", 422)
+		}
 		return resp, Err("INCOMPLETE_RESULT", "this action cannot promise a complete corpus result", 422)
 	}
 	resultID := ID("rs_")
@@ -975,12 +1057,21 @@ func (e *Engine) Run(ctx context.Context, action string, q Request, owner string
 		resp.Trace = trace
 	}
 	deps := []Ref{}
+	chunkEvidence := (action == "data.aggregate" || action == "search.notes") && !fileScope && q.Within != ""
 	// Local 没有证据归档。翻页和统计回读只需要冻结结果和实际签发的引用。
 	if externalScope != nil {
 		deps = externalScope.Dependencies
 	} else if e.Mode != "local" {
 		for _, d := range view.Documents {
-			deps = append(deps, Ref{Origin: view.Origin, KB: d.KB, Path: d.Path, Edition: d.Edition, FileHash: d.FileHash})
+			if chunkEvidence {
+				for _, ch := range d.Chunks {
+					if _, ok := chunks[ch.ID]; ok {
+						deps = append(deps, chunkRef(view.Origin, ch))
+					}
+				}
+			} else {
+				deps = append(deps, documentRef(view.Origin, d))
+			}
 		}
 	}
 	// When a filtered query on a pinned scope yields an exact zero-document view,
@@ -989,7 +1080,9 @@ func (e *Engine) Run(ctx context.Context, action string, q Request, owner string
 	if len(deps) == 0 && len(withinRefs) > 0 && complete {
 		seenDep := map[string]bool{}
 		for _, r := range withinRefs {
-			if !seenDep[r.Edition] {
+			if chunkEvidence {
+				deps = append(deps, r)
+			} else if !seenDep[r.Edition] {
 				seenDep[r.Edition] = true
 				deps = append(deps, Ref{Origin: r.Origin, KB: r.KB, Path: r.Path, Edition: r.Edition, FileHash: r.FileHash})
 			}
@@ -1008,6 +1101,12 @@ func (e *Engine) Run(ctx context.Context, action string, q Request, owner string
 	}
 	return e.resultPage(ctx, frozen, 0, q.Limit, q.MaxChars)
 }
+type fileGroup struct {
+	doc         Document
+	totalChunks int
+	chunkIDs    []string
+}
+
 func consistency(mode string) string {
 	if mode == "local" {
 		return "filesystem_live"
@@ -1239,6 +1338,13 @@ func (e *Engine) read(ctx context.Context, q Request, owner string, resp Respons
 			origin := ""
 			if ir, ok := e.Repo.(IndexedReader); ok {
 				origin = ir.OriginID()
+			} else if reader, ok := e.Repo.(interface {
+				ResultOrigin([]string) (string, error)
+			}); ok {
+				origin, err = reader.ResultOrigin(q.Kbs)
+				if err != nil {
+					return resp, err
+				}
 			} else {
 				v, ve := e.Repo.Snapshot(ctx, q.Kbs)
 				if ve != nil {
@@ -1258,7 +1364,11 @@ func (e *Engine) read(ctx context.Context, q Request, owner string, resp Respons
 				return resp, er
 			}
 			if ref.Index == -1 {
-				resp.Data = map[string]any{"kind": "aggregate", "metric": d.Response.Total, "coverage": d.Response.Coverage, "result_id": ref.ResultID, "query_id": d.Response.QueryID}
+				summary := map[string]any{"kind": "aggregate", "metric": d.Response.Total, "coverage": d.Response.Coverage, "result_id": ref.ResultID, "query_id": d.Response.QueryID}
+				if d.Response.Action == "data.aggregate" {
+					summary["data"] = d.Response.Data
+				}
+				resp.Data = summary
 				resp.Total = Count(1, "metrics", "saved result")
 				resp.Coverage = Coverage{Consistency: consistency(e.Mode), ScopeBasis: "enumerated"}
 				return resp, nil
@@ -1516,6 +1626,10 @@ func primaryRouteForAction(action string) string {
 		return "external"
 	case "files.tree":
 		return "files_tree"
+	case "search.notes":
+		return "notes"
+	case "data.aggregate":
+		return "aggregate_files"
 	case "files.grep":
 		return "files_grep"
 	case "scope.expand":

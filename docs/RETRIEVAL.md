@@ -9,6 +9,8 @@
 | 目的 | 动作 | 返回含义 |
 |---|---|---|
 | 找编号、关键词并统计 | `search.keyword` | 严格匹配。Server/local 默认统计块数，也可按文件计数 |
+| 查笔记别名、标签、标题或反向链接 | [`search.notes`](NOTES_AND_COUNTS.md) | 当前源码按文件列出，并返回命中的位置或属性 |
+| 统计不同编号的数量 | [`data.aggregate`](NOTES_AND_COUNTS.md#区分文件数业务记录数和分组数) | 当前源码按选中文件的字段分组、去重；原始数据表用[本地命令](LOCAL_DATA.md) |
 | 用自然语言找资料 | `+ask` | 宽松词法候选，可组合语义、图、重排与外部检索 |
 | 按含义找相近内容 | `search.semantic` | 需要 Embedding；Top K 候选 |
 | 核对原文或正则匹配 | `files.read` / `files.grep` | 固定版本阅读 / RE2 文本匹配 |
@@ -26,11 +28,13 @@
 
 `+ask` 返回检索候选。传 `semantic=false` 可跳过本次查询向量生成。关系、重排和外部检索由各自的选项控制。只有在 `kb discover` 确认已配置 Embedding 后，才使用独立的 `search semantic`。实际采用的路线、候选数与回退原因见 `strategy`、`notes` 和 `trace`。
 
-组合检索会在生成查询向量前检查明确不可用的重排和外部服务、跨库同名外部服务的配置冲突，以及 `external=true` 与 `within` 的冲突。只想在原范围内继续检索时，请省略 `external`。
+组合检索会在生成查询向量前检查明确不可用的重排和外部服务、所选服务跨库同名的配置冲突，以及 `external=true` 与 `within` 的冲突。要同时查本地和指定服务，用 `--data '{"external":true,"external_providers":["wk"]}'`。只想在原范围内继续检索时，请省略这两个字段。详见[选择服务与回读](BACKENDS.md)。
 
 ## 查询选项
 
 本节使用 `0.12.3`。MCP 客户端先检查 `tools/list` 中对应工具的 `inputSchema`。使用 Server profile 时，Client 与 Server 都需支持这些参数。旧版的文件统计方法见[兼容旧服务](API_MCP.md#兼容旧服务)。
+
+新版源码还支持 [Markdown 笔记与分组统计](NOTES_AND_COUNTS.md)。Server 和 local 的 `search.keyword`、`files.tree`、`files.grep`、`+ask`、`search.notes` 和 `data.aggregate` 可用 `gt/gte/lt/lte` 对数值和日期属性筛选。交给旧服务前请先检查对应的参数清单。
 
 ### 数文件并保留匹配原文
 
@@ -142,7 +146,7 @@
 | 模式 | `search.keyword` | `+ask` 词法路线 |
 |---|---|---|
 | Server | SQLite FTS5 严格匹配与 BM25 排序；支持中文回退规则 | 剥离问句词，以 OR 召回并按 BM25 排序 |
-| local | 本机 MD/TXT 的严格文本扫描与启发式排序 | 共用问句词处理，OR 召回、BM25，最多 500 个词法候选 |
+| local | 本机 MD/TXT 的严格文本扫描与启发式排序 | 共用问句词处理，OR 召回、BM25，中文双字词拆出的单字只给已有候选补分，最多 500 个词法候选 |
 | direct | Qdrant payload 文本过滤，排序及总数能力有限 | 新集合的 `xrag_terms` 稀疏向量与 Qdrant IDF 提供 BM25 词法排序 |
 
 Server 和 Local 的严格查询按标题和正文中的词元核对编号及带连接符的标识符，忽略大小写和句末点号。例如 `API_KEY` 可以命中 `_API_KEY_`，不会计入 `API-KEY`、`API KEY` 或 `API_KEY_BACKUP`；`E203` 也不会计入 `PRE_E203`、`E203.1` 或 `E203-1`。要区分大小写、核对不同写法或逐处统计出现次数，用 `files.grep`。
@@ -162,14 +166,19 @@ flowchart TB
     Lex --> Fuse["RRF 按排名融合，k 为 60"]
     Sem --> Fuse
     Graph --> Fuse
-    Fuse --> Rank["可选重排"]
+    Fuse --> Nav["按需补回名称、编号或标题命中"]
+    Nav --> Rank["可选重排"]
     Rank --> Limit["应用每文件上限"]
     Limit --> Schedule["按需补查，最多一步"]
     Schedule --> Page["按页读取候选正文"]
     Page --> Result["结果、引用、范围、trace"]
 ```
 
-各路线分数通过排名融合，不能直接比较 BM25 与向量分数。外部 XRAG peer 是另一个需显式配置的实时来源；它的结果保留远端身份与绑定信息。
+各路线按排名融合，请按返回次序展示结果。当前源码的 Local 和 Server 在未选图补充或外部查询时，还会检查已选范围内的完整文件名、标题、别名和文本型 `record_id`。若某个末级标题匹配但不在候选窗口，也可以补回。每份文件只补一个入口，最多 100 个。命中方式见 `routes`，补入和提升的数量见 `trace` 的 `exact_name`。显式重排在这之后执行。
+
+单个编号或简短查义问题（如 `E203 是什么错误`）优先展示末级标题恰好匹配该编号的段落。此时可见 `ranking=rrf_exact_heading`，已有的融合分数保留。含有其他限定词、图补充、外部查询或显式重排时，不做这一步编号提升。
+
+Local 的中文辅助分按已有单字的 BM25 分数乘 0.2，原查询已含的单字不重复加权。只匹配拆出的单字不会进入候选。Server 保留 SQLite FTS5 排序，严格关键词匹配和计数独立于这些候选优化。
 
 ## 阅读原文
 
@@ -187,7 +196,7 @@ Server 上的原文 `ref` 固定文件版本。普通更新后可继续读仍保
 
 字符区间按规范化文本的 Unicode 码点计算。列表条目带 `content_truncated=true` 时，用该条目的 `ref` 读原文。单条回读如有 `data.next_offset`，继续用同一 `ref` 并把它传给 `offset`，直到返回空值。
 
-外部 XRAG 的结果请在原连接上用单条 `ref` 回读。`offset`、`length` 和 `context_lines` 由原服务按对应版本处理。返回的 `data.ref` 仍可在本机续读，依赖原结果缓存和外部服务可用。
+外部结果请在原连接上用单条 `ref` 回读。`offset` 和 `length` 按字符计。XRAG peer 支持行上下文，WeKnora 分块和 GraphRAG 文本块请省略 `context_lines`。返回的 `data.ref` 仍可在本机续读，依赖原结果缓存和外部服务可用。
 
 `files.grep` 在整文件范围内读取完整原文，包括文件头。传入块范围时只扫描入选块，可跨相邻块匹配，跳过文件头等未分块内容，也不拼接有间隔的区段。
 

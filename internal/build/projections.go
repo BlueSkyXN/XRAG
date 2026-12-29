@@ -4,10 +4,11 @@ import (
 	"context"
 	"fmt"
 	"math"
-	"regexp"
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
+
 	"github.com/BlueSkyXN/XRAG/core"
 	"github.com/BlueSkyXN/XRAG/internal/store"
 )
@@ -74,30 +75,74 @@ func (b *Builder) WikiLinks(ctx context.Context, d core.Document) []core.Support
 	if len(d.Chunks) == 0 {
 		return out
 	}
+	// 旧调用方可能只传分块。重建临时坐标，整篇扫描以保留跨块围栏状态。
+	if d.Body == "" {
+		d.Chunks = append([]core.Chunk(nil), d.Chunks...)
+		var body strings.Builder
+		start := 0
+		for i := range d.Chunks {
+			c := &d.Chunks[i]
+			c.Start, c.End = start, start+utf8.RuneCountInString(c.Text)
+			body.WriteString(c.Text)
+			body.WriteByte('\n')
+			start = c.End + 1
+		}
+		d.Body = body.String()
+	}
+	links := core.ParseNote(d).Links
+	if len(links) == 0 {
+		return out
+	}
 	ks, e := b.Store.KnowledgeList(ctx, []string{d.KB})
 	if e != nil {
 		return out
 	}
-	titles := map[string][]store.Knowledge{}
+	titles := map[string]string{}
 	for _, k := range ks {
-		if k.Published != "" && (k.State == "published" || k.State == "needs_review") && k.Kind == "wiki" {
-			titles[k.Title] = append(titles[k.Title], k)
+		if k.Published == "" || (k.State != "published" && k.State != "needs_review") || k.Kind != "wiki" {
+			continue
+		}
+		// 保存改名草稿会更新列表标题。解析旧发布版时，按已发布修订号核对标题。
+		if k.Draft != k.Published {
+			published, err := b.Store.Knowledge(ctx, k.ID, k.Published)
+			if err != nil || published.Published != k.Published || published.State != k.State {
+				return out
+			}
+			k.Title = published.Title
+		}
+		if _, duplicate := titles[k.Title]; duplicate || d.Path == "_knowledge/"+k.ID+".md" {
+			titles[k.Title] = ""
+		} else {
+			titles[k.Title] = k.ID
 		}
 	}
-	rx := regexp.MustCompile(`\[\[([^\]\n]+)\]\]`)
-	for _, c := range d.Chunks {
-		for _, m := range rx.FindAllStringSubmatch(c.Text, -1) {
-			name := strings.TrimSpace(m[1])
-			if i := strings.Index(name, "|"); i >= 0 {
-				name = name[:i]
-			}
-			targets := titles[name]
-			if len(targets) != 1 || d.Title == name {
-				continue
-			}
-			from, to := "Wiki:"+d.Title, "Wiki:"+name
-			out = append(out, core.Support{ID: "sp_" + core.Hash([]any{c.ID, from, "links_to", to})[:32], KB: d.KB, Path: d.Path, Edition: d.Edition, ChunkID: c.ID, From: from, To: to, Relation: "links_to", Evidence: m[0], Origin: "wiki"})
+	body := []rune(d.Body)
+	seen := map[string]bool{}
+	i := 0
+	for _, link := range links {
+		name := link.Target
+		if link.Markdown || name == "" || name == d.Title || titles[name] == "" {
+			continue
 		}
+		// 只有标记完整落在同一个原文块时，该块才能单独作为依据。
+		for i < len(d.Chunks) && d.Chunks[i].End <= link.Start {
+			i++
+		}
+		if i == len(d.Chunks) {
+			break
+		}
+		c := d.Chunks[i]
+		if link.Start < c.Start || link.End > c.End {
+			continue
+		}
+		from, to := "Wiki:"+d.Title, "Wiki:"+name
+		id := "sp_" + core.Hash([]any{c.ID, from, "links_to", to})[:32]
+		if seen[id] {
+			continue
+		}
+		seen[id] = true
+		out = append(out, core.Support{ID: id, KB: d.KB, Path: d.Path, Edition: d.Edition, ChunkID: c.ID,
+			From: from, To: to, Relation: "links_to", Evidence: string(body[link.Start:link.End]), Origin: "wiki"})
 	}
 	return out
 }

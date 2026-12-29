@@ -1,6 +1,6 @@
 # XRAG
 
-XRAG 是一个可自托管的知识库和检索工具。它支持关键词、语义和关系检索，让人和 Agent 都能从结果回到具体文件和原文。你可以直接查本地 Markdown 和 TXT，也可以把团队手册按版本发布，再将核实过的内容整理成知识条目或 Wiki。
+XRAG 帮助人和 Agent 查询自己的文件、数据表和知识库。可以直接搜目录、查表或调用已有的检索服务。需要共享检索范围和固定版本的原文时，再为团队构建轻量索引。查询面向指定的资料和已配置的服务，默认不搜索互联网。
 
 [快速开始](#快速开始) · [接入项目文档](docs/PROJECT_DOCS.md) · [工作台图解](docs/PRODUCT_OPERATIONS.md#工作台检索) · [接入 Agent](docs/API_MCP.md#mcp-连接) · [文档中心](docs/README.md) · [下载 v0.12.3](https://github.com/BlueSkyXN/XRAG/releases/tag/v0.12.3)
 
@@ -11,8 +11,11 @@ XRAG 是一个可自托管的知识库和检索工具。它支持关键词、语
 | 你想做什么 | 从哪里开始 |
 |---|---|
 | 在提交前查自己的笔记或项目文档 | [直接搜索本地目录](#直接查本地目录)，无需启动服务或配置模型 |
+| 找 Obsidian 笔记、标签和反向链接 | [用别名定位，用反链追到引用处](docs/NOTES_AND_COUNTS.md#找笔记和反向链接)，需当前源码 |
+| 统计有多少张工单，排除归档副本 | [直接筛选本地表](docs/LOCAL_DATA.md)或[按知识库属性分组、按编号去重](docs/NOTES_AND_COUNTS.md#区分文件数业务记录数和分组数)，需当前源码 |
 | 让团队查同一版手册 | [接入 Git 仓库](docs/PROJECT_DOCS.md#把已提交的项目文档建成知识库)，筛选文件、构建并核对提交版本 |
-| 资料已放在其他系统 | 接入 [S3 兼容存储](docs/LIFECYCLE_AND_SOURCES.md#s3-兼容来源)或 [WeKnora 解析文本](docs/LIFECYCLE_AND_SOURCES.md#weknora-解析文本来源) |
+| 已有知识库，想直接提问 | [选择外部检索服务](docs/BACKENDS.md)，可在没有本地文档的库中使用。WeKnora 原生检索和 Microsoft GraphRAG 参考服务需使用当前源码 |
+| 想把其他系统的资料保存为本地版本 | 添加 [S3 来源](docs/LIFECYCLE_AND_SOURCES.md#s3-兼容来源)或导入 [WeKnora 解析文本](docs/LIFECYCLE_AND_SOURCES.md#weknora-解析文本来源) |
 | 查设备通过哪个组件记录日志 | [查关系路径](docs/PRODUCT_OPERATIONS.md#核对设备到日志事件的路径)，逐条核对关系和出处 |
 | 让 Agent 找资料、统计和引用 | [按任务选择工具](docs/AGENT_WORKFLOWS.md)，通过 CLI、HTTP 或 MCP 取回证据 |
 | 把排查经验留给下一位读者 | [保存有依据的草稿](docs/PRODUCT_OPERATIONS.md#把排查步骤保存为草稿)，复核后发布，再用[同一组问题比较检索效果](docs/PRODUCT_OPERATIONS.md#用同一组问题比较检索效果) |
@@ -35,6 +38,14 @@ CGO_ENABLED=0 go build -o ./bin/xrag ./cmd/xrag
 ```
 
 对仓库中的[原始示例](examples/docs/)，预期 `total.value=2`、`matched_chunks=3`、`returned=1`。`--limit 1` 只控制这一页展示几个块。也可以[用自然语言提问](#第一次查询)。
+
+用当前源码还可以试查下面两种资料。第一条命中两份引用网关手册的笔记。第二条按编号统计，三份文件对应两条业务记录。第三条直接查 CSV，需要本机已有 Python 3.11+。
+
+```bash
+./bin/xrag search notes --linked-to 'gateway#切换步骤' --local examples/notes
+./bin/xrag data aggregate --local examples/notes --group-by fields.team --distinct-by fields.record_id
+./bin/xrag data query examples/data-query/issues.csv --group-by team --distinct-by id
+```
 
 ### 从源码运行
 
@@ -89,10 +100,13 @@ docker exec xrag cat /data/xrag/admin.key
 
 ## 选择接入方式
 
+手上只有文件，先用 `local`。需要多人查询、固定版本、权限或增量更新时再启动 Server。已有检索系统时，可以让 Server 只负责选服务、转发问题和回读依据。选择向量数据库、图数据库或外部检索服务前，参考[各自负责哪一步](docs/BACKENDS.md)。
+
 | 入口 | 读取什么 | 适用场景 |
 |---|---|---|
 | 工作台 | Server 里有权访问的知识库 | 检索、管理来源、审核草稿、评测与运维 |
 | Client `local` | 本机 Markdown/TXT 目录 | 只读查阅、检查未提交的改动 |
+| Client `data inspect/query/export` | 本机 CSV、JSONL、SQLite、DuckDB 或 Parquet | 查列、筛选、分组去重，按需导出到新目录 |
 | Client `server` / HTTP | API Key 有权访问的已发布资料 | 脚本集成、共享知识库与后台任务 |
 | Client `direct` | XRAG 写入的 Qdrant/Neo4j 集合 | 已有后端身份，能直接管理[连接与集合权限](docs/CONNECTIONS.md#设置-direct) |
 | MCP | stdio 使用 Client，HTTP 连接 Server | [配置 Agent 工具](docs/API_MCP.md#mcp-连接)，按需开放调查或提交草稿 |

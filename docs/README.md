@@ -2,7 +2,7 @@
 
 [项目首页](../README.md) · [快速开始](../README.md#快速开始) · [工作台图解](PRODUCT_OPERATIONS.md#工作台检索) · [常见问题](FAQ.md) · [功能索引](FEATURE_MATRIX.md) · [版本与限制](STATUS.md)
 
-这里是 XRAG `0.12.3` 的使用指南。第一次接触 XRAG，可以从下面任意一个任务开始。三个例子都能在没有模型和外部数据库的环境中完成。
+第一次接触 XRAG，可以从下面任意一个任务开始。三个例子都能在没有模型和外部数据库的环境中完成。已发布的 `0.12.3` 与当前源码的差异见[版本说明](STATUS.md)。
 
 ## 试用检索与取证
 
@@ -19,6 +19,8 @@
 | 任务 | 阅读入口 |
 |---|---|
 | 选择关键词、自然语言或语义查询 | [按问题选择动作](RETRIEVAL.md#按问题选择动作) · [让 ask 自动补查一次](RETRIEVAL.md#让-ask-自动补查一次) |
+| 查 Obsidian、反向链接或重复工单 | [查笔记和统计业务编号](NOTES_AND_COUNTS.md) · [查本地数据表并导出](LOCAL_DATA.md) |
+| 已有其他知识库或索引，决定是否还要建库 | [选择接入方式](BACKENDS.md) · [WeKnora 原生查询](WEKNORA.md) · [Microsoft GraphRAG](GRAPHRAG.md) · [pgvector](PGVECTOR.md) |
 | 筛选范围、统计、翻页、批量回读和引用 | [检索指南](RETRIEVAL.md) · [Agent 检索实战](AGENT_WORKFLOWS.md) |
 | 把资料交给脚本或 Agent | [三种 Client 模式](CONNECTIONS.md#serverlocaldirect) · [HTTP、CLI 与 MCP](API_MCP.md) · [Agent 检索技能](../skills/xrag-retrieval/SKILL.md) |
 | 重复执行固定步骤或让模型调查 | [工作台运行配方](PRODUCT_OPERATIONS.md#用固定配方重复检索和阅读) · [Research、Recipe 与检查点](RESEARCH.md) |
@@ -42,7 +44,7 @@
 | 运行 Server、Worker 或容器 | [日常管理](PRODUCT_OPERATIONS.md) · [Hugging Face Space](../deploy/hf/README.md) · [预发布验证与回退](../deploy/hf/STAGING.md) |
 | 保护资料、恢复数据或控制存储占用 | [备份与恢复](DATA_RECOVERY.md) · [缓存、历史版本与集合维护](HISTORY_MAINTENANCE.md) |
 | 理解组件，编译、测试和打包 | [架构图解](ARCHITECTURE.md) · [开发与发布](DEVELOPMENT.md) · [Agent 工具开销与任务对照](DEVELOPMENT.md#agent-工具开销与任务对照) |
-| 查询能力、升级变化与已知限制 | [F01–F67 功能索引](FEATURE_MATRIX.md) · [当前状态](STATUS.md) · [更新记录](CHANGELOG.md) · [兼容旧服务](API_MCP.md#兼容旧服务) |
+| 查询能力、升级变化与已知限制 | [功能索引](FEATURE_MATRIX.md) · [当前状态](STATUS.md) · [更新记录](CHANGELOG.md) · [兼容旧服务](API_MCP.md#兼容旧服务) |
 
 ### 按工作台角色开始
 

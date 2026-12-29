@@ -15,6 +15,9 @@ import { FeedbackDialog } from './feedback-dialog'
 export type ReadTarget = {
   ref: string
   kb: string
+  external?: boolean
+  chunkOnly?: boolean
+  generated?: boolean
   title?: string
   path?: string
   /** 结果项自带的行号，读取前先显示在标题里。 */
@@ -97,8 +100,8 @@ export function Reader({ target, terms = [], className }: { target: ReadTarget; 
   }, [target.ref])
 
   const { data, error, loading } = useData<QueryResponse<ReadData>>(
-    () => api.readRef(target.kb, target.ref, { context_lines: CONTEXT_STEPS[step], offset, length: 20000 }),
-    [target.ref, target.kb, step, offset]
+    () => api.readRef(target.kb, target.ref, { context_lines: target.chunkOnly ? undefined : CONTEXT_STEPS[step], offset, length: 20000 }),
+    [target.ref, target.kb, target.chunkOnly, step, offset]
   )
   const read = data?.data
   const isText = typeof read?.text === 'string'
@@ -127,7 +130,7 @@ export function Reader({ target, terms = [], className }: { target: ReadTarget; 
             </span>
           )}
           <span className="ml-auto flex gap-1.5">
-            {may('contributor') && (
+            {may('contributor') && !target.external && (
               <>
                 <Button size="sm" variant="ghost" onClick={() => setFeedbackOpen(true)}>
                   <MessageSquareText />
@@ -152,7 +155,9 @@ export function Reader({ target, terms = [], className }: { target: ReadTarget; 
         {loading && !data && <Loading label="正在读取原文…" />}
         <ErrorLine className="m-4">{error}</ErrorLine>
         {read && isText && window && <Lines text={window.text} first={window.line_start} cite={[window.cite_start, window.cite_end]} terms={terms} scrollRoot={scrollRef} />}
-        {read && isText && !window && <Lines text={read.text} first={1} numbered={offset === 0} terms={terms} scrollRoot={scrollRef} />}
+        {read && isText && !window && <Lines text={read.text} first={1} numbered={!target.external && offset === 0}
+          cite={read.kind === 'document' && !offset && target.lineStart ? [target.lineStart, target.lineEnd ?? target.lineStart] : undefined}
+          terms={terms} scrollRoot={scrollRef} />}
         {read && !isText && (
           <div className="p-4">
             <p className="mb-3 text-[13px] text-dim">这是一条结构化依据（{String((read as Record<string, unknown>).kind ?? '归档结果')}），没有正文行。</p>
@@ -172,7 +177,7 @@ export function Reader({ target, terms = [], className }: { target: ReadTarget; 
               </Button>
             )}
             {!window && offset > 0 && <span>从第 {offset} 个字符开始显示，这一段不标行号。</span>}
-            <span className="ml-auto">内容来自引用固定的文件版本，不受之后的更新影响。</span>
+            <span className="ml-auto">{target.generated ? '这是模型生成的综述，请打开候选原文核对。' : target.external ? '内容由外部服务提供，引用有效期取决于原服务和本次查询。' : '内容来自引用固定的文件版本，不受之后的更新影响。'}</span>
           </div>
         )}
         {data && isText && <JsonBlock value={data} summary="原始结构" className="mx-4 mb-4" />}
@@ -187,8 +192,8 @@ export function ReaderSheet({ target, onClose, terms }: { target: ReadTarget | n
   return (
     <Dialog open={Boolean(target)} onOpenChange={open => !open && onClose()}>
       <DialogContent side="sheet">
-        <DialogTitle>原文</DialogTitle>
-        {target && <Reader target={target} terms={terms} className="flex-1" />}
+        <DialogTitle>{target?.generated ? '模型综述' : '原文'}</DialogTitle>
+        {target && <Reader key={target.ref} target={target} terms={terms} className="flex-1" />}
       </DialogContent>
     </Dialog>
   )

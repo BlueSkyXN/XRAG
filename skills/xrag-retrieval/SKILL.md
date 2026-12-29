@@ -12,6 +12,8 @@ description: Use XRAG to search documents, inspect source-backed relationships, 
 | 意图 | 动作 |
 |---|---|
 | 编号/关键词 | 提取关键词交给 `search_keyword`，所有词都须出现。严格计数传 `require_complete=true`，默认数块。Server 和 Local 数文件优先用 `count_by=files`，`matched_chunks` 另报命中块数。旧版用 `save_scope=required` 保存完整命中范围，省略 `per_file`，有命中时用 `files_tree(within=handle)` 数文件 |
+| 笔记、别名和反向链接 | `search_notes` 可组合 `q`、`tag`、`linked_to`。找被引章节用 `q="[[文件#小节]]"`，找引用它的笔记用 `linked_to="文件#小节"`，再按 `ref` 核对 |
+| 按属性分组或去重 | `data_aggregate` 用 `group_by` 和 `distinct_by`。文件数看 `data.matched_files`，全局唯一数看 `data.distinct_count`，`total` 计组数。每组 `support_refs` 只供抽查。核对 `within` 和 `coverage.scope_basis` |
 | 同义、模糊表述 | 配置可用时 search_semantic；否则说明缺少模型 |
 | 自动合并候选 | `ask` 返回候选。`semantic=false` 跳过嵌入，图、重排和外部检索分别控制。`schedule=true` 最多追加一步，检查 `strategy.schedule.stop_reason`。问题同时要原因和措施时分别核对两类依据 |
 | 完整原文 | `files_read` 传单个 `ref` 固定版本，用 `data.next_offset` 续读。批量传 1–32 个原文 `refs`，按 `data.reads[].index` 对应输入，逐项检查 `status`。批量时 `returned=0`，用 `data.reads` 判断实际读到哪些内容 |

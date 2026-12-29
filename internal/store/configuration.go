@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"encoding/json"
+	"sort"
 	"strings"
 	"time"
 	"github.com/BlueSkyXN/XRAG/adapters"
@@ -296,28 +297,51 @@ func (s *Store) Discover(ctx context.Context, kbs []string) (map[string]any, err
 	n, m := 0, 0
 	fields := map[string]bool{}
 	types := map[string]bool{}
+	byKB := make(map[string]map[string]any, len(kbs))
 	e := s.DB.Tx(ctx, false, func(c *db.Conn) error {
 		for _, kb := range core.Unique(kbs) {
-			rs, e := c.Query("SELECT COUNT(*) n,COALESCE(SUM(json_array_length(e.data,'$.chunks')),0) m FROM file f JOIN edition e ON e.id=f.active WHERE f.kb=? AND f.withdrawn=0", kb)
+			// 只统计读者能看到的已发布版本，不返回来源配置、URL 或凭据引用。
+			rs, e := c.Query(`SELECT COALESCE(s.kind,'published') kind, COUNT(*) n,
+                COALESCE(SUM(json_array_length(e.data,'$.chunks')),0) m
+                FROM file f JOIN edition e ON e.id=f.active
+                LEFT JOIN source s ON s.kb=f.kb AND s.id=f.source
+                WHERE f.kb=? AND f.withdrawn=0 GROUP BY s.kind`, kb)
 			if e != nil {
 				return e
 			}
-			n += int(db.Int(rs[0], "n"))
-			m += int(db.Int(rs[0], "m"))
-			rs, e = c.Query("SELECT DISTINCT j.key AS name FROM file f JOIN edition e ON e.id=f.active,json_each(e.data,'$.fields') j WHERE f.kb=? AND f.withdrawn=0", kb)
-			if e != nil {
-				return e
-			}
+			docs, chunks := 0, 0
+			sources := map[string]int{}
 			for _, r := range rs {
-				fields[db.String(r, "name")] = true
+				count := int(db.Int(r, "n"))
+				docs += count
+				chunks += int(db.Int(r, "m"))
+				sources[db.String(r, "kind")] += count
 			}
-			rs, e = c.Query("SELECT DISTINCT json_extract(j.value,'$.relation') AS name FROM file f JOIN edition e ON e.id=f.active,json_each(e.data,'$.supports') j WHERE f.kb=? AND f.withdrawn=0", kb)
+			n += docs
+			m += chunks
+			byKB[kb] = map[string]any{"documents": docs, "chunks": chunks, "published_sources": sources}
+			rs, e = c.Query("SELECT DISTINCT j.key AS name FROM file f JOIN edition e ON e.id=f.active,json_each(e.data,'$.fields') j WHERE f.kb=? AND f.withdrawn=0 ORDER BY name", kb)
 			if e != nil {
 				return e
 			}
+			names := make([]string, 0, len(rs))
 			for _, r := range rs {
-				types[db.String(r, "name")] = true
+				name := db.String(r, "name")
+				fields[name] = true
+				names = append(names, name)
 			}
+			byKB[kb]["fields"] = names
+			rs, e = c.Query("SELECT DISTINCT json_extract(j.value,'$.relation') AS name FROM file f JOIN edition e ON e.id=f.active,json_each(e.data,'$.supports') j WHERE f.kb=? AND f.withdrawn=0 ORDER BY name", kb)
+			if e != nil {
+				return e
+			}
+			relations := make([]string, 0, len(rs))
+			for _, r := range rs {
+				name := db.String(r, "name")
+				types[name] = true
+				relations = append(relations, name)
+			}
+			byKB[kb]["relation_types"] = relations
 		}
 		return nil
 	})
@@ -328,6 +352,9 @@ func (s *Store) Discover(ctx context.Context, kbs []string) (map[string]any, err
 	for f := range types {
 		ts = append(ts, f)
 	}
+	sort.Strings(fs)
+	sort.Strings(ts)
+	out["by_kb"] = byKB
 	out["documents"] = n
 	out["chunks"] = m
 	out["fields"] = fs

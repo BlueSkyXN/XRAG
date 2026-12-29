@@ -1,6 +1,6 @@
 # 当前功能索引
 
-沿用 F01–F67 编号。表格描述 `0.12.3` 的功能和使用边界。版本、测试环境与已知问题见[当前状态](STATUS.md)。
+表格描述当前源码的功能和使用边界。与发行版 `0.12.3` 的差异、测试环境与已知问题见[当前状态](STATUS.md)。
 
 ## 资料与构建
 
@@ -45,10 +45,10 @@
 | F30 | handle/result/cursor | 按原版本翻页，检查身份、期限和撤回。`saved_scope` 给出句柄实际保存的成员数、单位和范围属性 |
 | F31 | +ask | 宽松词法、可选语义/图/重排、RRF 融合。可选一次有界补查。分别检查原因与措施，并对追加整块校验预算 |
 | F32 | +context | 实体、关系、出处与相关已发布 Wiki |
-| F33 | 外部搜索 | 在已登记的 XRAG peer 中检索，沿用原连接的引用按偏移续读和查看上下文 |
+| F33 | 外部搜索 | 显式查 [XRAG、WeKnora 或 GraphRAG 服务](BACKENDS.md)，按服务 ID 选择目标；原连接单条引用续读，行上下文取决于上游 |
 | F34 | Discover | 当前配置与资料能力说明；无模型健康探测调用 |
 | F35 | Trace/资源 | 实际路线与候选摘要；索引/compact/原生 direct 读取路径 |
-| F36 | Embedding | OpenAI 兼容 embeddings；SQLite 精确余弦或 Qdrant。SQLite 可在同一查询中读取新建的二进制向量和旧版 JSON 向量 |
+| F36 | Embedding | OpenAI 兼容 embeddings；SQLite 精确余弦、Qdrant 或 [pgvector 镜像](PGVECTOR.md)。SQLite 可在同一查询中读取新建的二进制向量和旧版 JSON 向量 |
 | F37 | Rerank | 显式 rerank 接口和已配置模型 |
 | F38 | Qdrant | 向量/词法稀疏索引、过滤、物理集合及 descriptor |
 | F39 | Neo4j | Query API v2 写入和按图前沿读取关系支撑 |
@@ -87,5 +87,8 @@
 | F65 | 构建交付 | Linux amd64 完整包、4 个纯 Client 包、源码、校验和、GHCR/HF workflow |
 | F66 | Research/Recipe | 单 KB 有界任务、依据/数字绑定、检查点、明确续跑与任务 SSE |
 | F67 | 图片描述 | 专用 HTTP、CLI 与 MCP；单 KB 权限、大小校验与预算用量见图片指南 |
+| F68 | 笔记 | Server 和 local 支持[名称、标签、块 ID 与反向链接](NOTES_AND_COUNTS.md) |
+| F69 | 分组统计 | 文件级筛选，按属性分组与去重，区分文件数、去重值数和组数 |
+| F70 | 本地表 | Client [只读查表或导出新目录](LOCAL_DATA.md)，支持 CSV、JSONL、SQLite、DuckDB、Parquet |
 
 操作见 [知识生命周期](LIFECYCLE_AND_SOURCES.md)、[日常管理](PRODUCT_OPERATIONS.md)、[数据恢复](DATA_RECOVERY.md)、[历史维护](HISTORY_MAINTENANCE.md)、[调查](RESEARCH.md) 和 [图片描述](IMAGE_DESCRIBE.md)。

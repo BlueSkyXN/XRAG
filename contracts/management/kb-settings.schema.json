@@ -388,6 +388,20 @@
                       },
                       "disabled": {
                         "type": "boolean"
+                      },
+                      "kind": {
+                        "enum": [
+                          "",
+                          "graphrag",
+                          "weknora"
+                        ]
+                      },
+                      "auth_header": {
+                        "enum": [
+                          "",
+                          "X-API-Key",
+                          "Authorization"
+                        ]
                       }
                     },
                     "required": [
@@ -395,7 +409,47 @@
                       "url",
                       "kbs"
                     ],
-                    "additionalProperties": false
+                    "additionalProperties": false,
+                    "if": {
+                      "required": [
+                        "kind"
+                      ],
+                      "properties": {
+                        "kind": {
+                          "const": "weknora"
+                        }
+                      }
+                    },
+                    "then": {
+                      "required": [
+                        "key"
+                      ],
+                      "properties": {
+                        "key": {
+                          "pattern": "^(env:[A-Za-z_][A-Za-z0-9_]*|file:[^\\s\\u0000][^\\r\\n\\u0000]*)$"
+                        },
+                        "kbs": {
+                          "minItems": 1,
+                          "maxItems": 1,
+                          "items": {
+                            "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$"
+                          }
+                        }
+                      }
+                    },
+                    "else": {
+                      "if": {"required": ["kind"], "properties": {"kind": {"const": "graphrag"}}},
+                      "then": {
+                        "properties": {
+                          "kbs": {"minItems": 1, "maxItems": 1, "items": {"pattern": "^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$"}}
+                        }
+                      },
+                      "properties": {
+                        "auth_header": {
+                          "const": ""
+                        }
+                      }
+                    }
                   }
                 }
               },

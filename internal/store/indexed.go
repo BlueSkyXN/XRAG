@@ -421,6 +421,12 @@ func (s *Store) HydrateItems(ctx context.Context, items []core.Item) ([]core.Ite
 			got.Score = it.Score
 			got.Ranking = it.Ranking
 			got.Routes = it.Routes
+			if it.CharEnd > it.CharStart {
+				// 取回块正文时保留笔记检索定位到的行和原文区间。
+				got.LineStart, got.LineEnd = it.LineStart, it.LineEnd
+				got.CharStart, got.CharEnd = it.CharStart, it.CharEnd
+				got.Refs = it.Refs
+			}
 			out[i] = got
 		}
 		return nil

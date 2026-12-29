@@ -2,6 +2,7 @@ package build
 
 import (
 	"context"
+	"maps"
 
 	"github.com/BlueSkyXN/XRAG/adapters"
 	"github.com/BlueSkyXN/XRAG/core"
@@ -12,6 +13,7 @@ import (
 // query assembly. Build-only plugins (parsers, extractors) are intentionally
 // excluded so query assembly never depends on build-time tooling.
 type QueryDefaults struct {
+	PGVector  map[string]string
 	Embedding *adapters.Endpoint
 	Qdrant    *adapters.Endpoint
 	Neo4j     *adapters.NeoConfig
@@ -39,6 +41,7 @@ func QueryDefaultsFromConfig(cfg adapters.Config) QueryDefaults {
 // single query request.
 type KBQueryConfig struct {
 	KB               string
+	PGVector         string
 	SettingsRevision int
 	Budget           store.BudgetPolicy
 	Embedding        *adapters.Endpoint
@@ -53,6 +56,7 @@ type KBQueryConfig struct {
 func (c KBQueryConfig) clone() KBQueryConfig {
 	return KBQueryConfig{
 		KB:               c.KB,
+		PGVector:         c.PGVector,
 		SettingsRevision: c.SettingsRevision,
 		Budget:           c.Budget,
 		Embedding:        cloneEndpoint(c.Embedding),
@@ -125,6 +129,7 @@ func (qa *QueryAssembler) ResolveKB(ctx context.Context, kb string) (KBQueryConf
 	}
 	cfg := KBQueryConfig{
 		KB:               kb,
+		PGVector:         qa.Defaults.PGVector[kb],
 		SettingsRevision: k.Revision,
 		Budget:           k.Budget,
 		Embedding:        cloneEndpoint(qa.Defaults.Embedding),
@@ -202,6 +207,7 @@ func (qa *QueryAssembler) QueryCapabilities(ctx context.Context, kb string) (map
 	return map[string]any{
 		"embedding":         cfg.HasEmbedding(),
 		"qdrant":            cfg.HasQdrant(),
+		"pgvector":          cfg.PGVector != "",
 		"wiki":              cfg.Chat != nil,
 		"rerank":            cfg.HasRerank(),
 		"external":          cfg.HasExternal(),
@@ -221,6 +227,47 @@ func (a *QueryAssembly) ConfigFor(kb string) (KBQueryConfig, bool) {
 		return KBQueryConfig{}, false
 	}
 	return cfg.clone(), true
+}
+
+// ExtendDiscovery 复用本次查询的配置快照，不检查构建插件、不连接上游。
+// 当前配置和实际执行分开返回，旧文件版仍可能引用不同的索引代际。
+func (a *QueryAssembly) ExtendDiscovery(data map[string]any) {
+	byKB, _ := data["by_kb"].(map[string]map[string]any)
+	for kb, item := range byKB {
+		cfg, ok := a.byKB[kb]
+		if !ok {
+			continue
+		}
+		vector := "none"
+		if cfg.HasEmbedding() {
+			switch {
+			case cfg.PGVector != "":
+				vector = "pgvector"
+			case cfg.HasQdrant():
+				vector = "qdrant"
+			default:
+				vector = "sqlite"
+			}
+		}
+		item["vector_backend"] = vector
+		item["graph_backend"] = "sqlite"
+		if cfg.HasNeo4j() {
+			item["graph_backend"] = "neo4j"
+		}
+		item["rerank"] = cfg.HasRerank()
+		providers := []map[string]string{}
+		for _, p := range cfg.External {
+			if p.Disabled {
+				continue
+			}
+			kind := p.Kind
+			if kind == "" {
+				kind = "xrag"
+			}
+			providers = append(providers, map[string]string{"id": p.ID, "kind": kind})
+		}
+		item["external_providers"] = providers
+	}
 }
 
 // Engine constructs a read-only core.Engine backed by the pinned QueryAssembly.
@@ -260,9 +307,11 @@ func (a *QueryAssembly) Plan(action string, q core.Request) (core.QueryPlan, err
 // QueryAssembler derives a read-only QueryAssembler from a Builder without
 // carrying over build-time plugins, parsers, or extractors.
 func (b *Builder) QueryAssembler() *QueryAssembler {
+	defaults := QueryDefaultsFromConfig(b.Config)
+	defaults.PGVector = maps.Clone(b.PGVector)
 	return &QueryAssembler{
 		Store:    b.Store,
-		Defaults: QueryDefaultsFromConfig(b.Config),
+		Defaults: defaults,
 	}
 }
 
@@ -293,7 +342,7 @@ func (b *Builder) Capabilities(ctx context.Context, kb string) (map[string]any, 
 	for _, p := range c.External {
 		ext = ext || !p.Disabled
 	}
-	return map[string]any{"embedding": c.Embedding != nil, "qdrant": c.Qdrant != nil, "wiki": c.Chat != nil, "rerank": c.Rerank != nil, "external": ext, "graph_backend": graph, "graph_mode": c.Graph.Mode, "parser": bb.Options.Parser, "settings_revision": bb.Options.Revision}, nil
+	return map[string]any{"embedding": c.Embedding != nil, "qdrant": c.Qdrant != nil, "pgvector": b.PGVector[kb] != "", "wiki": c.Chat != nil, "rerank": c.Rerank != nil, "external": ext, "graph_backend": graph, "graph_mode": c.Graph.Mode, "parser": bb.Options.Parser, "settings_revision": bb.Options.Revision}, nil
 }
 
 func cloneEndpoint(ep *adapters.Endpoint) *adapters.Endpoint {

@@ -19,8 +19,10 @@ type Server struct {
 	Semantic   bool
 	External   bool
 	Graph      bool
-	// ChunksOnly hides files.tree and files.grep, which need whole files (direct mode).
+	// ChunksOnly hides operations that require whole files (direct mode).
 	ChunksOnly bool
+	// 旧 Server 未声明笔记、文件统计和区间过滤时，stdio 不对外承诺这些能力。
+	LegacyQueries bool
 	Toolsets   string
 	// Assets enables static usage resources, reference reads and retrieval prompts.
 	Assets bool
@@ -33,7 +35,8 @@ type request struct {
 }
 
 // MCP 只用 outputSchema 校验成功响应。错误走 content，工具列表不重复声明错误体。
-func querySchemas(action contracts.Action, chunksOnly bool) (map[string]any, map[string]any) {
+func (s Server) querySchemas(action contracts.Action) (map[string]any, map[string]any) {
+	chunksOnly := s.ChunksOnly
 	input, output := contracts.Input(action), contracts.Output()
 	delete(input, "title")
 	delete(output, "title")
@@ -42,14 +45,23 @@ func querySchemas(action contracts.Action, chunksOnly bool) (map[string]any, map
 	if (action.Action != "search.keyword" && action.Action != "results.page") || chunksOnly {
 		delete(props, "matched_chunks")
 	}
-	if action.Action == "kb.discover" || action.Action == "handles.describe" || action.Action == "files.read" {
+	if action.Action == "kb.discover" || action.Action == "handles.describe" || action.Action == "files.read" || action.Action == "data.aggregate" {
 		delete(props, "handle")
 		delete(props, "saved_scope")
-		delete(props, "summary_ref")
+		if action.Action != "data.aggregate" {
+			delete(props, "summary_ref")
+		}
 		delete(output, "dependentRequired")
 	}
 	if chunksOnly && action.Action == "search.keyword" {
 		delete(input["properties"].(map[string]any), "count_by")
+	}
+	if chunksOnly || s.LegacyQueries {
+		if filters, ok := input["properties"].(map[string]any)["filters"].(map[string]any); ok {
+			op := filters["items"].(map[string]any)["properties"].(map[string]any)["op"].(map[string]any)
+			op["enum"] = []any{"eq", "in", "prefix"}
+			op["description"] = "eq 等于，in 等于数组中任一值，prefix 仅用于 path。"
+		}
 	}
 	return input, output
 }
@@ -76,6 +88,8 @@ func (s Server) available(a contracts.Action) bool {
 		return s.External
 	case strings.HasPrefix(a.Action, "graph.") || a.Action == "+context":
 		return s.Graph
+	case a.Action == "search.notes" || a.Action == "data.aggregate":
+		return !s.ChunksOnly && !s.LegacyQueries
 	case a.Action == "files.tree" || a.Action == "files.grep":
 		return !s.ChunksOnly
 	}
@@ -92,7 +106,7 @@ func (s Server) Tools() []map[string]any {
 		if a.Action == "image.describe" {
 			input, output = contracts.Input(a), contracts.ImageOutput()
 		} else {
-			input, output = querySchemas(a, s.ChunksOnly)
+			input, output = s.querySchemas(a)
 		}
 		ts = append(ts, map[string]any{"name": a.Tool, "description": a.Description, "inputSchema": input, "outputSchema": output, "annotations": map[string]any{"readOnlyHint": true, "openWorldHint": true}})
 	}

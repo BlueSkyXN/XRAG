@@ -108,6 +108,9 @@ func ParseConfig(b []byte) (Config, error) {
 			return c, core.Err("INVALID_ARGUMENT", "external providers require unique IDs and upstream kbs", 400)
 		}
 		ids[p.ID] = true
+		if e = p.validateProtocol(); e != nil {
+			return c, e
+		}
 		if e = ValidURL(p.URL); e != nil {
 			return c, e
 		}
@@ -197,12 +200,12 @@ func callWithErrorDecoder(ctx context.Context, method, uri string, headers map[s
 	if len(b) > 16<<20 {
 		return core.Err("BACKEND_UNAVAILABLE", "backend response exceeds 16 MiB", 503)
 	}
-	if res.StatusCode < 200 || res.StatusCode >= 300 {
-		if decode != nil {
-			if err := decode(res.StatusCode, b); err != nil {
-				return err
-			}
+	if decode != nil && res.StatusCode != http.StatusOK {
+		if err := decode(res.StatusCode, b); err != nil {
+			return err
 		}
+	}
+	if res.StatusCode < 200 || res.StatusCode >= 300 {
 		return core.Err("BACKEND_UNAVAILABLE", fmt.Sprintf("backend returned HTTP %d", res.StatusCode), 503)
 	}
 	if meter != nil {

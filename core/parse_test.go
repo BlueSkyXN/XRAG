@@ -2,9 +2,38 @@ package core
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 )
+
+func TestTermsKeepsLexicalProjectionOrder(t *testing.T) {
+	for _, tc := range []struct {
+		input      string
+		doc, query []string
+	}{
+		{"锁：设备A-203.1，𠀀汉語", []string{"锁", "设", "备", "设备", "a-203.1", "𠀀", "汉", "語", "𠀀汉", "汉語"}, []string{"锁", "设备", "a-203.1", "𠀀汉", "汉語"}},
+		{"XY_Z.2甲βΔ 中文中", []string{"xy_z.2", "甲", "βδ", "中", "文", "中", "中文", "文中"}, []string{"xy_z.2", "甲", "βδ", "中文", "文中"}},
+		{"温\xff度📍Δ中文5", []string{"温", "度", "δ", "中", "文", "中文", "5"}, []string{"温", "度", "δ", "中文", "5"}},
+		{"   \n_💡! ", []string{}, []string{}},
+	} {
+		if got := Terms(tc.input, false); !slices.Equal(got, tc.doc) {
+			t.Fatalf("document %q: %q", tc.input, got)
+		}
+		if got := Terms(tc.input, true); !slices.Equal(got, tc.query) {
+			t.Fatalf("query %q: %q", tc.input, got)
+		}
+	}
+}
+
+func BenchmarkTermsMixed(b *testing.B) {
+	text := strings.Repeat("查询日志记录将发生故障的设备序号 ZX-239 写入表中，检查字段与 API_KEY 连接。", 26)
+	b.SetBytes(int64(len(text)))
+	b.ReportAllocs()
+	for range b.N {
+		Terms(text, false)
+	}
+}
 
 func TestRelaxedDictionaryQuery(t *testing.T) {
 	cases := []struct {

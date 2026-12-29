@@ -16,6 +16,7 @@ export type KbCaps = {
   graph_mode?: string
   parser?: string
   qdrant?: boolean
+  pgvector?: boolean
   rerank?: boolean
   wiki?: boolean
   settings_revision?: number
@@ -49,6 +50,13 @@ export type SystemInfo = {
 
 export type KnowledgeBase = { id: string; name: string; files?: number }
 
+export type KBDiscovery = {
+  published_sources: Record<string, number>
+  vector_backend: 'none' | 'sqlite' | 'qdrant' | 'pgvector'
+  graph_backend: 'sqlite' | 'neo4j'
+  external_providers: { id: string; kind: string }[]
+}
+
 export type ActionSpec = {
   action: string
   path: string
@@ -77,6 +85,7 @@ export type Coverage = {
 export type ExecutionStatus = 'executed' | 'skipped' | 'failed' | 'insufficient_record'
 
 export type RouteExecution = {
+  vector_backends?: string[]
   route: string
   status: ExecutionStatus | string
   reason?: string
@@ -108,10 +117,11 @@ export type Edge = {
   origin?: string
 }
 
-export type Route = 'keyword' | 'semantic' | 'graph' | 'external'
+export type Route = 'keyword' | 'semantic' | 'graph' | 'external' | 'alias' | 'record_id' | 'path' | 'title' | 'heading' | 'backlink' | 'tag' | 'block'
 
 export type Item = {
   kind: string
+  external?: { provider: string; kind?: string; binding_kb?: string }
   ref?: string
   kb?: string
   path?: string
@@ -331,7 +341,18 @@ export type ApiKey = {
 export type Backup = { id: string; size: number; created: number; available: boolean; sha256: string }
 
 export type Endpoint = Record<string, string | number | undefined>
-export type ProviderConfig = Partial<Record<'embedding' | 'chat' | 'rerank' | 'qdrant' | 'neo4j', Endpoint>> & Record<string, unknown>
+export type ExternalProvider = {
+  id: string
+  kind?: '' | 'graphrag' | 'weknora'
+  url: string
+  kbs: string[]
+  key?: string
+  auth_header?: '' | 'X-API-Key' | 'Authorization'
+  disabled?: boolean
+}
+
+export type ProviderConfig = Partial<Record<'embedding' | 'chat' | 'rerank' | 'qdrant' | 'neo4j', Endpoint>> &
+  { external?: ExternalProvider[] } & Record<string, unknown>
 
 export type ProviderState = {
   editable: boolean

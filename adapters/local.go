@@ -15,6 +15,7 @@ import (
 type Local struct {
 	Root, Origin, KB, CacheDir string
 	index                      atomic.Pointer[localIndex]
+	filtered                   atomic.Pointer[localIndex]
 }
 
 func (l *Local) Epoch(ctx context.Context) (int64, error) { return 0, ctx.Err() }
@@ -74,7 +75,7 @@ func (l *Local) Lexical(ctx context.Context, v core.View, q string) ([]core.Rank
 		return nil, core.Err("INVALID_ARGUMENT", "empty query", 400)
 	}
 	out := []core.Ranked{}
-	index := l.index.Load()
+	index := l.cachedIndex()
 	for _, d := range v.Documents {
 		for _, c := range d.Chunks {
 			if err := ctx.Err(); err != nil {
@@ -116,15 +117,16 @@ func (l *Local) RelaxedLexical(ctx context.Context, v core.View, q string) ([]co
 	if len(terms) > 48 {
 		terms = terms[:48]
 	}
+	primary := len(terms)
+	terms = append(terms, core.HanSupportTerms(terms)...)
 	type candidate struct {
-		id          string
-		length      int
-		frequencies map[string]int
+		id    string
+		words *localWords
 	}
 	candidates := []candidate{}
-	df := map[string]int{}
+	df := make([]int, len(terms))
 	totalLength, count := 0, 0
-	index := l.index.Load()
+	index := l.cachedIndex()
 	for _, d := range v.Documents {
 		for _, c := range d.Chunks {
 			if err := ctx.Err(); err != nil {
@@ -133,47 +135,49 @@ func (l *Local) RelaxedLexical(ctx context.Context, v core.View, q string) ([]co
 			words := index.frequencies(c)
 			count++
 			totalLength += words.length
-			matches := map[string]int{}
-			for _, term := range terms {
-				if n := words.counts[term]; n > 0 {
-					matches[term] = n
-					df[term]++
+			matched := false
+			for i, term := range terms {
+				if words.counts[term] > 0 {
+					matched = matched || i < primary
+					df[i]++
 				}
 			}
-			if len(matches) > 0 {
-				candidates = append(candidates, candidate{c.ID, words.length, matches})
+			if matched {
+				candidates = append(candidates, candidate{c.ID, words})
 			}
 		}
 	}
-	out := []core.Ranked{}
+	window := core.RankWindow{Limit: 500}
 	if len(candidates) == 0 {
-		return out, nil
+		return []core.Ranked{}, nil
 	}
 	avgLength := float64(totalLength) / float64(count)
 	const k1, b = 1.2, 0.75
+	idf := make([]float64, len(terms))
+	for i, n := range df {
+		idf[i] = math.Log(1 + (float64(count-n)+0.5)/(float64(n)+0.5))
+		if i >= primary {
+			// 同词常有相隔的写法。单字只提供较弱的辅助信号，不能替代原双字词。
+			idf[i] *= 0.2
+		}
+	}
 	for _, c := range candidates {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		score := 0.0
+		norm := k1 * (1 - b + b*float64(c.words.length)/avgLength)
 		// 按查询顺序累加，避免 map 迭代次序影响浮点分数及并列排序。
-		for _, term := range terms {
-			tf := float64(c.frequencies[term])
+		for i, term := range terms {
+			tf := float64(c.words.counts[term])
 			if tf == 0 {
 				continue
 			}
-			idf := math.Log(1 + (float64(count-df[term])+0.5)/(float64(df[term])+0.5))
-			score += idf * tf * (k1 + 1) / (tf + k1*(1-b+b*float64(c.length)/avgLength))
+			score += idf[i] * tf * (k1 + 1) / (tf + norm)
 		}
-		out = append(out, core.Ranked{ID: c.id, Score: score})
+		window.Add(core.Ranked{ID: c.id, Score: score})
 	}
-	sort.Slice(out, func(i, j int) bool {
-		if out[i].Score == out[j].Score {
-			return out[i].ID < out[j].ID
-		}
-		return out[i].Score > out[j].Score
-	})
-	if len(out) > 500 {
-		out = out[:500]
-	}
-	return out, nil
+	return window.Sorted(), nil
 }
 func (l *Local) PutCache(ctx context.Context, id string, c core.Cache) error {
 	if e := os.MkdirAll(l.CacheDir, 0700); e != nil {

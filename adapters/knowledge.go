@@ -3,6 +3,7 @@ package adapters
 import (
 	"context"
 	"encoding/json"
+	"slices"
 	"strings"
 	"github.com/BlueSkyXN/XRAG/core"
 )
@@ -107,24 +108,67 @@ func ExtractLLM(ctx context.Context, ep Endpoint, g GraphOptions, c core.Chunk) 
 }
 
 type ExternalConfig struct {
-	ID       string   `json:"id"`
-	URL      string   `json:"url"`
-	Key      string   `json:"key,omitempty"`
-	Kbs      []string `json:"kbs"`
-	Disabled bool     `json:"disabled,omitempty"`
+	ID         string   `json:"id"`
+	Kind       string   `json:"kind,omitempty"`
+	URL        string   `json:"url"`
+	Key        string   `json:"key,omitempty"`
+	AuthHeader string   `json:"auth_header,omitempty"`
+	Kbs        []string `json:"kbs"`
+	Disabled   bool     `json:"disabled,omitempty"`
 }
 
-func (c ExternalConfig) Revision() string { return core.Hash([]any{c.ID, c.URL, c.Kbs}) }
+func (c ExternalConfig) Revision() string {
+	// 旧 XRAG 服务已签发的引用仍按原算法核对。新类型同时区分认证方式和凭据引用。
+	if c.Kind == "" {
+		return core.Hash([]any{c.ID, c.URL, c.Kbs})
+	}
+	return core.Hash([]any{c.ID, c.URL, c.Kbs, c.Kind, c.AuthHeader, c.Key})
+}
 
 type External struct{ Configs []ExternalConfig }
 
-func (e *External) SearchExternal(ctx context.Context, q core.Request) ([]core.Item, error) {
+func (e *External) selected(q core.Request) ([]ExternalConfig, error) {
 	if q.Within != "" {
 		return nil, core.Err("FILTER_UNSUPPORTED", "local within handle cannot be sent upstream", 422)
 	}
-	out := []core.Item{}
+	selected := make([]ExternalConfig, 0, len(e.Configs))
 	for _, p := range e.Configs {
-		if p.Disabled {
+		if p.Disabled || (q.ExternalProviders != nil && !slices.Contains(q.ExternalProviders, p.ID)) {
+			continue
+		}
+		if err := p.validateProtocol(); err != nil {
+			return nil, err
+		}
+		if (p.Kind == "weknora" || p.Kind == "graphrag") && len(q.Filters) != 0 {
+			return nil, core.Err("FILTER_UNSUPPORTED", "the selected service cannot apply XRAG filters", 422)
+		}
+		selected = append(selected, p)
+	}
+	if len(selected) == 0 || (q.ExternalProviders != nil && len(selected) != len(q.ExternalProviders)) {
+		return nil, core.Err("CAPABILITY_UNAVAILABLE", "no matching external providers for selected KBs", 422)
+	}
+	return selected, nil
+}
+
+// 联查前检查全部目标，拒绝不支持的约束时不消耗本库的模型预算。
+func (e *External) CheckExternalRequest(_ context.Context, q core.Request) error {
+	_, err := e.selected(q)
+	return err
+}
+
+func (e *External) SearchExternal(ctx context.Context, q core.Request) ([]core.Item, error) {
+	providers, err := e.selected(q)
+	if err != nil {
+		return nil, err
+	}
+	out := []core.Item{}
+	for _, p := range providers {
+		if p.Kind == "weknora" {
+			items, err := p.searchWeKnora(ctx, q)
+			if err != nil {
+				return nil, err
+			}
+			out = append(out, items...)
 			continue
 		}
 		headers, err := Auth(p.Key)
@@ -134,13 +178,17 @@ func (e *External) SearchExternal(ctx context.Context, q core.Request) ([]core.I
 		req := q
 		req.Kbs = p.Kbs
 		req.External = nil
+		req.ExternalProviders = nil
 		req.SaveScope = "none"
 		req.Limit = 100
 		req.MaxChars = 200000
 		req.Trace = false
 		var res core.Response
-		if err = Call(ctx, "POST", strings.TrimRight(p.URL, "/")+"/v1/ask", headers, req, &res); err != nil {
+		if err = callWithErrorDecoder(ctx, "POST", strings.TrimRight(p.URL, "/")+"/v1/ask", headers, req, &res, p.peerErrorDecoder(false)); err != nil {
 			return nil, err
+		}
+		if p.Kind == "graphrag" && res.Failure != nil {
+			return nil, graphRAGFailure(res.Failure.Code)
 		}
 		if res.Coverage.ExecutionPartial {
 			return nil, core.Err("INCOMPLETE_RESULT", "upstream search returned incomplete execution", 422)
@@ -150,7 +198,7 @@ func (e *External) SearchExternal(ctx context.Context, q core.Request) ([]core.I
 				continue
 			}
 			up := it.Ref
-			it.External = &core.ExternalReference{Provider: p.ID, Revision: p.Revision(), UpstreamRef: up, Origin: p.URL}
+			it.External = &core.ExternalReference{Provider: p.ID, Kind: p.Kind, Revision: p.Revision(), UpstreamRef: up, Origin: p.URL}
 			it.Kind = "external"
 			it.Ref = ""
 			it.ChunkID = ""
@@ -178,6 +226,12 @@ func (e *External) ReadExternalRange(ctx context.Context, ref core.ExternalRefer
 		if p.Disabled || p.Revision() != ref.Revision {
 			return res, core.Err("REF_ORIGIN_MISMATCH", "external binding changed or disabled", 409)
 		}
+		if err := p.validateProtocol(); err != nil {
+			return res, err
+		}
+		if p.Kind == "weknora" {
+			return p.readWeKnora(ctx, ref, q)
+		}
 		h, err := Auth(p.Key)
 		if err != nil {
 			return res, err
@@ -186,10 +240,41 @@ func (e *External) ReadExternalRange(ctx context.Context, ref core.ExternalRefer
 		if req.Length == 0 {
 			req.Length = core.DefaultMaxChars
 		}
-		err = callWithErrorDecoder(ctx, "POST", strings.TrimRight(p.URL, "/")+"/v1/files/read", h, req, &res, externalReadError)
+		err = callWithErrorDecoder(ctx, "POST", strings.TrimRight(p.URL, "/")+"/v1/files/read", h, req, &res, p.peerErrorDecoder(true))
+		if err == nil && p.Kind == "graphrag" && res.Failure != nil {
+			return core.Response{}, graphRAGFailure(res.Failure.Code)
+		}
 		return res, err
 	}
 	return res, core.Err("REF_ORIGIN_MISMATCH", "original external binding is not configured", 409)
+}
+
+func graphRAGFailure(code string) error {
+	if code == "GRAPHRAG_INSUFFICIENT_EVIDENCE" {
+		return core.Err(code, "GraphRAG could not verify supporting evidence", 422)
+	}
+	return core.Err("BACKEND_UNAVAILABLE", "GraphRAG request failed", 503)
+}
+
+func (p ExternalConfig) peerErrorDecoder(read bool) func(int, []byte) error {
+	return func(status int, body []byte) error {
+		if p.Kind == "graphrag" && status == 422 {
+			var response struct {
+				Failure core.Error `json:"failure"`
+				Error   core.Error `json:"error"`
+			}
+			if json.Unmarshal(body, &response) == nil {
+				if response.Failure.Code != "" {
+					return graphRAGFailure(response.Failure.Code)
+				}
+				return graphRAGFailure(response.Error.Code)
+			}
+		}
+		if read {
+			return externalReadError(status, body)
+		}
+		return nil
+	}
 }
 
 // 仅识别可以由调用方处理的原文错误，不转发上游的消息、配置或认证详情。

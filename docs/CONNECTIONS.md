@@ -126,6 +126,10 @@ direct 使用后端凭据。它可看到后端当时的 staging/retired 数据�
 
 解析器/抽取器命令由启动文件登记，按 KB 选择插件 ID。默认轻量解析不需 Python；CommonMark 插件使用 markdown-it-py 与 PyYAML，安装步骤见 [开发指南](DEVELOPMENT.md)。JSONL 插件按调用启动，受限时与输出大小约束，当前无沙箱、进程池或动态安装市场。
 
-`providers.external[]` 连接显式登记的 XRAG peer，通过其 `/v1/ask` 与 `/v1/files/read` 检索和阅读。WeKnora 走解析文本导入，步骤见 [外部来源](LIFECYCLE_AND_SOURCES.md)。两条路线的来源与权限含义不同。
+`providers.external[]` 登记读者可显式调用的外部服务。省略 `kind` 时沿用 XRAG 的 `/v1/ask` 和 `/v1/files/read` 协议。当前源码也支持 [WeKnora 原生混合检索](WEKNORA.md)（`kind=weknora`）和 [GraphRAG 参考服务](GRAPHRAG.md)（`kind=graphrag`）。若要长期保留 WeKnora 解析文本，按[来源导入](LIFECYCLE_AND_SOURCES.md#weknora-解析文本来源)步骤构建本地库。
+
+[pgvector](PGVECTOR.md) 通过 Server 启动参数按库绑定。如何区分导入来源、查询服务与数据库，见[接入方式](BACKENDS.md)。
+
+管理员可以在工作台“设置 → 模型与后端 → 外部检索服务”添加连接。选择服务类型，填写服务 ID、根地址、上游库 ID 和凭据引用，再保存配置。保存时不联系上游。重启 Server 和所有 Worker 后，继承服务级配置的库都能使用该连接。只需要一个库可见时，在该库的设置中指定完整的 `providers`。通过 `--config` 启动时，服务级表单只读。
 
 专业后端的实际联调步骤见 [LIVE_INTEGRATION.md](LIVE_INTEGRATION.md)。

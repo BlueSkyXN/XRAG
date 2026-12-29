@@ -302,7 +302,7 @@ func TestWikiNoModelNoFakeContent(t *testing.T) {
 	}
 }
 func TestContractRegistryIsSingleActionSource(t *testing.T) {
-	if len(contracts.All) != 17 {
+	if len(contracts.All) != 19 {
 		t.Fatal(len(contracts.All))
 	}
 	seen := map[string]bool{}

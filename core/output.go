@@ -43,7 +43,7 @@ func (r Response) ForOutput(compact bool) Response {
 		for _, entry := range byKB {
 			keep := len(byKB) > 1 || r.Coverage.ExecutionPartial || entry.Status == ExecStatusFailed || entry.Status == ExecStatusInsufficientRecord
 			for _, route := range entry.Routes {
-				keep = keep || route.Status == ExecStatusFailed || route.Status == ExecStatusInsufficientRecord
+				keep = keep || route.Status == ExecStatusFailed || route.Status == ExecStatusInsufficientRecord || route.Reason == "pgvector_stale_sqlite_exact"
 			}
 			if keep {
 				info["by_kb"] = byKB

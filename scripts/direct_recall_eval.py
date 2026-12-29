@@ -23,6 +23,8 @@ ROOT = Path(__file__).resolve().parents[1]
 DIMENSION = 32
 # Additive per-KB / explicit semantic diagnostic fields introduced after the pinned 0.10.2 baseline.
 ADDITIVE_STRATEGY_FIELDS = frozenset({'by_kb', 'semantic'})
+# 固定题集中只对这四道编号查义题的 Server 融合检索要求定义段排第一。
+DEFINITION_HEADINGS = {'q03': 'E203', 'q04': 'E203', 'q06': 'E2030', 'short01': 'E203'}
 
 
 def comparable_to_baseline(current, baseline):
@@ -82,16 +84,39 @@ class Embedding(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
 
-def measure(response, case):
+def measure(response, case, *, heading=None):
     if response.get('failure') or response.get('coverage', {}).get('execution_partial'):
         raise RuntimeError('retrieval failed or execution_partial')
     paths = [item['path'].removeprefix('manual/') for item in response['items']]
     expected = [item['path'].removeprefix('manual/') for item in case['expected']]
     hit = not paths if case.get('expected_empty') else any(path in expected for path in paths)
-    return {'hit_at_5': hit, 'paths': paths, 'returned': response['returned'],
-            'total': response['total'], 'strategy': response['strategy'],
-            'items': [{'path': i.get('path'), 'chunk_id': i.get('chunk_id'), 'score': i.get('score'),
-                       'routes': i.get('routes', [])} for i in response['items']]}
+    record = {'hit_at_5': hit, 'paths': paths, 'returned': response['returned'],
+              'total': response['total'], 'strategy': response['strategy'],
+              'items': [{'path': i.get('path'), 'chunk_id': i.get('chunk_id'), 'score': i.get('score'),
+                         'routes': i.get('routes', [])} for i in response['items']]}
+    if heading:
+        # 由题集中的文件、原文锚点和完整标题独立定位，不能用候选版自报的 ranking 判断。
+        target = case['expected'][0]
+        ranks = [n for n, item in enumerate(response['items'], 1)
+                 if item['path'] == target['path'] and target['anchor'] in item.get('text', '')
+                 and item['text'].partition('\n')[0].strip() == '## ' + heading]
+        record['definition_rank'] = ranks[0] if len(ranks) == 1 else None
+    return record
+
+
+def expected_order(baseline):
+    """只移动旧版候选里已核实的唯一目标，分数、ID、路线和其他候选的顺序都要保持。"""
+    if 'definition_rank' not in baseline:
+        return baseline
+    rank = baseline['definition_rank']
+    if not rank:
+        return None
+    result = {**baseline, 'definition_rank': 1}
+    for key in ('paths', 'items'):
+        values = list(baseline[key])
+        values.insert(0, values.pop(rank - 1))
+        result[key] = values
+    return result
 
 
 def evaluate(qdrant, report_path, baseline_server=None, baseline_client=None, verify=False):
@@ -185,7 +210,8 @@ def evaluate(qdrant, report_path, baseline_server=None, baseline_client=None, ve
                         row.setdefault(result_key, {})['server_' + mode] = {}
                         for action, route in (('ask', '/v1/ask'), ('keyword', '/v1/search/keyword')):
                             response = api(route, {'kbs': ['demo'], 'q': row['question'], 'limit': 5})
-                            row[result_key]['server_' + mode][action] = measure(response, row)
+                            heading = DEFINITION_HEADINGS.get(row['id']) if mode == 'fusion' and action == 'ask' else None
+                            row[result_key]['server_' + mode][action] = measure(response, row, heading=heading)
             stop()
             report['server_stopped_during_direct'] = True
             for mode in ('lexical', 'fusion'):
@@ -259,10 +285,13 @@ def evaluate(qdrant, report_path, baseline_server=None, baseline_client=None, ve
                 for mode in ('server_lexical', 'server_fusion', 'direct_lexical', 'direct_fusion'):
                     actions = ('ask', 'keyword') if mode.startswith('server_') else ('keyword',)
                     for action in actions:
-                        if not comparable_to_baseline(row['results'][mode][action], row['baseline_results'][mode][action]):
+                        expected = expected_order(row['baseline_results'][mode][action])
+                        if expected is None or not comparable_to_baseline(row['results'][mode][action], expected):
                             failures.append(f'{row["id"]}: {mode} {action} changed')
             report['validation'] = {'failures': failures, 'paired_same_points': True,
-                'compared': 'Server ask+keyword and direct keyword: paths, order, IDs, scores, routes, totals, baseline strategy fields (allowing additive by_kb, semantic)'}
+                'compared': 'Server ask+keyword and direct keyword: paths, order, IDs, scores, routes, totals, baseline strategy fields (allowing additive by_kb, semantic). Server fusion ask requires the exact definition first for the listed questions.',
+                'definition_ranks': {r['id']: [r[k]['server_fusion']['ask']['definition_rank'] for k in ('baseline_results', 'results')]
+                                     for r in report['cases'] if r['id'] in DEFINITION_HEADINGS}}
         report['status'] = 'validation_failed' if failures else 'completed'
     except Exception as exc:
         report['status'] = 'infrastructure_failed'
@@ -279,7 +308,8 @@ def evaluate(qdrant, report_path, baseline_server=None, baseline_client=None, ve
         embedding.server_close()
         report_path.parent.mkdir(parents=True, exist_ok=True)
         report_path.write_text(json.dumps(report, ensure_ascii=False, indent=2) + '\n')
-        print(json.dumps({'status': report['status'], 'report': str(report_path), 'totals': report.get('totals')}, ensure_ascii=False))
+        print(json.dumps({'status': report['status'], 'report': str(report_path), 'totals': report.get('totals'),
+                          'validation': report.get('validation')}, ensure_ascii=False))
     return 0 if report['status'] == 'completed' else 1
 
 

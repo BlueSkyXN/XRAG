@@ -34,12 +34,16 @@
             "type": "string"
           },
           "op": {
-            "description": "eq 等于，字段值是列表时含该值即匹配；in 等于数组中任一值；prefix 仅用于 path，按目录匹配（manual 匹配 manual/ 下的文件）。",
+            "description": "eq 等于，字段值是列表时含该值即匹配；in 等于数组中任一值；prefix 仅用于 path，按目录匹配（manual 匹配 manual/ 下的文件）。 gt、gte、lt、lte 仅比较 fields.<属性> 中同类型的 JSON 数字或 YYYY-MM-DD 日期，支持 Server 和 local。",
             "type": "string",
             "enum": [
               "eq",
               "in",
-              "prefix"
+              "prefix",
+              "gt",
+              "gte",
+              "lt",
+              "lte"
             ]
           },
           "value": {
@@ -104,6 +108,14 @@
     "external": {
       "description": "为 true 时同时查询知识库已登记的外部检索服务，默认关闭；不能与 within 同用。",
       "type": "boolean"
+    },
+    "external_providers": {
+      "description": "仅在 external=true 时使用。指定 1 到 32 个不同服务 ID（见 kb_discover 的 data.by_kb），不指定则联查所选库中的全部启用服务。",
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 32,
+      "uniqueItems": true,
+      "items": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_-]*$" }
     },
     "per_file": {
       "description": "每个文件最多保留几条，默认 3；需要同一文件的更多片段时调大。",

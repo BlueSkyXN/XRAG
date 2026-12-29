@@ -4,10 +4,20 @@ import { Button } from '../components/button'
 import { Empty } from '../components/panel'
 import { useSession } from '../lib/session'
 
-/** 空库引导：知识库还没有任何已构建文件时，引导去资料页登记来源并构建，而不是给出"没有命中"。 */
-export function EmptyKb({ kb }: { kb: string }) {
+/** 外部查询无需发布本地文件。点击只切换查法，提交后才发送问题。 */
+export function EmptyKb({ kb, external, onSelectExternal }: { kb: string; external?: boolean; onSelectExternal?: () => void }) {
   const { may } = useSession()
   const canManage = may('maintainer')
+  if (external) {
+    return (
+      <Empty
+        title={onSelectExternal ? '本库暂无已发布文件，可以查询外部服务' : '可以直接查询外部服务'}
+        action={onSelectExternal && <Button variant="outline" size="sm" onClick={onSelectExternal}>查询外部服务<ArrowRight /></Button>}
+      >
+        {onSelectExternal ? '切换查法后，输入问题并提交。无需导入资料或构建索引。' : '提交后会把问题发送到本库已登记的外部服务。'}
+      </Empty>
+    )
+  }
   return (
     <Empty
       title={`知识库 ${kb} 还没有可检索的文件`}

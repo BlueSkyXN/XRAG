@@ -28,7 +28,15 @@ const routeInfo: Record<Route, { label: string; tone: Tone }> = {
   keyword: { label: '关键词', tone: 'kw' },
   semantic: { label: '语义', tone: 'sem' },
   graph: { label: '图', tone: 'gr' },
-  external: { label: '外部', tone: 'neutral' }
+  external: { label: '外部', tone: 'neutral' },
+  alias: { label: '别名', tone: 'kw' },
+  record_id: { label: '记录编号', tone: 'kw' },
+  path: { label: '路径', tone: 'kw' },
+  title: { label: '标题', tone: 'kw' },
+  heading: { label: '小节', tone: 'kw' },
+  backlink: { label: '反向链接', tone: 'gr' },
+  tag: { label: '标签', tone: 'neutral' },
+  block: { label: '块 ID', tone: 'neutral' }
 }
 
 /** 结果由哪条检索路线找到。颜色只在这里和执行流水线里使用。 */
