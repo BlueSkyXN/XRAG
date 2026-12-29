@@ -159,3 +159,48 @@ func TestGrepUnitTransports(t *testing.T) {
 		code(t, err, "INVALID_ARGUMENT")
 	}
 }
+
+func TestLocalGrepFileScopeAcrossDirectoryChanges(t *testing.T) {
+	root := t.TempDir()
+	for _, sub := range []string{"north", "south"} {
+		must(t, os.Mkdir(filepath.Join(root, sub), 0700))
+		must(t, os.WriteFile(filepath.Join(root, sub, "manual.md"), []byte("RX77 "+sub+"\n## 跟进\n待复核"), 0600))
+	}
+	base := []string{"--config", filepath.Join(t.TempDir(), "client.json"), "--local", root, "--kb", "demo", "--compact"}
+	search := func() core.Response {
+		t.Helper()
+		var r core.Response
+		must(t, json.Unmarshal(cliQuery(t, base, "files", "grep", "RX77", "--grep-unit", "files"), &r))
+		return r
+	}
+	both := search()
+	if both.Returned != 2 || both.Items[0].Ref == both.Items[1].Ref || both.Total.Unit != "files" {
+		t.Fatal("same-named files must have distinct source references")
+	}
+	north := filepath.Join(root, "north", "manual.md")
+	south := filepath.Join(root, "south", "manual.md")
+	must(t, os.Remove(south))
+	one := search()
+	if one.Returned != 1 || one.Items[0].Ref != both.Items[0].Ref || one.Items[0].Path != "north/manual.md" {
+		t.Fatal("deleting a nonmember changed the remaining file reference")
+	}
+	// 同名文件重新出现后，已保存的文件范围仍只覆盖原来入选的那一份。
+	must(t, os.WriteFile(south, []byte("RX77 south\n待复核"), 0600))
+	args := map[string]any{"within": one.Handle, "pattern": "待复核", "grep_unit": "lines"}
+	rows := checkedMCP(t, runStdioMCPCall(t, base, "files_grep", args))
+	if rows["returned"] != float64(1) || rows["items"].([]any)[0].(map[string]any)["path"] != "north/manual.md" {
+		t.Fatal("file scope included a new same-named file")
+	}
+	st, err := os.Stat(north)
+	must(t, err)
+	must(t, os.WriteFile(north, []byte("RX99 north\n## 跟进\n待复核"), 0600))
+	must(t, os.Chtimes(north, st.ModTime(), st.ModTime()))
+	for tool, input := range map[string]map[string]any{"files_grep": args, "files_read": {"ref": one.Items[0].Ref}} {
+		if got := mcpToolErrorCode(t, runStdioMCPCall(t, base, tool, input)); got != "SCOPE_CHANGED" {
+			t.Fatalf("%s on modified member: got %s", tool, got)
+		}
+	}
+	if fresh := search(); fresh.Returned != 1 || fresh.Items[0].Path != "south/manual.md" {
+		t.Fatal("fresh search did not reflect the equal-size edit")
+	}
+}
