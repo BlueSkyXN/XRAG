@@ -39,7 +39,7 @@ import route_eval as reval
 ROOT = SCRIPT_DIR.parent
 AGENT_CASES_PATH = ROOT / 'examples/route-eval/agent_cases.json'
 SKILL_PATH = ROOT / 'skills/xrag-retrieval/SKILL.md'
-HARNESS_REVISION = '2026-12-31.c4.15'
+HARNESS_REVISION = '2026-12-31.c4.16'
 
 FAILURE_CATEGORIES = (
     'not_found',
@@ -2451,14 +2451,22 @@ def _recurrence_issues(answer: str, expected: dict[str, bool], evidence=(), ques
                 continue
             # 逗号可以隔开主语与谓语。只继承紧邻且尚未作判断的单个主语，不能越过新对象。
             names = set(entities.findall(clause))
-            if not names and pending:
+            if names:
+                # 直接陈述只核对紧邻“复发”的否定。标题、问句、双重否定不提供确定结论。
+                pending = None
+                clause = ''.join(clause.split())
+                if re.search(r'[:：]$|[?？]|是否复发|并非(?:未再|未|没有|无)复发', clause):
+                    continue
+                negative = _is_negated_recurrence(clause) or bool(re.search(r'(?:并非|没有)(?:再次?)?复发', clause))
+                for name in names:
+                    claims[name].add(not negative)
+                continue
+            if pending:
                 clause = ''.join(clause.split())
                 match = _RECURRENCE_CONTINUATION.fullmatch(clause)
                 if match and (not match['code'] or match['code'] in codes[pending]):
-                    names = {pending}
+                    claims[pending].add(not _is_negated_recurrence(clause))
             pending = None
-            for name in names:
-                claims[name].add(not _is_negated_recurrence(clause))
     return [f'recurrence_mismatch={name}' for name, positive in expected.items() if claims[name] != {positive}]
 
 

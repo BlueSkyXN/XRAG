@@ -509,6 +509,22 @@ class FailureAttributionTest(unittest.TestCase):
                 reads[0]['text'] = '[[组件B]] --依赖--> [[固件F3]]'
                 self.assertFalse(self.grader.grade(case, sub, [rec], self.group_c, self.budget)['passed'])
 
+    def test_direct_recurrence_distinguishes_claims_from_headings(self):
+        expected = {'T89': True, 'T97': False}
+        for answer, valid in [
+            ('T89 并非复发，T97 未再复发。', False),
+            ('T89 没有再次复发，T97 未再复发。', False),
+            ('T89 是否复发尚不确定，T97 未再复发。', False),
+            ('T89 复发，T97 并非未再复发。', False),
+            ('T89 复发，T97 未再复发？', False),
+            ('T89 复发情况：\nT97 未再复发。', False),
+            ('T89 和 T97 均已完成整改。复发情况：\nT89 复发，T97 未再复发。', True),
+            ('复发情况：T89 复发，T97 未再复发。', True),
+            ('T89 复发无疑；T97 未再复发。两例的复发情况已核对。', True),
+        ]:
+            with self.subTest(answer=answer):
+                self.assertEqual(not ae._recurrence_issues(answer, expected), valid)
+
     def test_recurrence_binds_claims_to_entities_across_commas(self):
         case = CASES_BY_ID['agent-neg-02']
         paths = case['rubric']['expected_citations']
