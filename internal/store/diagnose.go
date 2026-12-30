@@ -168,7 +168,7 @@ func stageRouteName(stage string) string {
 
 func stageRecordsIDs(stage string) bool {
 	switch stage {
-	case "keyword", "semantic", "fusion", "rerank", "per_file":
+	case "keyword", "semantic", "fusion", "exact_name", "exact_code_heading", "rerank", "per_file":
 		return true
 	default:
 		return false
