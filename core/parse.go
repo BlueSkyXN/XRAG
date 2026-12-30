@@ -1,6 +1,7 @@
 package core
 
 import (
+	"bytes"
 	"fmt"
 	"path"
 	"regexp"
@@ -150,6 +151,18 @@ func ParseWithLimit(kb, p, body, edition, source string, maxChars int) (Document
 	return d, nil
 }
 
+// end 已越过非汉字词元的首个字母或数字。建库与查询复用同一套词元边界。
+func wordEnd(s string, end int) int {
+	for end < len(s) {
+		r, n := utf8.DecodeRuneInString(s[end:])
+		if !(unicode.IsLetter(r) && !unicode.Is(unicode.Han, r) || unicode.IsDigit(r) || r == '_' || r == '-' || r == '.') {
+			break
+		}
+		end += n
+	}
+	return end
+}
+
 // Terms uses an explicitly documented bigram fallback, not gse or model semantics.
 func Terms(s string, query bool) []string {
 	// 以 UTF-8 字节区间切词，避免为每个单字和双字重复分配字符串。
@@ -183,13 +196,7 @@ func Terms(s string, query bool) []string {
 				a, b = b, b+n
 			}
 		case unicode.IsLetter(r) || unicode.IsDigit(r):
-			for end < len(s) {
-				next, n := utf8.DecodeRuneInString(s[end:])
-				if !(unicode.IsLetter(next) && !unicode.Is(unicode.Han, next) || unicode.IsDigit(next) || next == '_' || next == '-' || next == '.') {
-					break
-				}
-				end += n
-			}
+			end = wordEnd(s, end)
 			out = append(out, s[start:end])
 		}
 		start = end
@@ -339,32 +346,76 @@ func MatchFilter(c Chunk, f Filter) (bool, error) {
 	}
 }
 
-// Dictionary terms are exact domain tokens, not a model or an approximate semantic matcher.
-func DictionaryTerms(text string, dictionary []string, query bool) []string {
-	if len(dictionary) == 0 {
-		return Terms(text, query)
-	}
+func orderedDictionary(dictionary []string) []string {
 	words := Unique(dictionary)
 	sort.Slice(words, func(i, j int) bool { return len([]rune(words[i])) > len([]rune(words[j])) })
-	lower := strings.ToLower(text)
-	if !query {
-		out := Terms(text, false)
-		for _, w := range words {
-			if strings.Contains(lower, strings.ToLower(w)) {
-				out = append(out, "domain"+Hash(strings.ToLower(w))[:24])
-			}
-		}
+	return words
+}
+
+// Dictionary terms are exact domain tokens, not a model or an approximate semantic matcher.
+func DictionaryTerms(text string, dictionary []string, query bool) []string {
+	if query {
+		return dictionaryQueryTerms(text, dictionary, false)
+	}
+	out := Terms(text, false)
+	if len(dictionary) == 0 {
 		return out
 	}
-	matched := []string{}
-	for _, w := range words {
-		w = strings.ToLower(w)
-		if strings.Contains(lower, w) {
-			matched = append(matched, "domain"+Hash(w)[:24])
-			lower = strings.ReplaceAll(lower, w, " ")
+	lower := strings.ToLower(text)
+	for _, w := range orderedDictionary(dictionary) {
+		if strings.Contains(lower, strings.ToLower(w)) {
+			out = append(out, "domain"+Hash(strings.ToLower(w))[:24])
 		}
 	}
-	return append(matched, Terms(lower, true)...)
+	return out
+}
+
+func dictionaryQueryTerms(text string, dictionary []string, relaxedDefinition bool) []string {
+	if len(dictionary) == 0 {
+		return Terms(text, true)
+	}
+	lower := strings.ToLower(text)
+	// 索引中有 RX77 和词典词 RX，却未必有单独的 77。严格查询不能
+	// 切开原词。汉字仍按最长词优先匹配，句末点号、连接符不算词内。
+	inside := make([]bool, len(lower)+1)
+	for start := 0; !relaxedDefinition && start < len(lower); {
+		r, n := utf8.DecodeRuneInString(lower[start:])
+		end := start + n
+		if !unicode.Is(unicode.Han, r) && (unicode.IsLetter(r) || unicode.IsDigit(r)) {
+			end = wordEnd(lower, end)
+			word := strings.TrimRight(lower[start:end], ".-")
+			for i := start + 1; i < start+len(word); i++ {
+				inside[i] = true
+			}
+		}
+		start = end
+	}
+	remaining := []byte(lower)
+	matched := []string{}
+	for _, w := range orderedDictionary(dictionary) {
+		w = strings.ToLower(w)
+		found := false
+		for pos := 0; w != "" && pos < len(remaining); {
+			i := bytes.Index(remaining[pos:], []byte(w))
+			if i < 0 {
+				break
+			}
+			start := pos + i
+			end := start + len(w)
+			if inside[start] || inside[end] {
+				pos = start + 1
+				continue
+			}
+			// 保持字节下标不变，后续短词不能再取走同一段。
+			clear(remaining[start:end])
+			found = true
+			pos = end
+		}
+		if found {
+			matched = append(matched, "domain"+Hash(w)[:24])
+		}
+	}
+	return append(matched, Terms(string(remaining), true)...)
 }
 func DictionaryQuery(q string, words []string) (string, error) {
 	ts := Unique(DictionaryTerms(q, words, true))
@@ -405,6 +456,13 @@ func RelaxedDictionaryQuery(q string, words []string) (string, error) {
 	terms := DictionaryTerms(StripQuestion(q), words, true)
 	if len(terms) == 0 {
 		terms = DictionaryTerms(q, words, true)
+	}
+	// 单编号查义时，完整编号和词典拆词一起参与同一次 BM25 召回。
+	// 只留拆词会淹没同前缀编号，只留原词又会丢掉分开书写的资料。
+	if len(words) > 0 {
+		if code := definitionCode(q); code != "" {
+			terms = append(terms, dictionaryQueryTerms(code, words, true)...)
+		}
 	}
 	for i := range terms {
 		terms[i] = strings.TrimRight(terms[i], ".")

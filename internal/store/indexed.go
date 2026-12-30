@@ -79,7 +79,7 @@ func strictIdentifierFilter(q string) (string, []any) {
 	}
 	// 存量词元以空格分隔，句末标点可能留在词尾。只有疑似 Markdown 强调时
 	// 才读取原文核实成对的下划线，避免把 API_KEY_、API_KEY_BACKUP 当成 API_KEY。
-	return ` AND NOT EXISTS (
+	return `NOT EXISTS (
 		SELECT 1 FROM json_each(?) AS wanted
 		WHERE instr(' ' || fts.tokens || ' ', ' ' || wanted.value || ' ') = 0
 		AND (
@@ -96,6 +96,15 @@ func strictIdentifierFilter(q string) (string, []any) {
 			)
 		)
 	)`, []any{core.JSON(core.Unique(ids))}
+}
+
+// SQLite 可以把独立的 AND 条件提前到 chunk_catalog 连接之前。
+// 用 CASE 保证只对选中的文件版本或范围内的块执行编号复核。
+func scopedMatch(scope, guard string) string {
+	if guard == "" {
+		return scope
+	}
+	return "CASE WHEN " + scope + " THEN " + guard + " ELSE 0 END"
 }
 
 func (s *Store) SelectIndex(ctx context.Context, action string, q core.Request, limit int) (core.IndexSelection, error) {
@@ -254,17 +263,17 @@ func (s *Store) SelectIndex(ctx context.Context, action string, q core.Request, 
 			// Unary + on ck.edition prevents SQLite from choosing chunk_catalog_edition(edition,id)
 			// as an outer loop or repeated probe; instead it scans FTS once and probes ck.id PK
 			// with a Bloom filter on editions.
-			var join string
+			var scope string
 			var args []any
 			if len(editions) == 1 {
-				join = ` FROM fts JOIN chunk_catalog ck ON ck.id=fts.chunk_id WHERE fts MATCH ? AND +ck.edition=?`
+				scope = `+ck.edition=?`
 				args = []any{expression, editions[0]}
 			} else {
-				join = ` FROM fts JOIN chunk_catalog ck ON ck.id=fts.chunk_id WHERE fts MATCH ? AND +ck.edition IN(SELECT value FROM json_each(?))`
+				scope = `+ck.edition IN(SELECT value FROM json_each(?))`
 				args = []any{expression, core.JSON(editions)}
 			}
 
-			join += guard
+			join := ` FROM fts JOIN chunk_catalog ck ON ck.id=fts.chunk_id WHERE fts MATCH ? AND ` + scopedMatch(scope, guard)
 			args = append(args, guardArgs...)
 			hitLimit := limit <= 0
 			groupTotal := 0

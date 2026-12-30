@@ -42,6 +42,64 @@ func TestAskQuestionRecallAndStrictKeyword(t *testing.T) {
 	}
 }
 
+func TestCodeDefinitionWithDictionaryPrefixAtCandidateLimit(t *testing.T) {
+	const body = "RT58 表示写入缓冲区溢出，请清除旧日志后重试。"
+	for _, tc := range []struct {
+		name, target, noise string
+		dict                []string
+		wantCandidates      int
+	}{
+		{"mixed boundaries", "RT58", "RT580 RT58.3 PRE_RT58 RT58-1", []string{"RT"}, 500},
+		{"same prefix", body, "RT73", []string{"RT"}, 500},
+		{"longer code", body, "RT580", []string{"RT"}, 500},
+		{"unrelated dictionary", body, "RT73", []string{"温度"}, 1},
+		{"no dictionary", body, "RT73", nil, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, e := setup(t)
+			target := pubInKBWithDict(t, s, "demo", "manual.md", tc.target, tc.dict)
+			pubInKBWithDict(t, s, "demo", "near.md", strings.Repeat("## 其他\n"+tc.noise+"\n", 501), tc.dict)
+			view, err := s.Snapshot(ctx, []string{"demo"})
+			must(t, err)
+			hits, err := s.RelaxedLexical(ctx, view, "RT58 是什么")
+			must(t, err)
+			if len(hits) != tc.wantCandidates || hits[0].ID != target.Chunks[0].ID {
+				t.Errorf("expected manual.md first in %d candidates, got %d candidates", tc.wantCandidates, len(hits))
+			}
+			tree := run(t, e, "files.tree", core.Request{SaveScope: "required"})
+			for _, h := range []string{"", tree.Handle} {
+				strict := run(t, e, "search.keyword", core.Request{Q: "RT58", Within: h, CountBy: "files", RequireComplete: true})
+				if *strict.Total.Value != 1 || strict.Items[0].Path != target.Path {
+					t.Fatalf("strict query lost the exact identifier, within=%t", h != "")
+				}
+				for _, schedule := range []bool{false, true} {
+					req := core.Request{Q: "RT58 是什么", Within: h, Semantic: boolP(false), Schedule: boolP(schedule), Limit: 100}
+					got := run(t, e, "+ask", req)
+					if got.Returned == 0 || got.Items[0].ChunkID != target.Chunks[0].ID {
+						t.Errorf("definition missing at rank 1, within=%t schedule=%t", h != "", schedule)
+					}
+					req.Filters = []core.Filter{{Field: "path", Op: "eq", Value: "near.md"}}
+					for _, item := range run(t, e, "+ask", req).Items {
+						if item.Path != "near.md" {
+							t.Fatal("definition lookup crossed the requested scope")
+						}
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestCodeDefinitionRetainsDictionaryAlternatives(t *testing.T) {
+	s, e := setup(t)
+	pubInKBWithDict(t, s, "demo", "legacy.md", "RT 58 设备状态。", []string{"RT"})
+	strict := run(t, e, "search.keyword", core.Request{Q: "RT58", RequireComplete: true})
+	relaxed := run(t, e, "+ask", core.Request{Q: "RT58 是什么", Semantic: boolP(false)})
+	if *strict.Total.Value != 0 || relaxed.Returned != 1 || relaxed.Items[0].Path != "legacy.md" {
+		t.Fatal("the separated spelling should only be recalled by the relaxed query")
+	}
+}
+
 func TestRelaxedLexicalCandidateWindowAndBM25(t *testing.T) {
 	s, _ := setup(t)
 	var body strings.Builder

@@ -122,6 +122,8 @@ python3 -B scripts/agent_eval.py --groups A,D,E,F --repeats 2 --compact --query-
 
 `--query-helpers` 只改变离线执行器的调用策略。已知单库且无需确认字段时跳过发现步骤，按工具 Schema 选择文件统计、批量回读或逐跳取证，按题意补查未入图的正文。A 组直接查文件，D 组执行预设的取证流程。重复运行用于检查稳定性，独立题量按题号统计。核对报告中的 `git_head` 与 `worktree_dirty`，带工作区改动的程序应和该提交的干净构建分开记录。
 
+比较通过率前，先核对题集和评分器版本。评分按题目逐项核对引用的原文及版本。统计、确认无匹配和完整列举还要核对题目指定的库、关键词、筛选字段及 `within` 来源。精确总数可以来自第一页，列举全部文件需要读完同一结果的各页。目录筛选需要读到每份文件的完整文头。新增统计题时在评分侧的 `rubric.search_scope` 写明认可的检索词或字段条件，执行器只能看到公开题目和工具返回。
+
 工具清单按紧凑 JSON 单独计量。MCP 响应字符只计一次 `content` 中的 JSON，不计协议外层、重复的 `structuredContent` 或客户端缓存。Token 和费用需要执行端提供 `usage`，支持 `input_tokens` / `output_tokens` 或 `prompt_tokens` / `completion_tokens`、`total_tokens`、`cost_usd`。缺项保留未知。真实模型对照需使用独立会话、未用于调参的题目和相同预算，显式配置外部执行器。离线策略只验证指定操作流程。
 
 ## 打包

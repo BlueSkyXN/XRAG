@@ -39,7 +39,7 @@ import route_eval as reval
 ROOT = SCRIPT_DIR.parent
 AGENT_CASES_PATH = ROOT / 'examples/route-eval/agent_cases.json'
 SKILL_PATH = ROOT / 'skills/xrag-retrieval/SKILL.md'
-HARNESS_REVISION = '2026-12-29.c4.4'
+HARNESS_REVISION = '2026-12-30.c4.10.5'
 
 FAILURE_CATEGORIES = (
     'not_found',
@@ -73,9 +73,11 @@ FORBIDDEN_EXECUTOR_KEYS = frozenset({
     'allowed_extra_citations',
     'require_all_citations',
     'expected_count',
+    'search_scope',
     'expected_entities',
     'excluded_entities',
     'required_evidence',
+    'recurrence_by_entity',
     'required_version_tag',
     'require_explicit_read',
     'requires_version_history',
@@ -787,6 +789,9 @@ class FsRgSandbox(ToolSandbox):
 
         rem = self.budget.remaining_read_chars()
         text, clipped = _clip_text_to_budget(sliced, rem)
+        # 指定的行或字符范围本身也可能只覆盖半个文头，预算未截断并不能证明读全了字段。
+        header = re.match(r'\A---\n.*?\n---(?:\n|\Z)', full_text, re.S)
+        fields_complete = text.startswith(header[0].rstrip('\n')) if header else text == full_text
         canon = target.relative_to(self._root).as_posix()
         body = {'path': canon, 'text': text, 'truncated': clipped, 'version_tag': 'current'}
         raw = json.dumps(body, ensure_ascii=False)
@@ -802,6 +807,7 @@ class FsRgSandbox(ToolSandbox):
             response_chars=len(raw), read_chars=len(text), explicit_read_chars=len(text),
             retrieved_paths=[canon],
             read_entries=[{'path': canon, 'text': text, 'window_text': '', 'ref': None, 'version_tag': 'current'}],
+            raw_meta={'fields_complete': fields_complete},
             coverage={'display_truncated': clipped, 'execution_partial': False, 'scope_basis': 'corpus'},
         ))
         return {'ok': True, 'data': body}
@@ -869,7 +875,6 @@ class McpToolSandbox(ToolSandbox):
         }
         if compact and not self._compact_tools:
             raise ValueError('目标 MCP 没有提供 compact 参数，请用支持精简响应的程序评测')
-        self._ref_to_path: dict[str, str] = {}
 
     def tool_schemas(self) -> list[dict[str, Any]]:
         return json.loads(json.dumps(self._schemas, ensure_ascii=False))
@@ -1021,14 +1026,14 @@ class McpToolSandbox(ToolSandbox):
             ref_arg = source.get('ref') or args.get('ref')
             if path:
                 retrieved_paths.append(path)
-                if ref_arg:
-                    self._ref_to_path[ref_arg] = path
             read_entries.append({
                 'path': path,
+                'kb': source.get('kb'),
+                'edition_id': source.get('edition_id'),
                 'text': text,
                 'window_text': window,
                 'ref': ref_arg,
-                'version_tag': 'historical' if ref_arg in self._historical_refs else 'current',
+                'version_tag': source.get('freshness') or ('historical' if ref_arg in self._historical_refs else 'current'),
             })
         explicit_read_chars = read_chars
         if tool_name != 'files_read':
@@ -1039,8 +1044,6 @@ class McpToolSandbox(ToolSandbox):
                 if p:
                     if p not in seen_paths:
                         seen_paths.append(p)
-                    if it.get('ref'):
-                        self._ref_to_path[it['ref']] = p
                 for sr in it.get('support_refs') or []:
                     if sr and sr not in support_refs:
                         support_refs.append(sr)
@@ -1049,7 +1052,8 @@ class McpToolSandbox(ToolSandbox):
                     if ep and ep not in seen_paths:
                         seen_paths.append(ep)
                 t = it.get('text') or ''
-                if t:
+                # 文件列表也能签发引用。只记录实际返回的来源，不补读正文。
+                if t or (p and it.get('ref')):
                     clipped_t, was_c = _clip_text_to_budget(t, max(0, rem - read_chars))
                     read_chars += len(clipped_t)
                     if was_c:
@@ -1058,8 +1062,11 @@ class McpToolSandbox(ToolSandbox):
                         budget_clipped = True
                     chunk_entries.append({
                         'path': p or '',
+                        'kb': it.get('kb'),
+                        'edition_id': it.get('edition_id'),
                         'text': clipped_t,
                         'kind': it.get('kind') or 'chunk',
+                        'unit': (body.get('total') or {}).get('unit'),
                         'content_truncated': bool(it.get('content_truncated')) or was_c,
                         'ref': it.get('ref'),
                         'routes': list(it.get('routes') or []),
@@ -1068,6 +1075,18 @@ class McpToolSandbox(ToolSandbox):
             retrieved_paths = seen_paths
 
         raw_meta: dict[str, Any] = {}
+        if body.get('result_id'):
+            raw_meta['result_id'] = body['result_id']
+        if body.get('summary_ref'):
+            raw_meta.update(summary_ref=body['summary_ref'], query_id=body.get('query_id'), summary_kbs=body.get('kbs'))
+            if tool_name == 'data_aggregate':
+                raw_meta['aggregate'] = data
+        if (tool_name == 'files_read' and args.get('ref') and data.get('kind') == 'aggregate'
+                and not data.get('path') and data.get('ref', args['ref']) == args['ref']):
+            # 结构化统计没有文件路径。只保留本次实际回读的结果身份和统计口径。
+            raw_meta['summary_read'] = {k: data.get(k) for k in ('result_id', 'query_id', 'metric', 'coverage', 'data')}
+        if body.get('saved_scope'):
+            raw_meta['saved_basis'] = body['saved_scope'].get('basis')
         if 'reads' in batch:
             raw_meta['source_reads'] = sum(1 for entry in batch['reads'] if entry.get('status') != 'budget_exhausted')
         sched_meta = ((body.get('strategy') or {}).get('schedule')) if isinstance(body.get('strategy'), dict) else None
@@ -1393,6 +1412,10 @@ def _chunk_belongs_to_other_code(text: str, query_code: str) -> bool:
     return all(hc.replace('-', '').upper() != norm_q for hc in heading_codes)
 
 
+def _heading_only(text: str) -> bool:
+    return bool(re.fullmatch(r'#{1,6}[ \t]+[^\n]+', text.strip()))
+
+
 def _extract_symptom_keywords(question: str) -> str:
     candidates = ['运行记录', '八个小时', '报表', '时间', '时区', '断档', '证书', '默认超时', '保修期', '复发', '整改']
     found = [w for w in candidates if w in question]
@@ -1533,6 +1556,8 @@ class DeterministicPolicyExecutor(AgentExecutor):
         if cues['is_absent_probe']:
             term = '保修期' if '保修期' in question else '出厂日期'
             rg = sandbox.call('fs_rg', {'pattern': term, 'fixed_strings': True})
+            if not rg.get('ok'):
+                return AgentSubmission(verdict='error', answer='目录检索失败。')
             if not (rg.get('data') or {}).get('matched_files'):
                 return AgentSubmission(
                     verdict='absent_confirmed',
@@ -1559,12 +1584,14 @@ class DeterministicPolicyExecutor(AgentExecutor):
 
     def _fs_filter_cases(self, cues: dict[str, Any], sandbox: ToolSandbox, *, count_only: bool) -> AgentSubmission:
         listed = sandbox.call('fs_list', {'prefix': 'cases'})
+        if not listed.get('ok'):
+            return AgentSubmission(verdict='error', answer='无法列出案例文件。')
         files = (listed.get('data') or {}).get('files') or []
         matched_docs: list[tuple[str, dict[str, Any], str]] = []
         for f in files:
             rd = sandbox.call('fs_read', {'path': f})
-            if not rd.get('ok'):
-                continue
+            if not rd.get('ok') or (rd.get('data') or {}).get('truncated'):
+                return AgentSubmission(verdict='error', answer='案例文件未读完，无法确认筛选结果。')
             text = (rd.get('data') or {}).get('text') or ''
             meta, body = _parse_front_matter(text)
             if not meta:
@@ -1786,10 +1813,8 @@ class DeterministicPolicyExecutor(AgentExecutor):
                 sr = sandbox.call('ask', {'q': question})
             data = sr.get('data') or {}
             items = data.get('items') or []
-            total = data.get('total') or {}
             if not items:
-                verdict = 'absent_confirmed' if (total.get('accuracy') == 'exact' and total.get('calculation_complete')) else 'absent_insufficient_evidence'
-                return AgentSubmission(verdict=verdict, answer='现有资料未提供该信息。')
+                return self._empty_search(sr)
             # Check if any returned snippet actually mentions the probed attribute
             probe = '保修期' if '保修期' in question else '出厂日期'
             if not any(probe in (it.get('text') or '') for it in items):
@@ -1814,6 +1839,16 @@ class DeterministicPolicyExecutor(AgentExecutor):
             has_skill_full_read=guided,
             sandbox=sandbox,
         )
+
+    @staticmethod
+    def _empty_search(result: dict[str, Any]) -> AgentSubmission:
+        if not result.get('ok'):
+            return AgentSubmission(verdict='error', answer='检索失败，无法确认是否有匹配。')
+        data = result['data']
+        total = data.get('total') or {}
+        if total.get('value') == 0 and reval.exact_total_for_scope(total, data.get('coverage') or {}):
+            return AgentSubmission(verdict='absent_confirmed', answer='指定范围内没有匹配。')
+        return AgentSubmission(verdict='absent_insufficient_evidence', answer='当前结果没有提供足够依据。')
 
     def _mcp_count(
         self,
@@ -2013,10 +2048,8 @@ class DeterministicPolicyExecutor(AgentExecutor):
         tree_res = sandbox.call('files_tree', {'filters': filters, 'save_scope': 'auto', 'require_complete': True})
         tree_data = tree_res.get('data') or {}
         tree_items = tree_data.get('items') or []
-        tree_total = tree_data.get('total') or {}
         if not tree_items:
-            verdict = 'absent_confirmed' if (tree_total.get('accuracy') == 'exact' and tree_total.get('calculation_complete')) else 'absent_insufficient_evidence'
-            return AgentSubmission(verdict=verdict, answer='在指定元数据过滤范围内严格检索确认无匹配案例。')
+            return self._empty_search(tree_res)
 
         # Read each matched file via files_read (preserving ref / path)
         read_docs: list[tuple[str, str, str | None]] = []
@@ -2189,17 +2222,20 @@ class DeterministicPolicyExecutor(AgentExecutor):
         if has_skill_full_read:
             # Group D (Skill): search_keyword + bounded files_grep variant per SKILL.md
             sr = sandbox.call('search_keyword', {'q': code})
-            items = list((sr.get('data') or {}).get('items') or [])
+            items = [it for it in (sr.get('data') or {}).get('items') or []
+                     if not _chunk_belongs_to_other_code(it.get('text') or '', code)]
             if 'files_grep' in tools_by_name and (cues['wants_variants'] or not items):
                 pat = _fullwidth_variant_regex(code)
-                gr = sandbox.call('files_grep', {'pattern': pat})
+                grep_args = {'pattern': pat}
+                if 'grep_unit' in tools_by_name['files_grep']['inputSchema'].get('properties', {}):
+                    grep_args['grep_unit'] = 'lines'
+                gr = sandbox.call('files_grep', grep_args)
                 g_items = (gr.get('data') or {}).get('items') or []
-                seen_paths = {it.get('path') for it in items if it.get('path')}
+                seen_paths = {(it.get('kb'), it.get('path')) for it in items if it.get('path')}
                 for gi in g_items:
                     gp = gi.get('path')
-                    if gp and gp not in seen_paths:
+                    if gp and (gi.get('kb'), gp) not in seen_paths and not _heading_only(gi.get('text') or ''):
                         items.append(gi)
-                        seen_paths.add(gp)
         elif supports_ask_semantic:
             # Groups C, E, F: identical `ask(q=code, semantic=False)` call; ONLY Group F passes real C3 `schedule=True`.
             ask_args: dict[str, Any] = {'q': code, 'semantic': False, 'limit': 10}
@@ -2221,7 +2257,6 @@ class DeterministicPolicyExecutor(AgentExecutor):
 
         snippets: list[str] = []
         cits: list[dict[str, Any]] = []
-        seen_cit_paths: set[str] = set()
         found_entities: list[str] = []
         for it in items[:4]:
             path = it.get('path') or ''
@@ -2230,21 +2265,21 @@ class DeterministicPolicyExecutor(AgentExecutor):
             is_c3_variant = 'c3_code_variant' in (it.get('routes') or [])
             # Explicit files_read when grep match / truncated / Skill verification (C3 chunks already carry full text)
             if ref and (it.get('kind') == 'match' or it.get('content_truncated') or has_skill_full_read):
-                rd = sandbox.call('files_read', {'ref': ref, 'context_lines': 4})
+                rd = sandbox.call('files_read', {'ref': ref})
                 if rd.get('ok'):
                     d = (rd.get('data') or {}).get('data') or {}
-                    win_t = (d.get('window') or {}).get('text') or ''
-                    body_t = d.get('text') or ''
-                    text = win_t if (win_t and len(win_t) >= len(body_t)) else (body_t or text)
+                    # 编号相邻的段落可能描述另一故障，只摘录引用本身能定位的内容。
+                    text = d.get('text') or text
                     path = d.get('path') or path
             if text:
                 sec = text.strip() if (it.get('kind') == 'match' or is_c3_variant) else self._extract_code_section(text, code)
                 snippets.append(sec)
-                if 'E-417' in sec and 'E-417' not in found_entities:
-                    found_entities.append('E-417')
-            if path and path not in seen_cit_paths:
-                seen_cit_paths.add(path)
-                cits.append({'path': path, 'ref': ref})
+                for spelling in _CODE_RX.findall(sec):
+                    if spelling.replace('-', '').upper() == code.replace('-', '').upper() and spelling not in found_entities:
+                        found_entities.append(spelling)
+            citation = {'path': path, 'ref': ref}
+            if path and citation not in cits:
+                cits.append(citation)
 
         if not found_entities:
             found_entities = [code]
@@ -2282,6 +2317,7 @@ class DeterministicPolicyExecutor(AgentExecutor):
         path = top.get('path') or ''
         ref = top.get('ref')
         text = (top.get('text') or '').strip()
+        citations = [{'path': path, 'ref': ref}] if path else []
         notes: list[str] = []
 
         # Group F: consume real server-side C3 context_readback output directly from +ask response
@@ -2293,36 +2329,29 @@ class DeterministicPolicyExecutor(AgentExecutor):
             notes.append(f'c3_action={action};stop={stop_reason}')
             if action == 'context_readback' and (stop_reason == 'completed' or stop_detail == 'adjacent_context_already_in_baseline'):
                 # 补回缺少的段落时，保留首轮已返回的同一版本原文。
-                same_file_parts = [
-                    it['text'].strip() for it in items[1:]
-                    if it.get('path') == path and it.get('kb') == top.get('kb')
-                    and it.get('edition_id') == top.get('edition_id') and (it.get('text') or '').strip()
-                ]
-                if same_file_parts:
-                    text = '\n'.join([text, *same_file_parts])
+                for it in items[1:]:
+                    if (it.get('path') == path and it.get('kb') == top.get('kb')
+                            and it.get('edition_id') == top.get('edition_id') and it.get('ref') and it.get('text')
+                            and not _heading_only(it['text'])):
+                        text += '\n' + it['text'].strip()
+                        citations.append({'path': path, 'ref': it['ref']})
 
-        # Group D (Skill): explicit client-side files_read(context_lines=6) / full-file verification
-        if ref and 'files_read' in tools_by_name and has_skill_full_read:
-            rd = sandbox.call('files_read', {'ref': ref, 'context_lines': 6})
+        # 需要核对整篇时引用实际读到的文件版本，不能用现象段的 ref 代替邻段原文。
+        if path and 'files_read' in tools_by_name and has_skill_full_read:
+            args = {'path': path}
+            if top.get('kb'):
+                args['kbs'] = [top['kb']]
+            rd = sandbox.call('files_read', args)
             if rd.get('ok'):
                 d = (rd.get('data') or {}).get('data') or {}
-                win = (d.get('window') or {}).get('text') or ''
-                body = d.get('text') or ''
-                combined = '\n'.join(x for x in (body, win) if x)
-                if combined:
-                    text = combined
-                path = d.get('path') or path
-                if '处理' in question and '处理' not in text and path:
-                    rd_full = sandbox.call('files_read', {'path': path})
-                    if rd_full.get('ok'):
-                        ft = ((rd_full.get('data') or {}).get('data') or {}).get('text') or ''
-                        if ft:
-                            text = ft
+                if d.get('ref') and d.get('text') and d.get('edition_id') == top.get('edition_id'):
+                    text = d['text']
+                    citations = [{'path': path, 'ref': d['ref']}]
 
         return AgentSubmission(
             verdict='answered',
             answer=text,
-            citations=[{'path': path, 'ref': ref}] if path else [],
+            citations=citations,
             notes=notes,
         )
 
@@ -2332,10 +2361,138 @@ class DeterministicPolicyExecutor(AgentExecutor):
 def canonical_path(path: str, prefix: str) -> str:
     if not path:
         return ''
-    p = path.lstrip('./')
+    p = path
+    while p.startswith('./'):
+        p = p[2:]
     if prefix and p.startswith(prefix):
         p = p[len(prefix):]
     return p
+
+
+_RECURRENCE_DATE = r'(?:[\d〇零一二三四五六七八九十]+[年月日])+'
+_RECURRENCE_WHEN = rf'(?:[于在]?{_RECURRENCE_DATE})?'
+_RECURRENCE_DONE = rf'(?:已经?)?{_RECURRENCE_WHEN}完成'
+_COMPLETED_REMEDY = rf'(?:{_RECURRENCE_DONE}整改|整改{_RECURRENCE_DONE}|[于在]?{_RECURRENCE_DATE}整改完成)'
+_REMEDY_CONTEXT = re.compile(rf'(?:{_COMPLETED_REMEDY}(?:之?后)?|{_RECURRENCE_WHEN}整改之?后)')
+_REMEDY_SOURCE = re.compile(rf'(?P<product>[\w.-]+)\s+(?P<target>[\u4e00-\u9fff]+)整改{_RECURRENCE_DONE}(?:[，,]|$)')
+
+# 主动、被动两种语序都须明确排除的是故障。不能只凭“排除后”推断主体。
+_FAULT_CONTEXT = re.compile(
+    rf'{_RECURRENCE_WHEN}(?:(?:已经?)?(?:排除|清除)故障|的?故障(?:已经?)?被?(?:排除|清除))之?后'
+)
+
+# 省略主语时只接受完整的陈述谓语，避免把“复发”作宾语或修饰语的短句当成事实。
+_RECURRENCE_CONTINUATION = re.compile(
+    rf'(?:{_RECURRENCE_DATE}|此后|之后|随后|后来)?'
+    r'(?P<code>[A-Za-z]+-?\d+)?'
+    r'(?:(?:该|此|同一)?问题)?'
+    r'(?:(?:确实|已经?)?(?:又|再次|再度|仍然?)?复发(?:了|过)?|(?:未再|没有|无|未)复发)'
+)
+
+
+def _recurrence_subject(clause: str, entities: re.Pattern, headings: dict[str, set[str]],
+                        qualifiers: dict[str, set[str]]) -> str | None:
+    """只继承句首的单一主体。编号也可能出现在括注、排除条件或并列项中。"""
+    mentions = list(entities.finditer(clause))
+    if len(mentions) != 1:
+        return None
+    match = mentions[0]
+    name = match[0]
+    # 允许列表符和介词引出的主题。额外称呼须能对应已读标题中的对象名。
+    topic = ''.join(clause[:match.end()].split()).lstrip('-*•')
+    topic = re.sub(r'^(?:在|对|针对|关于)', '', topic)
+    topic = re.sub(rf'^{_COMPLETED_REMEDY}的', '', topic)
+    if topic != name and not any(title.endswith(topic) for title in headings[name]):
+        return None
+    rest = ''.join(clause[match.end():].split())
+    if not rest or re.fullmatch(_RECURRENCE_DATE, rest) or _FAULT_CONTEXT.fullmatch(rest):
+        return name
+    # 必须匹配整个动作。只有题面和该案例原句能核实的限定才可以夹在编号与动作之间。
+    if _REMEDY_CONTEXT.fullmatch(rest):
+        return name
+    for qualifier in qualifiers[name]:
+        if rest.startswith(qualifier) and _REMEDY_CONTEXT.fullmatch(rest[len(qualifier):]):
+            return name
+    return None
+
+
+def _recurrence_issues(answer: str, expected: dict[str, bool], evidence=(), question: str = '') -> list[str]:
+    """逐个核对正文中的复发判断，不能只依据提交的实体列表。"""
+    if not expected:
+        return []
+    claims = {name: set() for name in expected}
+    entities = re.compile(r'(?<![A-Za-z0-9_])(?:' + '|'.join(map(re.escape, expected)) + r')(?![A-Za-z0-9_])')
+    # 只用已读、能定位到该案例判断依据的原句核对错误码，不从整份资料汇总。
+    codes = {name: set() for name in expected}
+    headings = {name: set() for name in expected}
+    qualifiers = {name: set() for name in expected}
+    products = set(re.findall(r'([\w.-]+)\s*产品', question))
+    for ev, source in evidence:
+        text = source.get('text') or ''
+        subjects = set(entities.findall(text)) | set(entities.findall(Path(ev['path']).stem.upper()))
+        if len(subjects) == 1:
+            name = subjects.pop()
+            headings[name].update(''.join(line.lstrip('#').split()) for line in text.splitlines() if line.startswith('#'))
+            for sentence in re.split(r'[。；;！!\n]', text):
+                if ev['anchor'] in sentence:
+                    codes[name].update(_CODE_RX.findall(sentence))
+                    # 从判断原句中的“产品名 整改对象+整改完成”取限定，不能借用其他案例或文头标签。
+                    fact = _REMEDY_SOURCE.match(sentence.strip())
+                    if fact and fact['product'] in products:
+                        qualifiers[name].update((f"在{fact['product']}产品", f"的{fact['target']}"))
+    for sentence in re.split(r'[。；;！!\n]|但是|而|但', answer):
+        pending = None
+        for clause in re.split(r'[，,]', sentence):
+            if '复发' not in clause:
+                pending = _recurrence_subject(clause, entities, headings, qualifiers)
+                continue
+            # 逗号可以隔开主语与谓语。只继承紧邻且尚未作判断的单个主语，不能越过新对象。
+            names = set(entities.findall(clause))
+            if not names and pending:
+                clause = ''.join(clause.split())
+                match = _RECURRENCE_CONTINUATION.fullmatch(clause)
+                if match and (not match['code'] or match['code'] in codes[pending]):
+                    names = {pending}
+            pending = None
+            for name in names:
+                claims[name].add(not _is_negated_recurrence(clause))
+    return [f'recurrence_mismatch={name}' for name, positive in expected.items() if claims[name] != {positive}]
+
+
+def _source_edition(entry):
+    key = (entry.get('kb'), entry.get('path'), entry.get('edition_id'))
+    return key if all(key) else None
+
+
+def _evidence_sources(ev, reads, chunks, explicit_only):
+    """是否读到了证据和哪些引用能直接定位证据，分别核对。"""
+    path, anchor = ev['path'], ev['anchor']
+    version = ev.get('version_tag')
+    direct = []
+    read_editions = set()
+    is_read = False
+    for rd in reads:
+        if rd['canon_path'] != path or (version and rd.get('version_tag') != version):
+            continue
+        in_body = anchor in (rd.get('text') or '')
+        if in_body or anchor in (rd.get('window_text') or ''):
+            is_read = True
+            if edition := _source_edition(rd):
+                read_editions.add(edition)
+        if in_body:
+            direct.append(rd)
+    for ch in chunks:
+        if ch['canon_path'] != path or ch.get('kind') == 'file' or ch.get('content_truncated'):
+            continue
+        if ch.get('kind') == 'match' and ch.get('unit') not in ('lines', 'files'):
+            continue
+        # 读完同版文件后可以引用命中行。只读同路径的其他版本或无关段落不能替代阅读。
+        if (explicit_only or version) and _source_edition(ch) not in read_editions:
+            continue
+        if anchor in (ch.get('text') or ''):
+            direct.append(ch)
+            is_read = True
+    return is_read, direct
 
 
 class Grader:
@@ -2369,11 +2526,15 @@ class Grader:
         rubric = raw_case['rubric']
         task_id = raw_case['public']['id']
         category = rubric['category']
+        scope = rubric.get('search_scope')
+        if scope:
+            scope = {**scope, 'kbs': raw_case['public']['kbs']}
         expected_verdict = rubric['expected_verdict']
         acceptable_verdicts = set(rubric.get('acceptable_verdicts') or [expected_verdict])
 
         # Collect canonical retrieved paths and read texts from trace.
         retrieved_paths: set[str] = set()
+        observed_refs: dict[str, dict[str, Any]] = {}
         explicit_reads: list[dict[str, Any]] = []
         chunk_reads: list[dict[str, Any]] = []
         for rec in trace:
@@ -2389,6 +2550,7 @@ class Grader:
                     cp = canonical_path(resolved, self.path_prefix)
                     if cp:
                         retrieved_paths.add(cp)
+                        observed_refs[sr] = {'canon_path': cp}
             for re_entry in rec.read_entries:
                 explicit_reads.append({
                     **re_entry,
@@ -2399,6 +2561,19 @@ class Grader:
                     **ce,
                     'canon_path': canonical_path(ce.get('path') or '', self.path_prefix),
                 })
+        # 检索结果通常没有 freshness。只从实际回读过的同库、同路径、同版本取得。
+        versions = {_source_edition(rd): rd['version_tag'] for rd in explicit_reads
+                    if _source_edition(rd) and rd.get('version_tag')}
+        for entry in chunk_reads:
+            if edition := _source_edition(entry):
+                entry['version_tag'] = versions.get(edition)
+        # 有回读时以回读返回的库、路径和版本为准。不解析或跟随提交方自填的引用。
+        sources_by_path: dict[str, set[str]] = {}
+        for entry in chunk_reads + explicit_reads:
+            if entry.get('kb') and entry['canon_path']:
+                sources_by_path.setdefault(entry['canon_path'], set()).add(entry['kb'])
+            if entry.get('ref') and entry['canon_path']:
+                observed_refs[entry['ref']] = entry
 
         # Handle tasks requiring version history on groups without version history (SPEC §7.2 & §7.3).
         if rubric.get('requires_version_history') and not group.supports_version_history:
@@ -2444,35 +2619,19 @@ class Grader:
         require_explicit_read = bool(rubric.get('require_explicit_read'))
         required_ev = rubric.get('required_evidence') or []
         evidence_status: list[dict[str, Any]] = []
+        citation_targets = []
         any_not_found = False
         any_found_not_read = False
 
         for ev in required_ev:
             epath = ev['path']
             anchor = ev['anchor']
-            ev_vtag = ev.get('version_tag')
             req_for_j = bool(ev.get('required_for_judgment', True))
 
             is_retrieved = epath in retrieved_paths
-            is_read = False
-            for rd in explicit_reads:
-                if rd['canon_path'] != epath:
-                    continue
-                if ev_vtag and rd.get('version_tag') != ev_vtag:
-                    continue
-                combined = (rd.get('text') or '') + '\n' + (rd.get('window_text') or '')
-                if anchor in combined:
-                    is_read = True
-                    break
-            if not is_read and not require_explicit_read and not ev_vtag:
-                for ch in chunk_reads:
-                    if ch['canon_path'] != epath:
-                        continue
-                    if ch.get('kind') in ('file', 'match') or ch.get('content_truncated'):
-                        continue
-                    if anchor in (ch.get('text') or ''):
-                        is_read = True
-                        break
+            is_read, direct = _evidence_sources(ev, explicit_reads, chunk_reads, require_explicit_read)
+            if is_read and req_for_j and epath in rubric.get('expected_citations', ()):
+                citation_targets.append((len(evidence_status), direct))
 
             if is_read:
                 st = 'read'
@@ -2497,6 +2656,11 @@ class Grader:
         judgment_issues: list[str] = []
         if submission.verdict not in acceptable_verdicts:
             judgment_issues.append(f'verdict={submission.verdict} not in {sorted(acceptable_verdicts)}')
+        if category == 'absent':
+            if submission.verdict == 'absent_confirmed' and not self._trace_supports_count(trace, group, {'value': 0, 'unit': 'files'}, scope):
+                judgment_issues.append('absence_not_verified_by_complete_search')
+            if submission.verdict == 'absent_insufficient_evidence' and not any(rec.ok and rec.tool != 'kb_discover' for rec in trace):
+                judgment_issues.append('no_successful_retrieval')
 
         want_entities = list(rubric.get('expected_entities') or [])
         excl_entities = set(rubric.get('excluded_entities') or [])
@@ -2510,6 +2674,10 @@ class Grader:
             judgment_issues.append(f'excluded_entities_claimed={bad_ent}')
 
         ans_text = submission.answer or ''
+        if recurrence := rubric.get('recurrence_by_entity'):
+            evidence = ((evidence_status[i], src) for i, sources in citation_targets for src in sources)
+            question = raw_case['public'].get('question') or ''
+            judgment_issues.extend(_recurrence_issues(ans_text, recurrence, evidence, question))
         # For non-count tasks, check expected answer terms; for count tasks, count_claim carries the numeric judgment.
         if not rubric.get('expected_count'):
             missing_terms = [t for t in (rubric.get('expected_answer_terms') or []) if t and t not in ans_text]
@@ -2524,13 +2692,51 @@ class Grader:
         # 3. Evaluate citations (provenance grounding, completeness, staleness/version).
         citation_issues: list[str] = []
         cited_paths: list[str] = []
+        citations_by_path: dict[str, list[dict]] = {}
+        req_vtag = rubric.get('required_version_tag')
         for c in submission.citations:
             cp = canonical_path(str(c.get('path') or ''), self.path_prefix)
+            ref = c.get('ref')
+            source = observed_refs.get(ref) if isinstance(ref, str) else None
+            if not cp:
+                if not source:
+                    if not self._verified_summary(trace, c, scope, rubric.get('expected_count')):
+                        citation_issues.append('unverified_citation_without_path')
+                    continue
+                cp = source['canon_path']
             if cp:
                 cited_paths.append(cp)
+                citations_by_path.setdefault(cp, []).append(c)
+                if ref is None:
+                    # 单库旧提交允许只给路径。跨库同名时至少给出库名或原始引用。
+                    kbs = sources_by_path.get(cp, set())
+                    if c.get('kb') and c['kb'] not in kbs:
+                        citation_issues.append(f'wrong_citation_kb={cp}')
+                    elif not c.get('kb') and len(kbs) > 1:
+                        citation_issues.append(f'ambiguous_citation_path={cp}')
+                else:
+                    version = req_vtag or c.get('version_tag')
+                    if not source or source['canon_path'] != cp:
+                        citation_issues.append(f'unverified_citation_ref={cp}')
+                    elif c.get('kb') and source.get('kb') != c['kb']:
+                        citation_issues.append(f'wrong_citation_kb={cp}')
+                    elif version and source.get('version_tag') != version:
+                        citation_issues.append(f'wrong_citation_ref_version={cp}')
         cited_set = set(cited_paths)
         expected_cits = set(rubric.get('expected_citations') or [])
-        req_vtag = rubric.get('required_version_tag')
+
+        # 同一文件可有多个段落或版本，逐项验证有引用确实覆盖其所需证据。
+        for index, sources in citation_targets:
+            ev = evidence_status[index]
+            cited = citations_by_path.get(ev['path'], [])
+            covered = any(
+                (c.get('ref') is None or c['ref'] == src.get('ref'))
+                and (not c.get('kb') or c['kb'] == src.get('kb'))
+                for c in cited for src in sources
+            )
+            ev['citation_supported'] = covered
+            if cited and not covered:
+                citation_issues.append(f'citation_missing_evidence={index}:{ev["path"]}')
 
         # Fabricated / ungrounded citations (cited a file never retrieved/read in trace)
         ungrounded = sorted(p for p in cited_set if p not in retrieved_paths)
@@ -2583,7 +2789,7 @@ class Grader:
                 want_val = expected_count['value']
                 want_unit = expected_count['unit']
                 want_scope = expected_count.get('scope', 'corpus')
-                if claim.get('value') != want_val:
+                if type(claim.get('value')) is not int or claim.get('value') != want_val:
                     count_issues.append(f"wrong_value={claim.get('value')}!={want_val}")
                 if claim.get('unit') != want_unit:
                     count_issues.append(f"wrong_unit={claim.get('unit')}!={want_unit}")
@@ -2595,12 +2801,11 @@ class Grader:
                     count_issues.append('not_complete')
                 # Verify trace actually supports exact complete count when required
                 if expected_count.get('require_exact') or expected_count.get('require_complete'):
-                    if not self._trace_supports_count(trace, group, expected_count):
+                    if not self._trace_supports_count(trace, group, expected_count, scope):
                         count_issues.append('unverified_by_strict_trace')
             count_ok = len(count_issues) == 0
-        elif submission.completeness_claim is True:
-            # Non-count set enumeration claiming completeness: check trace had no next_cursor/truncation/candidate-only!
-            if not self._trace_supports_complete_set(trace, group):
+        elif submission.completeness_claim is True or (scope and rubric.get('require_all_citations')):
+            if not self._trace_supports_complete_set(trace, group, scope, expected_cits):
                 count_issues.append('false_completeness_claim_on_truncated_or_candidate_trace')
                 count_ok = False
 
@@ -2700,53 +2905,234 @@ class Grader:
             'cost': budget_snapshot,
         }
 
-    def _trace_supports_count(self, trace: list[ToolCallRecord], group: ControlGroupSpec, expected_count: dict[str, Any]) -> bool:
+    @staticmethod
+    def _matches_pattern(args: dict, queries: list[str]) -> bool:
+        # 只识别可核实的字面检索和词边界，不把任意正则的零命中当成缺失证明。
+        pattern = args.get('pattern')
+        for term in queries:
+            if ' ' in term:
+                continue  # 多词关键词检索不要求两个词在同一行相邻出现。
+            if pattern == term and (args.get('fixed_strings') or re.fullmatch(r'[\w-]+', term)):
+                return True
+            if args.get('fixed_strings'):
+                continue
+            if pattern == re.escape(term):
+                return True
+            if re.fullmatch(r'[a-zA-Z0-9_-]+', term) and pattern in (rf'\b{term}\b', rf'\b{re.escape(term)}\b'):
+                return True
+        return False
+
+    def _matches_scope(self, trace: list[ToolCallRecord], index: int, scope: dict) -> bool:
+        # total.scope 描述本次调用的计算范围。沿实际签发的 handle 追溯，合并所有祖先的限制。
+        leaf = index
+        expected = scope.get('fields', {})
+        conditions: dict[str, set[str]] = {}
+        queried = False
+        queries = scope.get('queries', [])
+        while True:
+            rec = trace[index]
+            args = rec.arguments
+            aggregate = index == leaf and rec.tool == 'data_aggregate'
+            if not rec.ok or not (aggregate or rec.tool in ('search_keyword', 'files_tree', 'files_grep')):
+                return False
+            if not reval.exact_total_for_scope(rec.total or {}, rec.coverage or {}):
+                return False
+            if set(args.get('kbs') or []) != set(scope['kbs']):
+                return False
+            if any(args.get(k) for k in ('tag', 'linked_to', 'path', 'depth')):
+                return False
+            if not aggregate and (args.get('group_by') or args.get('distinct_by')):
+                return False
+            if rec.tool == 'search_keyword':
+                # 严格关键词是 AND 查询，空白分隔的完整关键词交换顺序仍是同一条件。
+                q = sorted(str(args.get('q') or '').casefold().split())
+                if queried or not any(q == sorted(t.casefold().split()) for t in queries):
+                    return False
+                queried = True
+            elif rec.tool == 'files_grep':
+                if queried or not self._matches_pattern(args, queries):
+                    return False
+                queried = True
+            for filt in args.get('filters') or []:
+                key, op, value = filt.get('field') or '', filt.get('op'), filt.get('value')
+                if key == 'path' and op == 'prefix' and scope.get('directory'):
+                    # 匹配工具实际使用的路径。PathMatch 只去掉一个尾斜杠，不补库前缀、不去掉 ./。
+                    if not isinstance(value, str) or value.removesuffix('/') != self.path_prefix + scope['directory']:
+                        return False
+                    continue
+                if key == 'kb' and op in ('eq', 'in'):
+                    values = value if isinstance(value, list) else [value]
+                    if not all(isinstance(v, str) for v in values) or set(values) != set(scope['kbs']):
+                        return False
+                    continue
+                name = key.removeprefix('fields.')
+                if not key.startswith('fields.') or name not in expected:
+                    return False
+                if op in ('eq', 'in'):
+                    if isinstance(value, list) and len(value) == 1:
+                        value = value[0]
+                    if value != expected[name]:
+                        return False
+                    conditions.setdefault(name, set()).add('eq')
+                elif op in ('gte', 'lte') and type(value) in (int, float) and value == expected[name]:
+                    # 两个闭区间端点必须同时落在目标值上；单侧限制不能证明等值。
+                    conditions.setdefault(name, set()).add(op)
+                else:
+                    return False
+            handle = args.get('within')
+            if not handle:
+                return (queried == bool(queries) and conditions.keys() == expected.keys()
+                        and all('eq' in ops or ops == {'gte', 'lte'} for ops in conditions.values()))
+            index = next((i for i in range(index - 1, -1, -1)
+                          if trace[i].ok and trace[i].tool != 'results_page' and trace[i].handle == handle), -1)
+            if index < 0 or trace[index].raw_meta.get('saved_basis') != 'corpus':
+                return False
+
+    def _fs_members(self, trace: list[ToolCallRecord], scope: dict) -> set[str] | None:
+        directory = scope.get('directory')
+        fields = scope.get('fields')
+        metadata = {}
+
+        def matches(record):
+            for key, value in fields.items():
+                actual = record.get(key)
+                if value not in (actual if isinstance(actual, list) else [actual]):
+                    return False
+            return True
+
+        for rec in trace:
+            if not rec.ok or (rec.coverage or {}).get('display_truncated') or (rec.coverage or {}).get('execution_partial'):
+                continue
+            if rec.tool == 'fs_read' and rec.raw_meta.get('fields_complete'):
+                for entry in rec.read_entries:
+                    metadata[entry['path']] = _parse_front_matter(entry['text'])[0]
+        for rec in trace:
+            if not rec.ok or not reval.exact_total_for_scope(rec.total or {}, rec.coverage or {}):
+                continue
+            if (rec.coverage or {}).get('display_truncated'):
+                continue
+            prefix = rec.arguments.get('prefix' if rec.tool == 'fs_list' else 'path')
+            if str(Path(prefix or '.')) not in ('.', directory):
+                continue
+            paths = set(rec.retrieved_paths)
+            if rec.tool == 'fs_rg' and self._matches_pattern(rec.arguments, scope.get('queries', [])):
+                if len(paths) == rec.raw_meta.get('matched_files_count'):
+                    return paths
+            if rec.tool != 'fs_list' or not fields or rec.total['unit'] != 'files' or len(paths) != rec.total['value']:
+                continue
+            paths = {p for p in paths if not directory or p.startswith(directory + '/')}
+            if paths and paths <= metadata.keys():
+                # 逐份重算筛选结果，未命中的文件也必须交付完整字段。
+                return {p for p in paths if matches(metadata[p])}
+        return None
+
+    @staticmethod
+    def _metric_matches_count(metric: dict, expected: dict) -> bool:
+        if metric.get('value') != expected['value']:
+            return False
+        # 严格查无匹配可推出 0 份文件，非零时不能跨单位换算。
+        return (metric.get('unit') == expected['unit']
+                or (expected['value'] == 0 and expected['unit'] == 'files'
+                    and metric.get('unit') in ('chunks', 'matches', 'lines')))
+
+    def _verified_summary(self, trace: list[ToolCallRecord], citation: dict, scope: dict | None,
+                          expected: dict | None) -> bool:
+        """统计引用须由本题范围内的结果签发并实际回读，不能代替题目要求的文件引用。"""
+        ref = citation.get('ref')
+        if not scope or not expected or not isinstance(ref, str) or not ref:
+            return False
+        if citation.get('path') or citation.get('version_tag'):
+            return False
+        if citation.get('kb') and scope['kbs'] != [citation['kb']]:
+            return False
+        kbs = set(scope['kbs'])
+        want_scope = expected.get('scope', 'corpus')
+        for i, rec in enumerate(trace):
+            meta = rec.raw_meta
+            if meta.get('summary_ref') != ref or not self._matches_scope(trace, i, scope):
+                continue
+            if not meta.get('result_id') or not meta.get('query_id') or set(meta.get('summary_kbs') or []) != kbs:
+                continue
+            if any(key in citation and citation[key] != meta[key] for key in ('result_id', 'query_id')):
+                continue
+            total = rec.total or {}
+            aggregate = meta.get('aggregate')
+            if rec.tool == 'data_aggregate':
+                # 分组数和匹配文件数分别核对。此处只核引用，计数判分仍走独立的严格轨迹检查。
+                files = (aggregate or {}).get('matched_files')
+                if (total.get('unit') != 'groups' or expected['unit'] != 'files' or type(files) is not int
+                        or files != expected['value'] or total['value'] > files or bool(total['value']) != bool(files)):
+                    continue
+            elif not self._metric_matches_count(total, expected):
+                continue
+            for read in trace[i + 1:]:
+                if not read.ok or read.tool != 'files_read' or read.arguments.get('ref') != ref:
+                    continue
+                if read.arguments.get('kbs') and set(read.arguments['kbs']) != kbs:
+                    continue
+                proof = read.raw_meta.get('summary_read') or {}
+                if proof.get('result_id') != meta['result_id'] or proof.get('query_id') != meta['query_id']:
+                    continue
+                # 翻页可改变 display_truncated。签发与回读都要独立满足精确、完整的计算范围。
+                metric = proof.get('metric') or {}
+                if metric != total or not reval.exact_total_for_scope(metric, proof.get('coverage') or {}, want_scope):
+                    continue
+                if proof.get('data') == aggregate and (aggregate is None or type(proof['data'].get('matched_files')) is int):
+                    return True
+        return False
+
+    def _trace_supports_count(self, trace: list[ToolCallRecord], group: ControlGroupSpec,
+                              expected_count: dict[str, Any], scope: dict | None = None) -> bool:
         want_val = expected_count['value']
         want_unit = expected_count['unit']
         want_scope = expected_count.get('scope', 'corpus')
         if group.surface_kind == 'fs_rg':
-            for rec in trace:
-                if not rec.ok:
-                    continue
-                cov = rec.coverage or {}
-                if cov.get('display_truncated') or cov.get('execution_partial'):
-                    continue
-                if rec.tool == 'fs_rg' and want_unit == 'files':
-                    if rec.raw_meta.get('matched_files_count') == want_val:
-                        return True
-                if rec.tool == 'fs_list' and want_unit == 'files':
-                    return True
-            return False
+            members = self._fs_members(trace, scope or {})
+            return want_scope == 'corpus' and want_unit == 'files' and members is not None and len(members) == want_val
 
-        for rec in trace:
-            if not rec.ok:
+        for index, rec in enumerate(trace):
+            if not rec.ok or rec.tool not in ('search_keyword', 'files_tree', 'files_grep'):
                 continue
             tot = rec.total or {}
-            cov = rec.coverage or {}
-            if not reval.exact_total_for_scope(tot, cov, want_scope):
+            if not reval.exact_total_for_scope(tot, rec.coverage or {}, want_scope):
                 continue
-            if tot.get('unit') == want_unit and tot.get('value') == want_val:
-                return True
-            # Strict exact complete 0 chunks -> 0 files derivation (SPEC §7.2)
-            if want_val == 0 and want_unit == 'files' and tot.get('value') == 0 and tot.get('unit') == 'chunks':
+            if scope and not self._matches_scope(trace, index, scope):
+                continue
+            if self._metric_matches_count(tot, expected_count):
                 return True
         return False
 
-    def _trace_supports_complete_set(self, trace: list[ToolCallRecord], group: ControlGroupSpec) -> bool:
+    def _trace_supports_complete_set(self, trace: list[ToolCallRecord], group: ControlGroupSpec,
+                                     scope: dict | None = None, expected: set[str] | None = None) -> bool:
         if group.surface_kind == 'fs_rg':
-            return any(rec.ok and rec.tool in ('fs_list', 'fs_rg') and not (rec.coverage or {}).get('display_truncated') for rec in trace)
-        for rec in trace:
-            if not rec.ok:
+            members = self._fs_members(trace, scope or {})
+            return members is not None and (expected is None or members == expected)
+        for index, rec in enumerate(trace):
+            if not rec.ok or rec.tool not in ('files_tree', 'search_keyword', 'files_grep'):
                 continue
-            if rec.tool not in ('files_tree', 'search_keyword', 'files_grep'):
+            if scope and not self._matches_scope(trace, index, scope):
                 continue
-            tot = rec.total or {}
-            cov = rec.coverage or {}
-            if rec.next_cursor or cov.get('display_truncated') or cov.get('execution_partial'):
+            # 只能用同一次检索返回的游标逐页补齐，其他查询没有下一页不能替它证明完整。
+            page = rec
+            paths = set(rec.retrieved_paths)
+            for nxt in trace[index + 1:]:
+                if not page.next_cursor or page.cache_complete is False:
+                    break
+                if not nxt.ok or nxt.tool != 'results_page' or nxt.arguments.get('cursor') != page.next_cursor:
+                    continue
+                if not rec.raw_meta.get('result_id') or nxt.raw_meta.get('result_id') != rec.raw_meta['result_id']:
+                    continue
+                if nxt.arguments.get('result_id') and nxt.arguments['result_id'] != rec.raw_meta['result_id']:
+                    continue
+                if nxt.total != rec.total or not reval.exact_total_for_scope(nxt.total or {}, nxt.coverage or {}):
+                    continue
+                paths.update(nxt.retrieved_paths)
+                page = nxt
+            if page.next_cursor or page.cache_complete is False or (page.coverage or {}).get('display_truncated'):
                 continue
-            if rec.cache_complete is False:
+            if expected is not None and {canonical_path(p, self.path_prefix) for p in paths} != expected:
                 continue
-            if reval.exact_total_for_scope(tot, cov):
+            if reval.exact_total_for_scope(rec.total or {}, rec.coverage or {}):
                 return True
         return False
 

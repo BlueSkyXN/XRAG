@@ -373,15 +373,16 @@ func (s *Store) RelaxedLexical(ctx context.Context, v core.View, q string) ([]co
 
 func (s *Store) lexical(ctx context.Context, v core.View, q string, relaxed bool) ([]core.Ranked, error) {
 	query := core.DictionaryQuery
-	sql := "SELECT chunk_id,bm25(fts) AS score FROM fts WHERE fts MATCH ? AND chunk_id IN(SELECT value FROM json_each(?))"
+	sql := "SELECT chunk_id,bm25(fts) AS score FROM fts WHERE fts MATCH ? AND "
+	const scope = "chunk_id IN(SELECT value FROM json_each(?))"
 	var guardArgs []any
 	if relaxed {
 		query = core.RelaxedDictionaryQuery
-		sql += " ORDER BY score,chunk_id LIMIT 500"
+		sql += scope + " ORDER BY score,chunk_id LIMIT 500"
 	} else {
 		var guard string
 		guard, guardArgs = strictIdentifierFilter(q)
-		sql += guard + " ORDER BY score,chunk_id LIMIT 50001"
+		sql += scopedMatch(scope, guard) + " ORDER BY score,chunk_id LIMIT 50001"
 	}
 	groups := map[string]map[string]bool{}
 	words := map[string][]string{}
