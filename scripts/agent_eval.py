@@ -39,7 +39,7 @@ import route_eval as reval
 ROOT = SCRIPT_DIR.parent
 AGENT_CASES_PATH = ROOT / 'examples/route-eval/agent_cases.json'
 SKILL_PATH = ROOT / 'skills/xrag-retrieval/SKILL.md'
-HARNESS_REVISION = '2026-12-29.c4.9'
+HARNESS_REVISION = '2026-12-30.c4.10'
 
 FAILURE_CATEGORIES = (
     'not_found',
@@ -2366,11 +2366,21 @@ def _recurrence_issues(answer: str, expected: dict[str, bool]) -> list[str]:
     if not expected:
         return []
     claims = {name: set() for name in expected}
-    for clause in re.split(r'[，,。；;！？\n]|但是|而|但', answer):
-        if '复发' not in clause:
-            continue
-        for name in expected:
-            if re.search(rf'(?<![A-Za-z0-9_]){re.escape(name)}(?![A-Za-z0-9_])', clause):
+    entities = re.compile(r'(?<![A-Za-z0-9_])(?:' + '|'.join(map(re.escape, expected)) + r')(?![A-Za-z0-9_])')
+    for sentence in re.split(r'[。；;！!\n]|但是|而|但', answer):
+        pending = set()
+        for clause in re.split(r'[，,]', sentence):
+            names = set(entities.findall(clause))
+            if '复发' not in clause:
+                pending = names
+                continue
+            # 逗号可以隔开主语与谓语。只继承紧邻且尚未作判断的单个主语，不能越过新对象。
+            if (not names and len(pending) == 1
+                    and not re.search(r'[A-Za-z?？]|另|其他|其它|其余|别的|是否|可能|疑似', clause)
+                    and (_is_negated_recurrence(clause) or not re.search(r'[未没无不非否]', clause))):
+                names = pending
+            pending = set()
+            for name in names:
                 claims[name].add(not _is_negated_recurrence(clause))
     return [f'recurrence_mismatch={name}' for name, positive in expected.items() if claims[name] != {positive}]
 

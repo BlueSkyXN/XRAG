@@ -509,6 +509,27 @@ class FailureAttributionTest(unittest.TestCase):
                 reads[0]['text'] = '[[组件B]] --依赖--> [[固件F3]]'
                 self.assertFalse(self.grader.grade(case, sub, [rec], self.group_c, self.budget)['passed'])
 
+    def test_recurrence_binds_claims_to_entities_across_commas(self):
+        case = CASES_BY_ID['agent-neg-02']
+        paths = case['rubric']['expected_citations']
+        reads = [{'path': p, 'text': _doc_body(p)} for p in paths]
+        record = _make_record(tool='files_read', retrieved_paths=paths, read_entries=reads)
+        for answer, ok in [
+            ('C1 整改后，问题再次复发；C2 此后未再复发。', True),
+            ('C1 整改后，5 月又复发；C2 此后未再复发。', True),
+            ('C2 整改后, 此后未再复发。复发的是 C1。', True),
+            ('C1 复发，C1 没有复发；C2 未再复发。', False),
+            ('C1 整改后，C10 复发；C2 未再复发。', False),
+            ('C1 整改后，另一个案例复发；C2 未再复发。', False),
+            ('C1 整改后，并非复发；C2 未再复发。', False),
+            ('C1 整改后，是否复发？C2 未再复发。', False),
+        ]:
+            sub = ae.AgentSubmission(verdict='answered', answer=answer, entities=['C1'],
+                                     citations=[{'path': p} for p in paths])
+            result = self.grader.grade(case, sub, [record], self.group_c, self.budget)
+            self.assertEqual(ok, result['passed'], (answer, result['details']))
+        self.assertFalse(ae._recurrence_issues('T89 整改后, 再次复发；T97 并未复发。', {'T89': True, 'T97': False}))
+
     def test_empty_page_does_not_imply_a_complete_zero(self):
         for total, verdict in [
             (_exact_total(0, 'files'), 'absent_confirmed'),
