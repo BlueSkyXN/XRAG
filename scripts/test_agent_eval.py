@@ -517,6 +517,14 @@ class FailureAttributionTest(unittest.TestCase):
         for answer, ok in [
             ('C1 整改后，问题再次复发；C2 此后未再复发。', True),
             ('C1 整改后，5 月又复发；C2 此后未再复发。', True),
+            ('C1 整改后，5 月 E203 又复发；C2 此后未再复发。', True),
+            ('C1 2025 年 3 月整改后，问题再次复发；C2 未再复发。', True),
+            ('C1 整改后，5 月 E2030 又复发；C2 未再复发。', False),
+            ('C1 整改后，E203 复发存疑；C2 未再复发。', False),
+            ('C1，复发尚待确认；C2 未再复发。', False),
+            ('C1，复发存疑；C2 未再复发。', False),
+            ('C1 整改后，10 号案例复发；C2 未再复发。', False),
+            ('C1 对照 10 号案例后，问题再次复发；C2 未再复发。', False),
             ('C2 整改后, 此后未再复发。复发的是 C1。', True),
             ('C1 复发，C1 没有复发；C2 未再复发。', False),
             ('C1 整改后，C10 复发；C2 未再复发。', False),
@@ -542,6 +550,23 @@ class FailureAttributionTest(unittest.TestCase):
             result = self.grader.grade(case, sub, [record], self.group_c, self.budget)
             self.assertEqual(ok, result['passed'], (answer, result['details']))
         self.assertFalse(ae._recurrence_issues('T89 整改后, 再次复发；T97 并未复发。', {'T89': True, 'T97': False}))
+
+    def test_recurrence_code_must_come_from_the_same_read_evidence(self):
+        case = CASES_BY_ID['agent-neg-02']
+        paths = case['rubric']['expected_citations']
+        sub = ae.AgentSubmission(verdict='answered', answer='C1 整改后，5 月 X-912 又复发；C2 未再复发。',
+                                 entities=['C1'], citations=[{'path': p} for p in paths])
+        for location in ('same', 'another_case', 'another_sentence'):
+            reads = [{'path': p, 'text': _doc_body(p)} for p in paths]
+            if location == 'same':
+                reads[0]['text'] = reads[0]['text'].replace('E203', 'X-912')
+            elif location == 'another_case':
+                reads[1]['text'] = reads[1]['text'].replace('此后', 'X-912 此后')
+            else:
+                reads[0]['text'] += '附录记载 X-912。'
+            rec = _make_record(tool='files_read', retrieved_paths=paths, read_entries=reads)
+            result = self.grader.grade(case, sub, [rec], self.group_c, self.budget)
+            self.assertEqual(location == 'same', result['passed'], (location, result['details']))
 
     def test_empty_page_does_not_imply_a_complete_zero(self):
         for total, verdict in [

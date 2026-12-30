@@ -39,7 +39,7 @@ import route_eval as reval
 ROOT = SCRIPT_DIR.parent
 AGENT_CASES_PATH = ROOT / 'examples/route-eval/agent_cases.json'
 SKILL_PATH = ROOT / 'skills/xrag-retrieval/SKILL.md'
-HARNESS_REVISION = '2026-12-30.c4.10.1'
+HARNESS_REVISION = '2026-12-30.c4.10.2'
 
 FAILURE_CATEGORIES = (
     'not_found',
@@ -2364,33 +2364,45 @@ def canonical_path(path: str, prefix: str) -> str:
 # 省略主语时只接受完整的陈述谓语，避免把“复发”作宾语或修饰语的短句当成事实。
 _RECURRENCE_CONTINUATION = re.compile(
     r'(?:(?:\d+[年月日])+|此后|之后|随后|后来)?'
+    r'(?P<code>[A-Za-z]+-?\d+)?'
     r'(?:(?:该|此|同一)?问题)?'
     r'(?:(?:确实|已经?)?(?:又|再次|再度|仍然?)?复发(?:了|过)?|(?:未再|没有|无|未)复发)'
 )
 
 
-def _recurrence_issues(answer: str, expected: dict[str, bool]) -> list[str]:
+def _recurrence_issues(answer: str, expected: dict[str, bool], evidence=()) -> list[str]:
     """逐个核对正文中的复发判断，不能只依据提交的实体列表。"""
     if not expected:
         return []
     claims = {name: set() for name in expected}
     entities = re.compile(r'(?<![A-Za-z0-9_])(?:' + '|'.join(map(re.escape, expected)) + r')(?![A-Za-z0-9_])')
+    # 只用已读、能定位到该案例判断依据的原句核对错误码，不从整份资料汇总。
+    codes = {name: set() for name in expected}
+    for ev, source in evidence:
+        text = source.get('text') or ''
+        subjects = set(entities.findall(text)) | set(entities.findall(Path(ev['path']).stem.upper()))
+        if len(subjects) == 1:
+            name = subjects.pop()
+            for sentence in re.split(r'[。；;！!\n]', text):
+                if ev['anchor'] in sentence:
+                    codes[name].update(_CODE_RX.findall(sentence))
     for sentence in re.split(r'[。；;！!\n]|但是|而|但', answer):
-        pending = set()
+        pending = None
         for clause in re.split(r'[，,]', sentence):
             names = set(entities.findall(clause))
             if '复发' not in clause:
-                # 题外编号和并列主语也会使归属不明。单独的英文单词不当作另一编号。
-                rest = entities.sub(' ', clause)
-                ambiguous = re.search(r'[A-Za-z][._-]*\d|\d[._-]*[A-Za-z]|[、&/与和]|以及', rest)
-                pending = set() if ambiguous else names
+                # 时间可含数字，其他编号和并列主语会使归属不明。
+                rest = re.sub(r'\d+\s*[年月日]', ' ', entities.sub(' ', clause))
+                ambiguous = re.search(r'\d|[、&/与和]|以及', rest)
+                pending = names.pop() if len(names) == 1 and not ambiguous else None
                 continue
             # 逗号可以隔开主语与谓语。只继承紧邻且尚未作判断的单个主语，不能越过新对象。
-            if not names and len(pending) == 1:
+            if not names and pending:
                 clause = ''.join(clause.split())
-                if _RECURRENCE_CONTINUATION.fullmatch(clause):
-                    names = pending
-            pending = set()
+                match = _RECURRENCE_CONTINUATION.fullmatch(clause)
+                if match and (not match['code'] or match['code'] in codes[pending]):
+                    names = {pending}
+            pending = None
             for name in names:
                 claims[name].add(not _is_negated_recurrence(clause))
     return [f'recurrence_mismatch={name}' for name, positive in expected.items() if claims[name] != {positive}]
@@ -2611,7 +2623,8 @@ class Grader:
             judgment_issues.append(f'excluded_entities_claimed={bad_ent}')
 
         ans_text = submission.answer or ''
-        judgment_issues.extend(_recurrence_issues(ans_text, rubric.get('recurrence_by_entity') or {}))
+        evidence = ((evidence_status[i], src) for i, sources in citation_targets for src in sources)
+        judgment_issues.extend(_recurrence_issues(ans_text, rubric.get('recurrence_by_entity') or {}, evidence))
         # For non-count tasks, check expected answer terms; for count tasks, count_claim carries the numeric judgment.
         if not rubric.get('expected_count'):
             missing_terms = [t for t in (rubric.get('expected_answer_terms') or []) if t and t not in ans_text]
