@@ -533,6 +533,8 @@ class FailureAttributionTest(unittest.TestCase):
             ('C1，五月 E2030 又复发；C2 未再复发。', False),
             ('C1，五月 E203 复发存疑；C2 未再复发。', False),
             ('C1，五月 E203 又复发；非 C2，未再复发。', False),
+            ('C1 复发；C2 故障排除后，未再复发。', True),
+            ('C1 复发；C2 的对照案例完成整改后，未再复发。', False),
             ('C1 2025 年 3 月整改后，问题再次复发；C2 未再复发。', True),
             ('C1 整改后，5 月 E2030 又复发；C2 未再复发。', False),
             ('C1 整改后，E203 复发存疑；C2 未再复发。', False),
@@ -569,6 +571,52 @@ class FailureAttributionTest(unittest.TestCase):
                                ('除 T89 外', False), ('T89 之外的案例', False), ('T89 已被排除', False)]:
             issues = ae._recurrence_issues(f'{subject}，二〇二五年十二月十一日再次复发。', {'T89': True})
             self.assertEqual(not issues, valid, subject)
+
+    def test_recurrence_requires_a_complete_action_of_the_named_subject(self):
+        case = CASES_BY_ID['agent-neg-02']
+        paths = case['rubric']['expected_citations']
+        reads = [{'path': p, 'text': _doc_body(p)} for p in paths]
+        record = _make_record(tool='files_read', retrieved_paths=paths, read_entries=reads)
+        for topic, valid in [
+            ('C1 已完成整改', True),
+            ('已完成整改的 C1', True),
+            ('C1 于三月整改完成后', True),
+            ('C1 的日志队列整改已于三月完成', True),
+            ('C1 排除故障后', True),
+            ('C1 故障排除后', True),
+            ('在 C1 的故障被清除后', True),
+            ('C1 的对照案例完成整改后', False),
+            ('C1 的对照案例整改完成后', False),
+            ('C1 已被排除在外', False),
+            ('C1 被排除后', False),
+            ('C1 已经转交', False),
+            ('C1 未完成整改后', False),
+            ('C1 完成登记后', False),
+            ('C1 的采集频率整改完成后', False),
+            ('C1 在 ABC 产品整改后', False),
+        ]:
+            for date in ('5 月', '五月'):
+                with self.subTest(topic=topic, date=date):
+                    answer = f'{topic}，{date} E203 又复发；C2 此后未再复发。'
+                    sub = ae.AgentSubmission(verdict='answered', answer=answer, entities=['C1'],
+                                             citations=[{'path': p} for p in paths])
+                    result = self.grader.grade(case, sub, [record], self.group_c, self.budget)
+                    self.assertTrue(result['citation_ok'])
+                    self.assertEqual([] if valid else ['recurrence_mismatch=C1'], result['details']['judgment_issues'])
+                    self.assertEqual(valid, result['passed'])
+
+    def test_recurrence_checks_product_and_target_against_the_read_case(self):
+        ev = {'path': 'cases/t89.md', 'anchor': '属于整改后复发'}
+        source = {'text': '# 案例 T89\nKLM 电源整改已于六月完成，属于整改后复发。'}
+        for topic, product, valid in [
+            ('T89 在 KLM 产品整改后', 'KLM', True),
+            ('T89 的电源整改完成后', 'KLM', True),
+            ('T89 在 KLM 产品整改后', 'OTHER', False),
+            ('T89 的风扇整改完成后', 'KLM', False),
+        ]:
+            issues = ae._recurrence_issues(f'{topic}，七月复发。', {'T89': True}, [(ev, source)],
+                                           f'{product} 产品已完成整改的案例中哪些复发了？')
+            self.assertEqual(not issues, valid, (topic, product))
 
     def test_recurrence_code_must_come_from_the_same_read_evidence(self):
         case = CASES_BY_ID['agent-neg-02']

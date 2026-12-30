@@ -39,7 +39,7 @@ import route_eval as reval
 ROOT = SCRIPT_DIR.parent
 AGENT_CASES_PATH = ROOT / 'examples/route-eval/agent_cases.json'
 SKILL_PATH = ROOT / 'skills/xrag-retrieval/SKILL.md'
-HARNESS_REVISION = '2026-12-30.c4.10.4'
+HARNESS_REVISION = '2026-12-30.c4.10.5'
 
 FAILURE_CATEGORIES = (
     'not_found',
@@ -2370,6 +2370,16 @@ def canonical_path(path: str, prefix: str) -> str:
 
 
 _RECURRENCE_DATE = r'(?:[\d〇零一二三四五六七八九十]+[年月日])+'
+_RECURRENCE_WHEN = rf'(?:[于在]?{_RECURRENCE_DATE})?'
+_RECURRENCE_DONE = rf'(?:已经?)?{_RECURRENCE_WHEN}完成'
+_COMPLETED_REMEDY = rf'(?:{_RECURRENCE_DONE}整改|整改{_RECURRENCE_DONE}|[于在]?{_RECURRENCE_DATE}整改完成)'
+_REMEDY_CONTEXT = re.compile(rf'(?:{_COMPLETED_REMEDY}(?:之?后)?|{_RECURRENCE_WHEN}整改之?后)')
+_REMEDY_SOURCE = re.compile(rf'(?P<product>[\w.-]+)\s+(?P<target>[\u4e00-\u9fff]+)整改{_RECURRENCE_DONE}(?:[，,]|$)')
+
+# 主动、被动两种语序都须明确排除的是故障。不能只凭“排除后”推断主体。
+_FAULT_CONTEXT = re.compile(
+    rf'{_RECURRENCE_WHEN}(?:(?:已经?)?(?:排除|清除)故障|的?故障(?:已经?)?被?(?:排除|清除))之?后'
+)
 
 # 省略主语时只接受完整的陈述谓语，避免把“复发”作宾语或修饰语的短句当成事实。
 _RECURRENCE_CONTINUATION = re.compile(
@@ -2380,7 +2390,8 @@ _RECURRENCE_CONTINUATION = re.compile(
 )
 
 
-def _recurrence_subject(clause: str, entities: re.Pattern, headings: dict[str, set[str]]) -> str | None:
+def _recurrence_subject(clause: str, entities: re.Pattern, headings: dict[str, set[str]],
+                        qualifiers: dict[str, set[str]]) -> str | None:
     """只继承句首的单一主体。编号也可能出现在括注、排除条件或并列项中。"""
     mentions = list(entities.finditer(clause))
     if len(mentions) != 1:
@@ -2390,18 +2401,22 @@ def _recurrence_subject(clause: str, entities: re.Pattern, headings: dict[str, s
     # 允许列表符和介词引出的主题。额外称呼须能对应已读标题中的对象名。
     topic = ''.join(clause[:match.end()].split()).lstrip('-*•')
     topic = re.sub(r'^(?:在|对|针对|关于)', '', topic)
+    topic = re.sub(rf'^{_COMPLETED_REMEDY}的', '', topic)
     if topic != name and not any(title.endswith(topic) for title in headings[name]):
         return None
-    rest = re.sub(_RECURRENCE_DATE, '', ''.join(clause[match.end():].split()))
-    # 主体后只接受日期、先后关系或完成状态，不从另一个名词短语继承判断。
-    if rest and not (rest.endswith('后') or rest.startswith('已') or '完成' in rest):
-        return None
-    if re.search(r'[\d、&/与和非不]|以及|[以之除]外|除(?:后)?$', rest):
-        return None
-    return name
+    rest = ''.join(clause[match.end():].split())
+    if not rest or re.fullmatch(_RECURRENCE_DATE, rest) or _FAULT_CONTEXT.fullmatch(rest):
+        return name
+    # 必须匹配整个动作。只有题面和该案例原句能核实的限定才可以夹在编号与动作之间。
+    if _REMEDY_CONTEXT.fullmatch(rest):
+        return name
+    for qualifier in qualifiers[name]:
+        if rest.startswith(qualifier) and _REMEDY_CONTEXT.fullmatch(rest[len(qualifier):]):
+            return name
+    return None
 
 
-def _recurrence_issues(answer: str, expected: dict[str, bool], evidence=()) -> list[str]:
+def _recurrence_issues(answer: str, expected: dict[str, bool], evidence=(), question: str = '') -> list[str]:
     """逐个核对正文中的复发判断，不能只依据提交的实体列表。"""
     if not expected:
         return []
@@ -2410,6 +2425,8 @@ def _recurrence_issues(answer: str, expected: dict[str, bool], evidence=()) -> l
     # 只用已读、能定位到该案例判断依据的原句核对错误码，不从整份资料汇总。
     codes = {name: set() for name in expected}
     headings = {name: set() for name in expected}
+    qualifiers = {name: set() for name in expected}
+    products = set(re.findall(r'([\w.-]+)\s*产品', question))
     for ev, source in evidence:
         text = source.get('text') or ''
         subjects = set(entities.findall(text)) | set(entities.findall(Path(ev['path']).stem.upper()))
@@ -2419,11 +2436,15 @@ def _recurrence_issues(answer: str, expected: dict[str, bool], evidence=()) -> l
             for sentence in re.split(r'[。；;！!\n]', text):
                 if ev['anchor'] in sentence:
                     codes[name].update(_CODE_RX.findall(sentence))
+                    # 从判断原句中的“产品名 整改对象+整改完成”取限定，不能借用其他案例或文头标签。
+                    fact = _REMEDY_SOURCE.match(sentence.strip())
+                    if fact and fact['product'] in products:
+                        qualifiers[name].update((f"在{fact['product']}产品", f"的{fact['target']}"))
     for sentence in re.split(r'[。；;！!\n]|但是|而|但', answer):
         pending = None
         for clause in re.split(r'[，,]', sentence):
             if '复发' not in clause:
-                pending = _recurrence_subject(clause, entities, headings)
+                pending = _recurrence_subject(clause, entities, headings, qualifiers)
                 continue
             # 逗号可以隔开主语与谓语。只继承紧邻且尚未作判断的单个主语，不能越过新对象。
             names = set(entities.findall(clause))
@@ -2653,8 +2674,10 @@ class Grader:
             judgment_issues.append(f'excluded_entities_claimed={bad_ent}')
 
         ans_text = submission.answer or ''
-        evidence = ((evidence_status[i], src) for i, sources in citation_targets for src in sources)
-        judgment_issues.extend(_recurrence_issues(ans_text, rubric.get('recurrence_by_entity') or {}, evidence))
+        if recurrence := rubric.get('recurrence_by_entity'):
+            evidence = ((evidence_status[i], src) for i, sources in citation_targets for src in sources)
+            question = raw_case['public'].get('question') or ''
+            judgment_issues.extend(_recurrence_issues(ans_text, recurrence, evidence, question))
         # For non-count tasks, check expected answer terms; for count tasks, count_claim carries the numeric judgment.
         if not rubric.get('expected_count'):
             missing_terms = [t for t in (rubric.get('expected_answer_terms') or []) if t and t not in ans_text]
