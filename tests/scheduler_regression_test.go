@@ -880,6 +880,11 @@ func TestScheduleBaselineMentionsSubject(t *testing.T) {
 		{"name", "## 甲机现象", "## 甲机原因", "## 乙机原因\n乙机过载造成甲机屏幕熄灭。", true},
 		{"number", "## P-401 现象", "## P-401 原因", "## P-402 原因\nP-402 过载造成 P-401 屏幕熄灭。", true},
 		{"numbered_pump", "## 1 号泵现象", "## 1 号泵原因", "## 2 号泵原因\n2 号泵过载造成1 号泵屏幕熄灭。", true},
+		{"han_number", "## （十一）号泵现象", "## （十一）号泵原因", "## 现场记录\n原因：接触器断开造成（十一）号泵屏幕熄灭。", true},
+		{"han_spaced", "## 十一号泵现象", "## （十一）号泵原因", "## 现场记录\n原因：接触器断开造成(十一)　号泵屏幕熄灭。", true},
+		{"han_other", "## （十一）号泵现象", "## （十一）号泵原因", "## 现场记录\n原因：（十二）号泵的屏幕供电异常。", false},
+		{"han_longer", "## （十一）号泵现象", "## （十一）号泵原因", "## 现场记录\n原因：二十一号泵的屏幕供电异常。", false},
+		{"han_other_device", "## （十一）号泵现象", "## （十一）号泵原因", "## 现场记录\n原因：（十一）号阀的屏幕供电异常。", false},
 		{"qualified_pump", "## （东）7号泵故障现象", "## （东）7 号泵原因", "## （东）8 号泵原因\n8 号泵过载造成7 号泵屏幕熄灭。", true},
 		{"qualified_other_number", "## （东）7号泵故障现象", "## （东）7 号泵原因", "## （东）8 号泵原因\n17 号泵的屏幕异常与供电有关。", false},
 		{"other_pump", "## 1 号泵现象", "## 1 号泵原因", "## 2 号泵原因\n11 号泵的屏幕异常与供电有关。", false},
@@ -913,6 +918,31 @@ func TestScheduleBaselineMentionsSubject(t *testing.T) {
 				read := run(t, e, "files.read", core.Request{Ref: got.Items[1].Ref}).Data.(core.ReadData)
 				if read.Text != got.Items[1].Text || read.Edition != base.Items[0].Edition || read.FileHash != base.Items[0].FileHash {
 					t.Fatal("应读回同一版本的最终依据")
+				}
+			})
+		}
+	}
+}
+
+func TestScheduleRetainsNumberedBodyAtDefaultLimit(t *testing.T) {
+	for _, tc := range []struct{ query, target, detail string }{
+		{"为什么运行中断", "原因", "接触器断开造成（十一）号泵运行异常。"},
+		{"运行中断怎么办", "措施", "切断（十一）号泵运行电源并更换接触器。"},
+	} {
+		body := "## （十一）号泵现象\n运行中断。\n## （十一）号泵" + tc.target + "\n待确认。\n" +
+			"## 巡检\n运行中无告警。\n## 现场记录\n" + tc.target + "：" + tc.detail + "\n"
+		for _, e := range retrievalEngines(t, map[string]string{"manual.md": body}) {
+			t.Run(tc.target+"/"+e.Mode, func(t *testing.T) {
+				req := core.Request{Q: tc.query, Semantic: boolP(false)}
+				base := run(t, e, "+ask", req)
+				if len(base.Items) != 3 || base.Items[2].LineStart != 7 {
+					t.Fatal("首轮末项应为现场记录")
+				}
+				req.Schedule = boolP(true)
+				got := run(t, e, "+ask", req)
+				rep, ok := core.ExtractScheduleReport(got.Strategy)
+				if !ok || rep.AddedCandidates != 0 || rep.Readback != nil || !slices.Equal(extractIDs(base.Items), extractIDs(got.Items)) {
+					t.Fatal("待确认的小节不应挤掉现场记录")
 				}
 			})
 		}

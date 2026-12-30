@@ -535,6 +535,7 @@ func BuildVariantLexicalQuery(spec CodeVariantSpec) string {
 
 // 括号和顿号也可标注对象。只剥离数字序号，保留其余限定词供相邻小节核对。
 const sectionNumeral = `[\p{N}〇零一二三四五六七八九十百千]+`
+const sectionNumberPattern = `(?:` + sectionNumeral + `|\p{Ps}` + sectionNumeral + `\p{Pe})[\s\p{Zs}]*号`
 
 var (
 	causeQueryCues = []string{
@@ -557,7 +558,8 @@ var (
 	causeOrActionCues = append(append([]string{}, causeSectionCues...), actionSectionCues...)
 	sectionCues       = slices.Concat(phenomenonCues, causeOrActionCues)
 	sectionOrdinal    = regexp.MustCompile(`^(?:第` + sectionNumeral + `[章节][.、:：]?|\p{N}+(?:\.\p{N}+)*[.、\p{Pe}\s]+|\p{Ps}` + sectionNumeral + `\p{Pe}|` + sectionNumeral + `、)\s*`)
-	sectionNumberMark = regexp.MustCompile(`^(?:[0-9]+|\p{Ps}` + sectionNumeral + `\p{Pe})[\s\p{Zs}]*号`)
+	sectionNumberMark = regexp.MustCompile(`^` + sectionNumberPattern)
+	bodyNumberMark    = regexp.MustCompile(sectionNumberPattern)
 	sectionIDPrefix   = regexp.MustCompile(`\p{L}+$`)
 	sectionIDSuffix   = regexp.MustCompile(`^[\p{P}\s\p{Zs}]*(\p{L}+)`)
 	sectionLetterID   = regexp.MustCompile(`^(?:[a-z]+[-_.])?[a-z]$`)
@@ -1598,6 +1600,10 @@ func (x sectionLabel) matches(y sectionLabel) bool {
 
 func sectionSeparator(r rune) bool { return unicode.IsSpace(r) || unicode.IsPunct(r) }
 
+func normalizedSectionNumber(mark string) string {
+	return strings.TrimFunc(strings.TrimSuffix(mark, "号"), sectionSeparator) + "号"
+}
+
 func standaloneSectionToken(token string) bool {
 	return len(token) == 1 || strings.IndexFunc(token, unicode.IsLetter) < 0
 }
@@ -1701,8 +1707,7 @@ func siblingLabel(heading []string) sectionLabel {
 	// 数字后跟“号”时保留对象编号，例如“（十一）号泵”和“1 号泵”。
 	// “（一）现象”和“1. 号段”仍可剥去章节序号。
 	if mark := sectionNumberMark.FindString(title); mark != "" {
-		number := strings.TrimFunc(strings.TrimSuffix(mark, "号"), sectionSeparator)
-		title = number + "号" + title[len(mark):]
+		title = normalizedSectionNumber(mark) + title[len(mark):]
 	} else {
 		title = strings.TrimPrefix(title, sectionOrdinal.FindString(title))
 	}
@@ -1919,6 +1924,20 @@ func mentionsSectionID(body string, id sectionID) bool {
 	return slices.Contains(mentioned.ids, id)
 }
 
+// 中文编号属于对象名。正文与标题按同一规则去掉编号括号，整段比较，避免把“二十一号”认成“十一号”。
+func mentionsSectionName(body, name string) bool {
+	mark := sectionNumberMark.FindString(name)
+	if mark == "" {
+		return strings.Contains(body, name)
+	}
+	for _, span := range bodyNumberMark.FindAllStringIndex(body, -1) {
+		if normalizedSectionNumber(body[span[0]:span[1]]) == mark && strings.HasPrefix(body[span[1]:], name[len(mark):]) {
+			return true
+		}
+	}
+	return false
+}
+
 // 目标类别和对象都可以在标题或正文中。按首轮排名保留依据，不按文件中的先后顺序选择。
 func baselineSubjectIndex(chunks []Chunk, top Chunk, baseline []Item, targetCues []string) int {
 	_, subject := phenomenonLabels(top)
@@ -1953,7 +1972,7 @@ func baselineSubjectIndex(chunks []Chunk, top Chunk, baseline []Item, targetCues
 			continue
 		}
 		body = strings.ToLower(NormalizeCodeText(body))
-		if len(subject.ids) == 0 && strings.Contains(body, subject.name) {
+		if len(subject.ids) == 0 && mentionsSectionName(body, subject.name) {
 			best = idx
 		}
 		if len(subject.ids) == 1 && mentionsSectionID(body, subject.ids[0]) {
