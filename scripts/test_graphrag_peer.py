@@ -233,12 +233,52 @@ class PeerTests(unittest.TestCase):
                 thread.join()
 
 
-@unittest.skipUnless(os.environ.get("XRAG_TEST_GRAPHRAG_INDEX"),
-                     "微软引擎联调需显式指定 XRAG_TEST_GRAPHRAG_INDEX 和对应版本的 SDK")
 class GraphRAGEngineTests(unittest.TestCase):
+    @unittest.skipUnless(os.environ.get("XRAG_TEST_GRAPHRAG_INDEX"),
+                         "用已有索引测试时请设置 XRAG_TEST_GRAPHRAG_INDEX")
     def test_global_search_with_local_completion(self):
+        self.check_engine(Path(os.environ["XRAG_TEST_GRAPHRAG_INDEX"]))
+
+    @unittest.skipUnless(os.environ.get("XRAG_TEST_GRAPHRAG_SDK") == "1",
+                         "设置 XRAG_TEST_GRAPHRAG_SDK=1 后用合成索引测试微软查询引擎")
+    def test_global_search_from_synthetic_index(self):
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+
+        # 两个独立社区都进入上下文。回答只引用社区 1，不能附上社区 2 的原文。
+        data = {
+            "text_units": [
+                dict(id=f"u{i}", document_id=f"d{i}", text=f"原文 {i}，请核对。\r\n下一行")
+                for i in (1, 2)],
+            "entities": [
+                dict(id=f"e{i}", human_readable_id=i, title=f"模块 {i}", type="service",
+                     description=f"模块 {i} 的维护记录", text_unit_ids=[f"u{i}"], degree=1)
+                for i in (1, 2)],
+            "communities": [
+                dict(id=f"c{i}", community=i, title=f"社区 {i}", level=0, parent=-1,
+                     children=[], entity_ids=[f"e{i}"], text_unit_ids=[f"u{i}"])
+                for i in (1, 2)],
+            "community_reports": [
+                dict(id=f"r{i}", community=i, level=0, title=f"报告 {i}",
+                     full_content=f"模块 {i} 的完整报告", summary=f"模块 {i} 的摘要", rank=8.0-i)
+                for i in (1, 2)],
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for name, rows in data.items():
+                pq.write_table(pa.Table.from_pylist(rows), root / (name + ".parquet"))
+            out = self.check_engine(root)
+        summary, source = out["items"]
+        self.assertEqual(summary["fields"]["context_reports"], 2)
+        self.assertEqual(summary["fields"]["cited_reports"], ["1"])
+        self.assertEqual(source["fields"]["candidate_report_ids"], ["r1"])
+        self.assertEqual(source["fields"]["text_unit_id"], "u1")
+        self.assertEqual(source["fields"]["document_id"], "d1")
+        self.assertEqual(source["text"], data["text_units"][0]["text"])
+
+    def check_engine(self, directory):
         # 静态索引和 SDK 走真实读取、分组及归并。仅替换分词器和模型，禁止建立网络连接。
-        data = gr.load_tables(Path(os.environ["XRAG_TEST_GRAPHRAG_INDEX"]))
+        data = gr.load_tables(directory)
         index = gr.Index("reviews", data)
         cited = str(min(gr.community_key(row) for row in data["community_reports"])[0])
         answer = f"合成测试结论 [Data: Reports ({cited})]"
@@ -278,3 +318,4 @@ class GraphRAGEngineTests(unittest.TestCase):
             source = out["items"][1]
             read = peer.request("/v1/files/read", {"kbs": ["reviews"], "ref": source["ref"]})
             self.assertEqual(read["data"]["text"], index.units[source["fields"]["text_unit_id"]]["text"])
+            return out
