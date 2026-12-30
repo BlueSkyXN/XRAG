@@ -518,6 +518,21 @@ class FailureAttributionTest(unittest.TestCase):
             ('C1 整改后，问题再次复发；C2 此后未再复发。', True),
             ('C1 整改后，5 月又复发；C2 此后未再复发。', True),
             ('C1 整改后，5 月 E203 又复发；C2 此后未再复发。', True),
+            ('C1 整改后，五月又复发；C2 此后未再复发。', True),
+            ('C1 整改后，五月 E203 又复发；C2 此后未再复发。', True),
+            ('C1 已于三月完成整改，五月复发；C2 已完成整改，此后未再复发。', True),
+            ('案例 C1，五月 E203 又复发；C2，此后未再复发。', True),
+            ('- C1，五月 E203 又复发；C2 未再复发。', True),
+            ('在 C1 清除故障后，5 月 E203 又复发；C2 未再复发。', True),
+            ('另一个案例（非 C1），复发；C2 此后未再复发。', False),
+            ('另一个案例（非 C1），5 月 E203 又复发；C2 此后未再复发。', False),
+            ('C1 以外的另一案例，五月 E203 又复发；C2 未再复发。', False),
+            ('C1 之外的另一案例完成整改后，五月又复发；C2 未再复发。', False),
+            ('C1 的对照案例，5 月 E203 又复发；C2 未再复发。', False),
+            ('排除 C1 后，5 月又复发；C2 未再复发。', False),
+            ('C1，五月 E2030 又复发；C2 未再复发。', False),
+            ('C1，五月 E203 复发存疑；C2 未再复发。', False),
+            ('C1，五月 E203 又复发；非 C2，未再复发。', False),
             ('C1 2025 年 3 月整改后，问题再次复发；C2 未再复发。', True),
             ('C1 整改后，5 月 E2030 又复发；C2 未再复发。', False),
             ('C1 整改后，E203 复发存疑；C2 未再复发。', False),
@@ -550,6 +565,10 @@ class FailureAttributionTest(unittest.TestCase):
             result = self.grader.grade(case, sub, [record], self.group_c, self.budget)
             self.assertEqual(ok, result['passed'], (answer, result['details']))
         self.assertFalse(ae._recurrence_issues('T89 整改后, 再次复发；T97 并未复发。', {'T89': True, 'T97': False}))
+        for subject, valid in [('T89', True), ('T89 已排除故障后', True), ('非 T89', False),
+                               ('除 T89 外', False), ('T89 之外的案例', False), ('T89 已被排除', False)]:
+            issues = ae._recurrence_issues(f'{subject}，二〇二五年十二月十一日再次复发。', {'T89': True})
+            self.assertEqual(not issues, valid, subject)
 
     def test_recurrence_code_must_come_from_the_same_read_evidence(self):
         case = CASES_BY_ID['agent-neg-02']

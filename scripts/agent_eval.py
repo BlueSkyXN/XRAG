@@ -39,7 +39,7 @@ import route_eval as reval
 ROOT = SCRIPT_DIR.parent
 AGENT_CASES_PATH = ROOT / 'examples/route-eval/agent_cases.json'
 SKILL_PATH = ROOT / 'skills/xrag-retrieval/SKILL.md'
-HARNESS_REVISION = '2026-12-30.c4.10.3'
+HARNESS_REVISION = '2026-12-30.c4.10.4'
 
 FAILURE_CATEGORIES = (
     'not_found',
@@ -2369,13 +2369,36 @@ def canonical_path(path: str, prefix: str) -> str:
     return p
 
 
+_RECURRENCE_DATE = r'(?:[\d〇零一二三四五六七八九十]+[年月日])+'
+
 # 省略主语时只接受完整的陈述谓语，避免把“复发”作宾语或修饰语的短句当成事实。
 _RECURRENCE_CONTINUATION = re.compile(
-    r'(?:(?:\d+[年月日])+|此后|之后|随后|后来)?'
+    rf'(?:{_RECURRENCE_DATE}|此后|之后|随后|后来)?'
     r'(?P<code>[A-Za-z]+-?\d+)?'
     r'(?:(?:该|此|同一)?问题)?'
     r'(?:(?:确实|已经?)?(?:又|再次|再度|仍然?)?复发(?:了|过)?|(?:未再|没有|无|未)复发)'
 )
+
+
+def _recurrence_subject(clause: str, entities: re.Pattern, headings: dict[str, set[str]]) -> str | None:
+    """只继承句首的单一主体。编号也可能出现在括注、排除条件或并列项中。"""
+    mentions = list(entities.finditer(clause))
+    if len(mentions) != 1:
+        return None
+    match = mentions[0]
+    name = match[0]
+    # 允许列表符和介词引出的主题。额外称呼须能对应已读标题中的对象名。
+    topic = ''.join(clause[:match.end()].split()).lstrip('-*•')
+    topic = re.sub(r'^(?:在|对|针对|关于)', '', topic)
+    if topic != name and not any(title.endswith(topic) for title in headings[name]):
+        return None
+    rest = re.sub(_RECURRENCE_DATE, '', ''.join(clause[match.end():].split()))
+    # 主体后只接受日期、先后关系或完成状态，不从另一个名词短语继承判断。
+    if rest and not (rest.endswith('后') or rest.startswith('已') or '完成' in rest):
+        return None
+    if re.search(r'[\d、&/与和非不]|以及|[以之除]外|除(?:后)?$', rest):
+        return None
+    return name
 
 
 def _recurrence_issues(answer: str, expected: dict[str, bool], evidence=()) -> list[str]:
@@ -2386,25 +2409,24 @@ def _recurrence_issues(answer: str, expected: dict[str, bool], evidence=()) -> l
     entities = re.compile(r'(?<![A-Za-z0-9_])(?:' + '|'.join(map(re.escape, expected)) + r')(?![A-Za-z0-9_])')
     # 只用已读、能定位到该案例判断依据的原句核对错误码，不从整份资料汇总。
     codes = {name: set() for name in expected}
+    headings = {name: set() for name in expected}
     for ev, source in evidence:
         text = source.get('text') or ''
         subjects = set(entities.findall(text)) | set(entities.findall(Path(ev['path']).stem.upper()))
         if len(subjects) == 1:
             name = subjects.pop()
+            headings[name].update(''.join(line.lstrip('#').split()) for line in text.splitlines() if line.startswith('#'))
             for sentence in re.split(r'[。；;！!\n]', text):
                 if ev['anchor'] in sentence:
                     codes[name].update(_CODE_RX.findall(sentence))
     for sentence in re.split(r'[。；;！!\n]|但是|而|但', answer):
         pending = None
         for clause in re.split(r'[，,]', sentence):
-            names = set(entities.findall(clause))
             if '复发' not in clause:
-                # 时间可含数字，其他编号和并列主语会使归属不明。
-                rest = re.sub(r'\d+\s*[年月日]', ' ', entities.sub(' ', clause))
-                ambiguous = re.search(r'\d|[、&/与和]|以及', rest)
-                pending = names.pop() if len(names) == 1 and not ambiguous else None
+                pending = _recurrence_subject(clause, entities, headings)
                 continue
             # 逗号可以隔开主语与谓语。只继承紧邻且尚未作判断的单个主语，不能越过新对象。
+            names = set(entities.findall(clause))
             if not names and pending:
                 clause = ''.join(clause.split())
                 match = _RECURRENCE_CONTINUATION.fullmatch(clause)
