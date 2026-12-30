@@ -39,7 +39,7 @@ import route_eval as reval
 ROOT = SCRIPT_DIR.parent
 AGENT_CASES_PATH = ROOT / 'examples/route-eval/agent_cases.json'
 SKILL_PATH = ROOT / 'skills/xrag-retrieval/SKILL.md'
-HARNESS_REVISION = '2026-12-30.c4.10'
+HARNESS_REVISION = '2026-12-30.c4.10.1'
 
 FAILURE_CATEGORIES = (
     'not_found',
@@ -2361,6 +2361,14 @@ def canonical_path(path: str, prefix: str) -> str:
     return p
 
 
+# 省略主语时只接受完整的陈述谓语，避免把“复发”作宾语或修饰语的短句当成事实。
+_RECURRENCE_CONTINUATION = re.compile(
+    r'(?:(?:\d+[年月日])+|此后|之后|随后|后来)?'
+    r'(?:(?:该|此|同一)?问题)?'
+    r'(?:(?:确实|已经?)?(?:又|再次|再度|仍然?)?复发(?:了|过)?|(?:未再|没有|无|未)复发)'
+)
+
+
 def _recurrence_issues(answer: str, expected: dict[str, bool]) -> list[str]:
     """逐个核对正文中的复发判断，不能只依据提交的实体列表。"""
     if not expected:
@@ -2372,13 +2380,16 @@ def _recurrence_issues(answer: str, expected: dict[str, bool]) -> list[str]:
         for clause in re.split(r'[，,]', sentence):
             names = set(entities.findall(clause))
             if '复发' not in clause:
-                pending = names
+                # 题外编号和并列主语也会使归属不明。单独的英文单词不当作另一编号。
+                rest = entities.sub(' ', clause)
+                ambiguous = re.search(r'[A-Za-z][._-]*\d|\d[._-]*[A-Za-z]|[、&/与和]|以及', rest)
+                pending = set() if ambiguous else names
                 continue
             # 逗号可以隔开主语与谓语。只继承紧邻且尚未作判断的单个主语，不能越过新对象。
-            if (not names and len(pending) == 1
-                    and not re.search(r'[A-Za-z?？]|另|其他|其它|其余|别的|是否|可能|疑似', clause)
-                    and (_is_negated_recurrence(clause) or not re.search(r'[未没无不非否]', clause))):
-                names = pending
+            if not names and len(pending) == 1:
+                clause = ''.join(clause.split())
+                if _RECURRENCE_CONTINUATION.fullmatch(clause):
+                    names = pending
             pending = set()
             for name in names:
                 claims[name].add(not _is_negated_recurrence(clause))
