@@ -39,7 +39,7 @@ import route_eval as reval
 ROOT = SCRIPT_DIR.parent
 AGENT_CASES_PATH = ROOT / 'examples/route-eval/agent_cases.json'
 SKILL_PATH = ROOT / 'skills/xrag-retrieval/SKILL.md'
-HARNESS_REVISION = '2026-12-30.c4.10.2'
+HARNESS_REVISION = '2026-12-30.c4.10.3'
 
 FAILURE_CATEGORIES = (
     'not_found',
@@ -1077,6 +1077,14 @@ class McpToolSandbox(ToolSandbox):
         raw_meta: dict[str, Any] = {}
         if body.get('result_id'):
             raw_meta['result_id'] = body['result_id']
+        if body.get('summary_ref'):
+            raw_meta.update(summary_ref=body['summary_ref'], query_id=body.get('query_id'), summary_kbs=body.get('kbs'))
+            if tool_name == 'data_aggregate':
+                raw_meta['aggregate'] = data
+        if (tool_name == 'files_read' and args.get('ref') and data.get('kind') == 'aggregate'
+                and not data.get('path') and data.get('ref', args['ref']) == args['ref']):
+            # 结构化统计没有文件路径。只保留本次实际回读的结果身份和统计口径。
+            raw_meta['summary_read'] = {k: data.get(k) for k in ('result_id', 'query_id', 'metric', 'coverage', 'data')}
         if body.get('saved_scope'):
             raw_meta['saved_basis'] = body['saved_scope'].get('basis')
         if 'reads' in batch:
@@ -2647,7 +2655,8 @@ class Grader:
             source = observed_refs.get(ref) if isinstance(ref, str) else None
             if not cp:
                 if not source:
-                    citation_issues.append('unverified_citation_without_path')
+                    if not self._verified_summary(trace, c, scope, rubric.get('expected_count')):
+                        citation_issues.append('unverified_citation_without_path')
                     continue
                 cp = source['canon_path']
             if cp:
@@ -2870,6 +2879,7 @@ class Grader:
 
     def _matches_scope(self, trace: list[ToolCallRecord], index: int, scope: dict) -> bool:
         # total.scope 描述本次调用的计算范围。沿实际签发的 handle 追溯，合并所有祖先的限制。
+        leaf = index
         expected = scope.get('fields', {})
         conditions: dict[str, set[str]] = {}
         queried = False
@@ -2877,13 +2887,16 @@ class Grader:
         while True:
             rec = trace[index]
             args = rec.arguments
-            if rec.tool not in ('search_keyword', 'files_tree', 'files_grep') or not rec.ok:
+            aggregate = index == leaf and rec.tool == 'data_aggregate'
+            if not rec.ok or not (aggregate or rec.tool in ('search_keyword', 'files_tree', 'files_grep')):
                 return False
             if not reval.exact_total_for_scope(rec.total or {}, rec.coverage or {}):
                 return False
             if set(args.get('kbs') or []) != set(scope['kbs']):
                 return False
-            if any(args.get(k) for k in ('tag', 'linked_to', 'group_by', 'distinct_by', 'path', 'depth')):
+            if any(args.get(k) for k in ('tag', 'linked_to', 'path', 'depth')):
+                return False
+            if not aggregate and (args.get('group_by') or args.get('distinct_by')):
                 return False
             if rec.tool == 'search_keyword':
                 # 严格关键词是 AND 查询，空白分隔的完整关键词交换顺序仍是同一条件。
@@ -2968,6 +2981,61 @@ class Grader:
                 return {p for p in paths if matches(metadata[p])}
         return None
 
+    @staticmethod
+    def _metric_matches_count(metric: dict, expected: dict) -> bool:
+        if metric.get('value') != expected['value']:
+            return False
+        # 严格查无匹配可推出 0 份文件，非零时不能跨单位换算。
+        return (metric.get('unit') == expected['unit']
+                or (expected['value'] == 0 and expected['unit'] == 'files'
+                    and metric.get('unit') in ('chunks', 'matches', 'lines')))
+
+    def _verified_summary(self, trace: list[ToolCallRecord], citation: dict, scope: dict | None,
+                          expected: dict | None) -> bool:
+        """统计引用须由本题范围内的结果签发并实际回读，不能代替题目要求的文件引用。"""
+        ref = citation.get('ref')
+        if not scope or not expected or not isinstance(ref, str) or not ref:
+            return False
+        if citation.get('path') or citation.get('version_tag'):
+            return False
+        if citation.get('kb') and scope['kbs'] != [citation['kb']]:
+            return False
+        kbs = set(scope['kbs'])
+        want_scope = expected.get('scope', 'corpus')
+        for i, rec in enumerate(trace):
+            meta = rec.raw_meta
+            if meta.get('summary_ref') != ref or not self._matches_scope(trace, i, scope):
+                continue
+            if not meta.get('result_id') or not meta.get('query_id') or set(meta.get('summary_kbs') or []) != kbs:
+                continue
+            if any(key in citation and citation[key] != meta[key] for key in ('result_id', 'query_id')):
+                continue
+            total = rec.total or {}
+            aggregate = meta.get('aggregate')
+            if rec.tool == 'data_aggregate':
+                # 分组数和匹配文件数分别核对。此处只核引用，计数判分仍走独立的严格轨迹检查。
+                files = (aggregate or {}).get('matched_files')
+                if (total.get('unit') != 'groups' or expected['unit'] != 'files' or type(files) is not int
+                        or files != expected['value'] or total['value'] > files or bool(total['value']) != bool(files)):
+                    continue
+            elif not self._metric_matches_count(total, expected):
+                continue
+            for read in trace[i + 1:]:
+                if not read.ok or read.tool != 'files_read' or read.arguments.get('ref') != ref:
+                    continue
+                if read.arguments.get('kbs') and set(read.arguments['kbs']) != kbs:
+                    continue
+                proof = read.raw_meta.get('summary_read') or {}
+                if proof.get('result_id') != meta['result_id'] or proof.get('query_id') != meta['query_id']:
+                    continue
+                # 翻页可改变 display_truncated。签发与回读都要独立满足精确、完整的计算范围。
+                metric = proof.get('metric') or {}
+                if metric != total or not reval.exact_total_for_scope(metric, proof.get('coverage') or {}, want_scope):
+                    continue
+                if proof.get('data') == aggregate and (aggregate is None or type(proof['data'].get('matched_files')) is int):
+                    return True
+        return False
+
     def _trace_supports_count(self, trace: list[ToolCallRecord], group: ControlGroupSpec,
                               expected_count: dict[str, Any], scope: dict | None = None) -> bool:
         want_val = expected_count['value']
@@ -2985,10 +3053,7 @@ class Grader:
                 continue
             if scope and not self._matches_scope(trace, index, scope):
                 continue
-            if tot.get('unit') == want_unit and tot.get('value') == want_val:
-                return True
-            # 严格查无匹配可推出 0 份文件，非零时不能跨单位换算。
-            if want_val == 0 and want_unit == 'files' and tot.get('value') == 0 and tot.get('unit') in ('chunks', 'matches', 'lines'):
+            if self._metric_matches_count(tot, expected_count):
                 return True
         return False
 

@@ -631,6 +631,86 @@ class FailureAttributionTest(unittest.TestCase):
                                retrieved_paths=['cases/c1.md'])
             self.assertEqual(ok, self.grader.grade(case, claim, [row], self.group_c, self.budget)['passed'])
 
+    def test_summary_citation_requires_its_own_scoped_result_and_readback(self):
+        case = CASES_BY_ID['agent-count-03']
+        file = {'path': 'manual/cases/c1.md', 'ref': 'file', 'kb': 'demo'}
+        sub = ae.AgentSubmission(verdict='answered', answer='3 份文件', citations=[file, {'ref': 'summary'}],
+                                 count_claim={'value': 3, 'unit': 'files', 'scope': 'corpus', 'complete': True, 'exact': True})
+        args = {'filters': [{'field': 'fields.products', 'op': 'eq', 'value': 'VSU'}]}
+        total = _exact_total(3, 'files')
+        coverage = {'execution_partial': False, 'scope_basis': 'corpus'}
+        ids = {'query_id': 'q', 'result_id': 'r'}
+        row = {**ids, 'summary_ref': 'summary', 'kbs': ['demo'], 'total': total, 'items': [file],
+               'coverage': {**coverage, 'display_truncated': True}}
+        read = {**ids, 'kind': 'aggregate', 'metric': total, 'coverage': coverage}
+        fake = FakeMCPClient(responses={'files_tree': row, 'files_read': {'data': read}})
+        fake.tools.append({'name': 'data_aggregate', 'inputSchema': {'type': 'object', 'properties': {}}})
+
+        def sandbox():
+            return ae.McpToolSandbox(fake, None, ae.BudgetTracker(ae.BudgetConfig()), mcp_profile='pr19', authorized_kbs=['demo'])
+
+        sb = sandbox()
+        sb.call('files_tree', args)
+        sb.call('files_read', {'ref': 'summary'})
+        issued, opened = sb.trace
+
+        def grade(trace):
+            return self.grader.grade(case, sub, trace, self.group_c, self.budget)
+
+        self.assertTrue(grade(sb.trace)['passed'])
+        for trace in ([issued], [opened, issued], [opened]):
+            self.assertFalse(grade(trace)['citation_ok'])
+        for citation in ({'ref': 'unknown'}, {'ref': 'summary', 'kb': 'other'}, {'ref': 'summary', 'result_id': 'other'},
+                         {'ref': 'summary', 'path': file['path']}, {'ref': 'summary', 'version_tag': 'historical'}):
+            sub.citations = [file, citation]
+            self.assertFalse(grade(sb.trace)['citation_ok'], citation)
+        sub.citations = [{'ref': 'summary'}]
+        self.assertIn('empty_citations_on_answered', grade(sb.trace)['details']['citation_issues'])
+        sub.citations = [file, {'ref': 'summary'}]
+
+        # 另有正确计数时也要核对被引用的那次结果，不能借用相同数字。
+        baseline = _make_record(tool='files_tree', arguments={**args, 'kbs': ['demo']},
+                                retrieved_paths=[file['path']], chunk_entries=[file], total=total)
+        for changes in ({'kind': 'file'}, {'ref': 'other'}, {'result_id': 'other'}, {'query_id': 'other'},
+                        {'metric': _exact_total(3, 'chunks')}, {'metric': _exact_total(3.0, 'files')},
+                        {'metric': _exact_total(2, 'files')}, {'coverage': {'execution_partial': True}},
+                        {'coverage': {**coverage, 'approximate': True}}, {'coverage': {**coverage, 'scope_basis': 'candidate'}}):
+            fake.responses['files_read'] = {'data': {**read, **changes}}
+            sb = sandbox()
+            sb.call('files_read', {'ref': 'summary'})
+            self.assertFalse(grade([baseline, issued, sb.trace[-1]])['citation_ok'], changes)
+        for wrong in ({'filters': [{'field': 'fields.year', 'op': 'eq', 'value': 2025}]},
+                      {**args, 'within': 'missing'}, {**args, 'kbs': ['other']}):
+            issued.arguments = {'kbs': ['demo'], **wrong}
+            self.assertFalse(grade([baseline, issued, opened])['citation_ok'], wrong)
+
+        aggregate = {'matched_files': 3, 'group_by': ['fields.status']}
+        groups = _exact_total(2, 'groups')
+        fake.responses['data_aggregate'] = {**row, 'data': aggregate, 'total': groups, 'items': []}
+        fake.responses['files_read'] = {'data': {**read, 'metric': groups, 'data': aggregate}}
+        sb = sandbox()
+        sb.call('data_aggregate', {**args, 'group_by': ['fields.status']})
+        sb.call('files_read', {'ref': 'summary'})
+        agg, back = sb.trace[-2:]
+        self.assertTrue(grade([baseline, agg, back])['passed'])
+        back.raw_meta['summary_read']['data']['matched_files'] = 2
+        self.assertFalse(grade([baseline, agg, back])['citation_ok'])
+
+    def test_zero_summary_needs_a_successful_read_of_the_issued_reference(self):
+        case = CASES_BY_ID['agent-count-04']
+        sub = ae.AgentSubmission(verdict='answered', answer='0 份文件', citations=[{'ref': 'zero'}],
+                                 count_claim={'value': 0, 'unit': 'files', 'scope': 'corpus', 'complete': True, 'exact': True})
+        ids = {'result_id': 'r', 'query_id': 'q'}
+        metric = _exact_total(0, 'chunks')
+        row = _make_record(arguments={'q': 'QX-0000', 'kbs': ['demo']}, total=metric,
+                           raw_meta={**ids, 'summary_kbs': ['demo'], 'summary_ref': 'zero'})
+        proof = {**ids, 'metric': metric, 'coverage': {'execution_partial': False}}
+        for args, ok, valid in [({'ref': 'zero'}, True, True), ({'ref': 'other'}, True, False),
+                                ({'ref': 'zero'}, False, False), ({'ref': 'zero', 'kbs': ['other']}, True, False)]:
+            read = _make_record(tool='files_read', arguments=args, ok=ok, raw_meta={'summary_read': proof})
+            result = self.grader.grade(case, sub, [row, read], self.group_c, self.budget)
+            self.assertEqual(valid, result['passed'], (args, ok, result['details']))
+
     def test_absence_requires_the_actual_tool_directory(self):
         case = CASES_BY_ID['agent-absent-02']
         fields = [{'field': 'fields.products', 'op': 'eq', 'value': 'VSU'},
