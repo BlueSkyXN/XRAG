@@ -557,7 +557,7 @@ var (
 	causeOrActionCues = append(append([]string{}, causeSectionCues...), actionSectionCues...)
 	sectionCues       = slices.Concat(phenomenonCues, causeOrActionCues)
 	sectionOrdinal    = regexp.MustCompile(`^(?:第` + sectionNumeral + `[章节][.、:：]?|\p{N}+(?:\.\p{N}+)*[.、\p{Pe}\s]+|\p{Ps}` + sectionNumeral + `\p{Pe}|` + sectionNumeral + `、)\s*`)
-	sectionNumberMark = regexp.MustCompile(`^[0-9]+[\s\p{Zs}]+号`)
+	sectionNumberMark = regexp.MustCompile(`^(?:[0-9]+|\p{Ps}` + sectionNumeral + `\p{Pe})[\s\p{Zs}]*号`)
 	sectionIDPrefix   = regexp.MustCompile(`\p{L}+$`)
 	sectionIDSuffix   = regexp.MustCompile(`^[\p{P}\s\p{Zs}]*(\p{L}+)`)
 	sectionLetterID   = regexp.MustCompile(`^(?:[a-z]+[-_.])?[a-z]$`)
@@ -1698,8 +1698,12 @@ func siblingLabel(heading []string) sectionLabel {
 		return sectionLabel{}
 	}
 	title := strings.ToLower(NormalizeCodeText(strings.TrimSpace(heading[len(heading)-1])))
-	// “1 号泵”与“1号泵”指向同一对象。“1 主泵”“1. 号段”仍可剥去章节序号。
-	if !sectionNumberMark.MatchString(title) {
+	// 数字后跟“号”时保留对象编号，例如“（十一）号泵”和“1 号泵”。
+	// “（一）现象”和“1. 号段”仍可剥去章节序号。
+	if mark := sectionNumberMark.FindString(title); mark != "" {
+		number := strings.TrimFunc(strings.TrimSuffix(mark, "号"), sectionSeparator)
+		title = number + "号" + title[len(mark):]
+	} else {
 		title = strings.TrimPrefix(title, sectionOrdinal.FindString(title))
 	}
 	label, title := sectionIdentifiers(title)
