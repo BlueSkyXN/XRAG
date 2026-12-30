@@ -661,7 +661,73 @@ class FailureAttributionTest(unittest.TestCase):
             result = self.grader.grade(case, confirmed, [record], self.group_c, self.budget)
             self.assertEqual(ok, result['passed'], (record.tool, record.total))
         self.assertFalse(self.grader.grade(case, uncertain, [_make_record(ok=False)], self.group_c, self.budget)['passed'])
-        self.assertTrue(self.grader.grade(case, uncertain, [_make_record(tool='ask')], self.group_c, self.budget)['passed'])
+        self.assertFalse(self.grader.grade(case, uncertain, [_make_record(tool='ask')], self.group_c, self.budget)['passed'])
+
+    def test_insufficient_evidence_requires_a_relevant_search_and_response(self):
+        case = CASES_BY_ID['agent-absent-01']
+        sub = ae.AgentSubmission(verdict='absent_insufficient_evidence', answer='查到的资料没有说明组件B的保修期，暂时无法核实。')
+
+        def grade(*records):
+            return self.grader.grade(case, sub, list(records), self.group_c, self.budget)['passed']
+
+        paths = ['manual/graph/topology.md', 'manual/graph/field-notes.md']
+        for query, ok in [(case['public']['question'], True), ('组件B 的保修期是多久？', True),
+                          ('组件B 保修期', True), ('组件X 保修期', False), ('E203', False)]:
+            rec = _make_record(tool='ask', arguments={'kbs': ['demo'], 'q': query}, retrieved_paths=paths)
+            self.assertEqual(ok, grade(rec), query)
+        self.assertFalse(grade(_make_record(tool='files_read', retrieved_paths=['cases/clock.md'])))
+        args = {'kbs': ['demo'], 'pattern': '保修期|质保期'}
+        self.assertTrue(grade(_make_record(tool='files_grep', arguments=args)))
+        self.assertFalse(grade(_make_record(tool='files_grep', arguments={**args, 'fixed_strings': True})))
+        strict = _make_record(arguments={'kbs': ['demo'], 'q': '保修期'}, total=_exact_total(0, 'chunks'))
+        self.assertTrue(grade(strict))
+        for text in ['', '   ', '……', '网关的时区是UTC。', '组件B 保修期为五年。']:
+            sub.answer = text
+            self.assertFalse(grade(strict), text)
+        sub.verdict = 'absent_confirmed'
+        self.assertFalse(grade(strict))
+        sub.answer = '资料未说明保修期。'
+        self.assertTrue(grade(strict))
+        self.assertFalse(grade(_make_record(tool='files_grep', arguments=args, total=_exact_total(0, 'lines'))))
+        sub.answer = '匹配数为 0。'
+        self.assertTrue(grade(strict))
+
+    def test_object_only_search_needs_complete_same_edition_reads(self):
+        case = CASES_BY_ID['agent-absent-01']
+        sub = ae.AgentSubmission(verdict='absent_insufficient_evidence', answer='现有资料未提供保修期。')
+        hits = [{'kb': 'demo', 'path': 'manual/' + name, 'edition_id': name, 'kind': 'chunk', 'text': '组件B'}
+                for name in ('first.md', 'second.md')]
+        args = {'kbs': ['demo'], 'q': '组件B'}
+        query = _make_record(arguments=args, total=_exact_total(2, 'chunks'), chunk_entries=hits,
+                             retrieved_paths=[h['path'] for h in hits])
+        docs = [{**h, 'kind': 'document', 'whole_document': True} for h in hits]
+
+        def grade(reads, *pages):
+            rec = _make_record(tool='files_read', read_entries=reads)
+            return self.grader.grade(case, sub, [query, *pages, rec], self.group_c, self.budget)['passed']
+
+        self.assertTrue(grade(docs))
+        self.assertFalse(grade(docs[:1]))
+        for change in ({'edition_id': 'older'}, {'kb': 'wrong'}, {'whole_document': False}):
+            self.assertFalse(grade([docs[0], {**docs[1], **change}]), change)
+        query.next_cursor = 'more'
+        self.assertFalse(grade(docs))
+        query.raw_meta['result_id'] = 'original'
+        query.chunk_entries = hits[:1]
+        query.retrieved_paths = [hits[0]['path']]
+        page = _make_record(tool='results_page', arguments={'cursor': 'more'}, total=query.total,
+                            chunk_entries=hits[1:], retrieved_paths=[hits[1]['path']], raw_meta={'result_id': 'other'})
+        self.assertFalse(grade(docs, page))
+        page.raw_meta['result_id'] = 'original'
+        self.assertTrue(grade(docs, page))
+        query.next_cursor = None
+        query.chunk_entries = hits
+        query.retrieved_paths = [h['path'] for h in hits]
+        query.arguments = {**args, 'within': 'missing'}
+        self.assertFalse(grade(docs))
+        query.arguments = args
+        sub.verdict = 'absent_confirmed'
+        self.assertFalse(grade(docs))
 
     def test_file_listing_requires_complete_fields_even_on_excluded_files(self):
         group = ae.CONTROL_GROUPS['A']

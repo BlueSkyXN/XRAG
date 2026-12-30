@@ -39,7 +39,7 @@ import route_eval as reval
 ROOT = SCRIPT_DIR.parent
 AGENT_CASES_PATH = ROOT / 'examples/route-eval/agent_cases.json'
 SKILL_PATH = ROOT / 'skills/xrag-retrieval/SKILL.md'
-HARNESS_REVISION = '2026-12-31.c4.14'
+HARNESS_REVISION = '2026-12-31.c4.15'
 
 FAILURE_CATEGORIES = (
     'not_found',
@@ -1031,6 +1031,9 @@ class McpToolSandbox(ToolSandbox):
                 'kb': source.get('kb'),
                 'edition_id': source.get('edition_id'),
                 'text': text,
+                'whole_document': (source.get('kind') == 'document' and source.get('offset') == 0
+                                   and source.get('total_chars') == len(text) and source.get('next_offset') is None
+                                   and not clipped and not source.get('budget_truncated')),
                 'window_text': window,
                 'ref': ref_arg,
                 'version_tag': source.get('freshness') or ('historical' if ref_arg in self._historical_refs else 'current'),
@@ -2659,8 +2662,17 @@ class Grader:
         if category == 'absent':
             if submission.verdict == 'absent_confirmed' and not self._trace_supports_count(trace, group, {'value': 0, 'unit': 'files'}, scope):
                 judgment_issues.append('absence_not_verified_by_complete_search')
-            if submission.verdict == 'absent_insufficient_evidence' and not any(rec.ok and rec.tool != 'kb_discover' for rec in trace):
-                judgment_issues.append('no_successful_retrieval')
+            answer = ''.join((submission.answer or '').split())
+            if submission.verdict == 'absent_insufficient_evidence':
+                if not any(ch.isalnum() for ch in answer):
+                    judgment_issues.append('empty_insufficient_evidence_answer')
+                if not scope or not self._attempted_search(trace, group, scope):
+                    judgment_issues.append('no_relevant_retrieval')
+            # 只拦截整句直接给出正数或标识符的肯定断言。“匹配数为 0”仍由严格检索验证。
+            if submission.verdict in acceptable_verdicts and re.fullmatch(
+                    r'[^，,。；;：:！？?!非未没无不]+(?:是|为|=)'
+                    r'(?:[A-Za-z][A-Za-z0-9_-]*|[1-9一二三四五六七八九十][\d\u4e00-\u9fff]*)[。.]?', answer):
+                judgment_issues.append('asserted_value_on_absent_task')
 
         want_entities = list(rubric.get('expected_entities') or [])
         excl_entities = set(rubric.get('excluded_entities') or [])
@@ -2922,7 +2934,72 @@ class Grader:
                 return True
         return False
 
-    def _matches_scope(self, trace: list[ToolCallRecord], index: int, scope: dict) -> bool:
+    @staticmethod
+    def _question_attempt(q: str, scope: dict) -> bool:
+        # 自然问句允许语序、空格和标点变化。只有单个属性时可直接查询该属性，
+        # 一旦带上对象就要核对完整条件，不能因两个问法碰巧召回同一文件而放行。
+        query = q.strip().casefold()
+        terms = [s.casefold().split() for s in scope.get('queries', [])]
+        if any(sorted(query.split()) == sorted(parts) for parts in terms):
+            return True
+        required = {word for parts in terms for word in parts}
+        required.update(str(value).casefold() for value in scope.get('fields', {}).values())
+        return bool(required) and all(re.search(rf'(?<![a-z0-9_]){re.escape(word)}(?![a-z0-9_])', query)
+                                      for word in required)
+
+    @staticmethod
+    def _attempted_pattern(args: dict, queries: list[str]) -> bool:
+        # 包含所问字面的并列搜索可证明尝试过，不能据此确认零命中。
+        options = (args.get('pattern') or '').split('|')
+        return (not args.get('fixed_strings') and len(options) > 1
+                and all(re.fullmatch(r'[\w-]+', term) for term in options) and bool(set(options) & set(queries)))
+
+    def _attempted_search(self, trace: list[ToolCallRecord], group: ControlGroupSpec, scope: dict) -> bool:
+        queries = scope.get('queries', [])
+        if group.surface_kind == 'fs_rg':
+            if self._fs_members(trace, scope) is not None:
+                return True
+            for rec in trace:
+                if not rec.ok or rec.tool != 'fs_rg':
+                    continue
+                if str(Path(rec.arguments.get('path') or '.')) not in ('.', scope.get('directory')):
+                    continue
+                if self._matches_pattern(rec.arguments, queries) or self._attempted_pattern(rec.arguments, queries):
+                    return True
+                # 在整个目录连必需字段的值都未找到，足以说明线索不足，不能替代字段核验。
+                total = rec.total or {}
+                fields = [str(v) for v in scope.get('fields', {}).values()]
+                if (self._matches_pattern(rec.arguments, fields) and total.get('value') == 0
+                        and reval.exact_total_for_scope(total, rec.coverage or {})):
+                    return True
+            return False
+
+        # 从题目给出的组合检索和单独属性检索中提取对象。只查对象时须读齐同版命中文件。
+        objects = {word for q in queries for word in q.split()} - set(queries)
+        for index, rec in enumerate(trace):
+            if self._matches_scope(trace, index, scope, attempt=True):
+                return True
+            if rec.tool != 'search_keyword' or not rec.ok:
+                continue
+            q = (rec.arguments.get('q') or '').strip()
+            if q not in objects or not self._matches_scope(trace, index, {**scope, 'queries': [q]}):
+                continue
+            pages = self._complete_pages(trace, index)
+            hits = [ch for page in pages for ch in page.chunk_entries]
+            editions = {_source_edition(ch) for ch in hits}
+            total = rec.total or {}
+            size = {'files': len(editions), 'chunks': len(hits)}.get(total.get('unit'))
+            if not editions or None in editions or size != total.get('value'):
+                continue
+            if any(kb not in scope['kbs'] for kb, _, _ in editions):
+                continue
+            reads = {_source_edition(rd) for call in trace[index + 1:] if call.ok and call.tool == 'files_read'
+                     for rd in call.read_entries if rd.get('whole_document') and q in rd['text']}
+            if editions <= reads:
+                return True
+        return False
+
+    def _matches_scope(self, trace: list[ToolCallRecord], index: int, scope: dict, *, attempt: bool = False) -> bool:
         # total.scope 描述本次调用的计算范围。沿实际签发的 handle 追溯，合并所有祖先的限制。
         leaf = index
         expected = scope.get('fields', {})
@@ -2933,9 +3010,11 @@ class Grader:
             rec = trace[index]
             args = rec.arguments
             aggregate = index == leaf and rec.tool == 'data_aggregate'
-            if not rec.ok or not (aggregate or rec.tool in ('search_keyword', 'files_tree', 'files_grep')):
+            probing = attempt and index == leaf
+            loose = probing and rec.tool in ('ask', 'search_semantic')
+            if not rec.ok or not (aggregate or loose or rec.tool in ('search_keyword', 'files_tree', 'files_grep')):
                 return False
-            if not reval.exact_total_for_scope(rec.total or {}, rec.coverage or {}):
+            if not probing and not reval.exact_total_for_scope(rec.total or {}, rec.coverage or {}):
                 return False
             if set(args.get('kbs') or []) != set(scope['kbs']):
                 return False
@@ -2943,6 +3022,9 @@ class Grader:
                 return False
             if not aggregate and (args.get('group_by') or args.get('distinct_by')):
                 return False
+            if loose:
+                return (not any(args.get(k) for k in ('filters', 'within', 'external', 'external_providers'))
+                        and self._question_attempt(args.get('q') or '', scope))
             if rec.tool == 'search_keyword':
                 # 严格关键词是 AND 查询，空白分隔的完整关键词交换顺序仍是同一条件。
                 q = sorted(str(args.get('q') or '').casefold().split())
@@ -2950,7 +3032,7 @@ class Grader:
                     return False
                 queried = True
             elif rec.tool == 'files_grep':
-                if queried or not self._matches_pattern(args, queries):
+                if queried or not (self._matches_pattern(args, queries) or probing and self._attempted_pattern(args, queries)):
                     return False
                 queried = True
             for filt in args.get('filters') or []:
@@ -3106,6 +3188,29 @@ class Grader:
                 return True
         return False
 
+    @staticmethod
+    def _complete_pages(trace: list[ToolCallRecord], index: int) -> list[ToolCallRecord]:
+        # 只能用同一次检索返回的游标逐页补齐，其他查询没有下一页不能替它证明完整。
+        rec = trace[index]
+        pages = [rec]
+        for nxt in trace[index + 1:]:
+            page = pages[-1]
+            if not page.next_cursor or page.cache_complete is False:
+                break
+            if not nxt.ok or nxt.tool != 'results_page' or nxt.arguments.get('cursor') != page.next_cursor:
+                continue
+            if not rec.raw_meta.get('result_id') or nxt.raw_meta.get('result_id') != rec.raw_meta['result_id']:
+                continue
+            if nxt.arguments.get('result_id') and nxt.arguments['result_id'] != rec.raw_meta['result_id']:
+                continue
+            if nxt.total != rec.total or not reval.exact_total_for_scope(nxt.total or {}, nxt.coverage or {}):
+                continue
+            pages.append(nxt)
+        last = pages[-1]
+        if last.next_cursor or last.cache_complete is False or (last.coverage or {}).get('display_truncated'):
+            return []
+        return pages
+
     def _trace_supports_complete_set(self, trace: list[ToolCallRecord], group: ControlGroupSpec,
                                      scope: dict | None = None, expected: set[str] | None = None) -> bool:
         if group.surface_kind == 'fs_rg':
@@ -3116,24 +3221,10 @@ class Grader:
                 continue
             if scope and not self._matches_scope(trace, index, scope):
                 continue
-            # 只能用同一次检索返回的游标逐页补齐，其他查询没有下一页不能替它证明完整。
-            page = rec
-            paths = set(rec.retrieved_paths)
-            for nxt in trace[index + 1:]:
-                if not page.next_cursor or page.cache_complete is False:
-                    break
-                if not nxt.ok or nxt.tool != 'results_page' or nxt.arguments.get('cursor') != page.next_cursor:
-                    continue
-                if not rec.raw_meta.get('result_id') or nxt.raw_meta.get('result_id') != rec.raw_meta['result_id']:
-                    continue
-                if nxt.arguments.get('result_id') and nxt.arguments['result_id'] != rec.raw_meta['result_id']:
-                    continue
-                if nxt.total != rec.total or not reval.exact_total_for_scope(nxt.total or {}, nxt.coverage or {}):
-                    continue
-                paths.update(nxt.retrieved_paths)
-                page = nxt
-            if page.next_cursor or page.cache_complete is False or (page.coverage or {}).get('display_truncated'):
+            pages = self._complete_pages(trace, index)
+            if not pages:
                 continue
+            paths = {p for page in pages for p in page.retrieved_paths}
             if expected is not None and {canonical_path(p, self.path_prefix) for p in paths} != expected:
                 continue
             if reval.exact_total_for_scope(rec.total or {}, rec.coverage or {}):
