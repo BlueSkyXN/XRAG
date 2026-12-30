@@ -39,7 +39,7 @@ import route_eval as reval
 ROOT = SCRIPT_DIR.parent
 AGENT_CASES_PATH = ROOT / 'examples/route-eval/agent_cases.json'
 SKILL_PATH = ROOT / 'skills/xrag-retrieval/SKILL.md'
-HARNESS_REVISION = '2026-12-31.c4.17'
+HARNESS_REVISION = '2026-12-31.c4.18'
 
 FAILURE_CATEGORIES = (
     'not_found',
@@ -2459,7 +2459,8 @@ def _recurrence_issues(answer: str, expected: dict[str, bool], evidence=(), ques
                     fact = _REMEDY_SOURCE.match(sentence.strip())
                     if fact and fact['product'] in products:
                         qualifiers[name].update((f"在{fact['product']}产品", f"的{fact['target']}"))
-    for sentence in re.split(r'[。；;！!\n]|但是|而|但', answer):
+    # 问号留在问句末尾。同一行的下一句重新核对主体，不能从问句继承。
+    for sentence in re.split(r'[。；;！!\n]|(?<=[?？])|但是|而|但', answer):
         pending = None
         for clause in re.split(r'[，,]', sentence):
             if '复发' not in clause:
@@ -2471,9 +2472,9 @@ def _recurrence_issues(answer: str, expected: dict[str, bool], evidence=(), ques
                 # 直接陈述只核对紧邻“复发”的否定。标题、问句、双重否定不提供确定结论。
                 pending = None
                 clause = ''.join(clause.split())
-                if re.search(r'[:：]$|[?？]|是否复发|并非(?:未再|未|没有|无)复发', clause):
+                if re.search(r'[:：?？]$|是否复发|并非(?:未|没有|无)(?:再次?)?复发', clause):
                     continue
-                negative = _is_negated_recurrence(clause) or bool(re.search(r'(?:并非|没有)(?:再次?)?复发', clause))
+                negative = _is_negated_recurrence(clause) or bool(re.search(r'(?:并非|没有|未)(?:再次?)?复发', clause))
                 for name in names:
                     claims[name].add(not negative)
                 continue
