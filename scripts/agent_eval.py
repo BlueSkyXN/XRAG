@@ -39,7 +39,7 @@ import route_eval as reval
 ROOT = SCRIPT_DIR.parent
 AGENT_CASES_PATH = ROOT / 'examples/route-eval/agent_cases.json'
 SKILL_PATH = ROOT / 'skills/xrag-retrieval/SKILL.md'
-HARNESS_REVISION = '2026-12-31.c4.16'
+HARNESS_REVISION = '2026-12-31.c4.17'
 
 FAILURE_CATEGORIES = (
     'not_found',
@@ -468,6 +468,22 @@ def _clip_text_to_budget(text: str, remaining: int) -> tuple[str, bool]:
     if len(text) <= remaining:
         return text, False
     return text[:remaining], True
+
+
+def _document_span(source: dict, text: str) -> tuple[int, int] | None:
+    """仅记录实际交付、可按 next_offset 续读的文档起点和全文字符数。"""
+    start, total, nxt = source.get('offset'), source.get('total_chars'), source.get('next_offset')
+    if (source.get('kind') != 'document' or source.get('budget_truncated') or not text
+            or type(start) is not int or type(total) is not int or source.get('length') != len(text)):
+        return None
+    end = start + len(text)
+    if not 0 <= start < end <= total or (nxt is not None and type(nxt) is not int):
+        return None
+    if nxt != (end if end < total else None):
+        return None
+    if (start != 0 or end != total) and not source.get('ref'):
+        return None
+    return start, total
 
 
 def fs_rg_tool_schemas() -> list[dict[str, Any]]:
@@ -1026,14 +1042,14 @@ class McpToolSandbox(ToolSandbox):
             ref_arg = source.get('ref') or args.get('ref')
             if path:
                 retrieved_paths.append(path)
+            span = _document_span(source, text)
             read_entries.append({
                 'path': path,
                 'kb': source.get('kb'),
                 'edition_id': source.get('edition_id'),
                 'text': text,
-                'whole_document': (source.get('kind') == 'document' and source.get('offset') == 0
-                                   and source.get('total_chars') == len(text) and source.get('next_offset') is None
-                                   and not clipped and not source.get('budget_truncated')),
+                'whole_document': span == (0, len(text)),
+                'document_span': span,
                 'window_text': window,
                 'ref': ref_arg,
                 'version_tag': source.get('freshness') or ('historical' if ref_arg in self._historical_refs else 'current'),
@@ -2962,6 +2978,35 @@ class Grader:
         return (not args.get('fixed_strings') and len(options) > 1
                 and all(re.fullmatch(r'[\w-]+', term) for term in options) and bool(set(options) & set(queries)))
 
+    @staticmethod
+    def _documents_containing(trace: list[ToolCallRecord], term: str) -> set[tuple[str, str, str]]:
+        """只拼接同一文件版本、同一引用从零开始的连续正文，关键词可以跨两次读取。"""
+        complete = set()
+        prefixes = {}
+        for call in trace:
+            if not call.ok or call.tool != 'files_read':
+                continue
+            for rd in call.read_entries:
+                edition = _source_edition(rd)
+                if not edition or edition in complete:
+                    continue
+                text = rd.get('text') or ''
+                if not rd.get('whole_document'):
+                    if not rd.get('document_span') or not rd.get('ref'):
+                        continue
+                    start, total = rd['document_span']
+                    parts = prefixes.setdefault((edition, rd['ref'], total), {0: ''})
+                    if start not in parts:
+                        continue
+                    text = parts[start] + text
+                    if len(text) < total:
+                        parts[len(text)] = text
+                    if len(text) != total:
+                        continue
+                if term in text.casefold():
+                    complete.add(edition)
+        return complete
+
     def _attempted_search(self, trace: list[ToolCallRecord], group: ControlGroupSpec, scope: dict) -> bool:
         queries = scope.get('queries', [])
         if group.surface_kind == 'fs_rg':
@@ -2983,13 +3028,13 @@ class Grader:
             return False
 
         # 从题目给出的组合检索和单独属性检索中提取对象。只查对象时须读齐同版命中文件。
-        objects = {word for q in queries for word in q.split()} - set(queries)
+        objects = {word for q in queries for word in q.casefold().split()} - {q.casefold() for q in queries}
         for index, rec in enumerate(trace):
             if self._matches_scope(trace, index, scope, attempt=True):
                 return True
             if rec.tool != 'search_keyword' or not rec.ok:
                 continue
-            q = (rec.arguments.get('q') or '').strip()
+            q = (rec.arguments.get('q') or '').strip().casefold()
             if q not in objects or not self._matches_scope(trace, index, {**scope, 'queries': [q]}):
                 continue
             pages = self._complete_pages(trace, index)
@@ -3001,9 +3046,7 @@ class Grader:
                 continue
             if any(kb not in scope['kbs'] for kb, _, _ in editions):
                 continue
-            reads = {_source_edition(rd) for call in trace[index + 1:] if call.ok and call.tool == 'files_read'
-                     for rd in call.read_entries if rd.get('whole_document') and q in rd['text']}
-            if editions <= reads:
+            if editions <= self._documents_containing(trace[index + 1:], q):
                 return True
         return False
 
@@ -3031,9 +3074,11 @@ class Grader:
             if not aggregate and (args.get('group_by') or args.get('distinct_by')):
                 return False
             if loose:
-                return (not any(args.get(k) for k in ('filters', 'within', 'external', 'external_providers'))
-                        and self._question_attempt(args.get('q') or '', scope))
-            if rec.tool == 'search_keyword':
+                if any(args.get(k) for k in ('within', 'external', 'external_providers')):
+                    return False
+                if not self._question_attempt(args.get('q') or '', scope):
+                    return False
+            elif rec.tool == 'search_keyword':
                 # 严格关键词是 AND 查询，空白分隔的完整关键词交换顺序仍是同一条件。
                 q = sorted(str(args.get('q') or '').casefold().split())
                 if queried or not any(q == sorted(t.casefold().split()) for t in queries):
@@ -3071,8 +3116,10 @@ class Grader:
                     return False
             handle = args.get('within')
             if not handle:
-                return (queried == bool(queries) and conditions.keys() == expected.keys()
-                        and all('eq' in ops or ops == {'gte', 'lte'} for ops in conditions.values()))
+                # 问句已包含题面条件时，允许省略重复的筛选；显式筛选仍须与题面一致。
+                if not loose and (queried != bool(queries) or conditions.keys() != expected.keys()):
+                    return False
+                return all('eq' in ops or ops == {'gte', 'lte'} for ops in conditions.values())
             index = next((i for i in range(index - 1, -1, -1)
                           if trace[i].ok and trace[i].tool != 'results_page' and trace[i].handle == handle), -1)
             if index < 0 or trace[index].raw_meta.get('saved_basis') != 'corpus':

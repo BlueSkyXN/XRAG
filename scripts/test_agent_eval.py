@@ -708,6 +708,24 @@ class FailureAttributionTest(unittest.TestCase):
         sub.answer = '匹配数为 0。'
         self.assertTrue(grade(strict))
 
+    def test_question_filters_must_preserve_scope_and_cannot_prove_zero(self):
+        case = CASES_BY_ID['agent-absent-02']
+        args = {'kbs': ['demo'], 'q': case['public']['question'], 'semantic': False}
+        product = {'field': 'fields.products', 'op': 'eq', 'value': 'VSU'}
+        year = {'field': 'fields.year', 'op': 'eq', 'value': 2023}
+        sub = ae.AgentSubmission(verdict='absent_insufficient_evidence', answer='现有资料不足以确认。')
+        for filters, valid in [
+            ([], True), ([product, year], True),
+            ([product, {**year, 'value': 2024}], False),
+            ([product, year, {'field': 'path', 'op': 'prefix', 'value': 'manual/graph/'}], False),
+        ]:
+            rec = _make_record(tool='ask', arguments={**args, 'filters': filters})
+            with self.subTest(filters=filters):
+                self.assertEqual(valid, self.grader.grade(case, sub, [rec], self.group_c, self.budget)['passed'])
+        rec = _make_record(tool='ask', arguments={**args, 'filters': [product, year]}, total=_exact_total(0, 'chunks'))
+        sub.verdict = 'absent_confirmed'
+        self.assertFalse(self.grader.grade(case, sub, [rec], self.group_c, self.budget)['passed'])
+
     def test_object_only_search_needs_complete_same_edition_reads(self):
         case = CASES_BY_ID['agent-absent-01']
         sub = ae.AgentSubmission(verdict='absent_insufficient_evidence', answer='现有资料未提供保修期。')
@@ -723,6 +741,11 @@ class FailureAttributionTest(unittest.TestCase):
             return self.grader.grade(case, sub, [query, *pages, rec], self.group_c, self.budget)['passed']
 
         self.assertTrue(grade(docs))
+        query.arguments = {**args, 'q': '组件b'}
+        self.assertTrue(grade(docs))
+        query.arguments = {**args, 'q': '组件X'}
+        self.assertFalse(grade(docs))
+        query.arguments = args
         self.assertFalse(grade(docs[:1]))
         for change in ({'edition_id': 'older'}, {'kb': 'wrong'}, {'whole_document': False}):
             self.assertFalse(grade([docs[0], {**docs[1], **change}]), change)
@@ -744,6 +767,31 @@ class FailureAttributionTest(unittest.TestCase):
         query.arguments = args
         sub.verdict = 'absent_confirmed'
         self.assertFalse(grade(docs))
+
+    def test_object_reads_follow_document_offsets_across_calls(self):
+        case = CASES_BY_ID['agent-absent-01']
+        sub = ae.AgentSubmission(verdict='absent_insufficient_evidence', answer='资料未说明保修期。')
+        source = {'kb': 'demo', 'path': 'manual/a.md', 'edition_id': 'v1'}
+        hit = {**source, 'kind': 'chunk', 'text': '组件B', 'ref': 'hit'}
+        doc = {**source, 'kind': 'document', 'ref': 'doc', 'total_chars': 5}
+        first = {**doc, 'text': '查组件', 'offset': 0, 'length': 3, 'next_offset': 3}
+        last = {**doc, 'text': 'B。', 'offset': 3, 'length': 2, 'next_offset': None}
+        search = {'items': [hit], 'total': _exact_total(1, 'chunks'), 'coverage': {'execution_partial': False}}
+        for change, valid in [
+            ({}, True), ({'offset': 4, 'text': '。', 'length': 1}, False),
+            ({'kb': 'other'}, False), ({'ref': 'other'}, False), ({'edition_id': 'v2'}, False),
+            ({'kind': 'chunk'}, False), ({'kind': 'document_range'}, False), ({'total_chars': 6}, False),
+            ({'next_offset': 5}, False), ({'budget_truncated': True}, False),
+        ]:
+            responses = {'search_keyword': search,
+                         'files_read': lambda args: {'data': {**last, **change} if 'ref' in args else first}}
+            sb = ae.McpToolSandbox(FakeMCPClient(responses=responses), FakeModels(), ae.BudgetTracker(ae.BudgetConfig()),
+                                   mcp_profile='pr19', authorized_kbs=['demo'])
+            sb.call('search_keyword', {'q': '组件B'})
+            sb.call('files_read', {'path': source['path'], 'length': 3})
+            sb.call('files_read', {'ref': 'doc', 'offset': change.get('offset', 3)})
+            with self.subTest(change=change):
+                self.assertEqual(valid, self.grader.grade(case, sub, sb.trace, self.group_c, self.budget)['passed'])
 
     def test_file_listing_requires_complete_fields_even_on_excluded_files(self):
         group = ae.CONTROL_GROUPS['A']
