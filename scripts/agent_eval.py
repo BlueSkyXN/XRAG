@@ -39,7 +39,7 @@ import route_eval as reval
 ROOT = SCRIPT_DIR.parent
 AGENT_CASES_PATH = ROOT / 'examples/route-eval/agent_cases.json'
 SKILL_PATH = ROOT / 'skills/xrag-retrieval/SKILL.md'
-HARNESS_REVISION = '2026-12-31.c4.18'
+HARNESS_REVISION = '2026-12-31.c4.19'
 
 FAILURE_CATEGORIES = (
     'not_found',
@@ -2388,7 +2388,8 @@ def canonical_path(path: str, prefix: str) -> str:
     return p
 
 
-_RECURRENCE_DATE = r'(?:[\d〇零一二三四五六七八九十]+[年月日])+'
+_RECURRENCE_NUMBER = r'[\d〇零一二三四五六七八九十]+'
+_RECURRENCE_DATE = rf'(?:{_RECURRENCE_NUMBER}[年月日])+'
 _RECURRENCE_WHEN = rf'(?:[于在]?{_RECURRENCE_DATE})?'
 _RECURRENCE_DONE = rf'(?:已经?)?{_RECURRENCE_WHEN}完成'
 _COMPLETED_REMEDY = rf'(?:{_RECURRENCE_DONE}整改|整改{_RECURRENCE_DONE}|[于在]?{_RECURRENCE_DATE}整改完成)'
@@ -2400,12 +2401,19 @@ _FAULT_CONTEXT = re.compile(
     rf'{_RECURRENCE_WHEN}(?:(?:已经?)?(?:排除|清除)故障|的?故障(?:已经?)?被?(?:排除|清除))之?后'
 )
 
+_RECURRENCE_VERB = r'复发(?:了|过)?'
+# 直述可补充复发时间或次数，零次不能证明复发。闭引号和数字脚注不改变判断。
+_DIRECT_RECURRENCE_END = re.compile(
+    rf'{_RECURRENCE_VERB}(?:无疑|[于在]{_RECURRENCE_DATE}|(?![0０〇零]+次){_RECURRENCE_NUMBER}次)?'
+    r"""["'”’」』]*(?:\[\d+\])*\.?$"""
+)
+
 # 省略主语时只接受完整的陈述谓语，避免把“复发”作宾语或修饰语的短句当成事实。
 _RECURRENCE_CONTINUATION = re.compile(
     rf'(?:{_RECURRENCE_DATE}|此后|之后|随后|后来)?'
     r'(?P<code>[A-Za-z]+-?\d+)?'
     r'(?:(?:该|此|同一)?问题)?'
-    r'(?:(?:确实|已经?)?(?:又|再次|再度|仍然?)?复发(?:了|过)?|(?:未再|没有|无|未)复发)'
+    rf'(?:(?:确实|已经?)?(?:又|再次|再度|仍然?)?{_RECURRENCE_VERB}|(?:未再|没有|无|未)复发)'
 )
 
 
@@ -2467,16 +2475,19 @@ def _recurrence_issues(answer: str, expected: dict[str, bool], evidence=(), ques
                 pending = _recurrence_subject(clause, entities, headings, qualifiers)
                 continue
             # 逗号可以隔开主语与谓语。只继承紧邻且尚未作判断的单个主语，不能越过新对象。
-            names = set(entities.findall(clause))
-            if names:
-                # 直接陈述只核对紧邻“复发”的否定。标题、问句、双重否定不提供确定结论。
+            mentions = list(entities.finditer(clause))
+            if mentions:
                 pending = None
+                subject_first = mentions[0].end() <= clause.rfind('复发')
                 clause = ''.join(clause.split())
                 if re.search(r'[:：?？]$|是否复发|并非(?:未|没有|无)(?:再次?)?复发', clause):
                     continue
+                # 主体在前时也要核对谓语结尾，不能把“复发存疑”当结论。倒装句的主体在后。
+                if subject_first and not _DIRECT_RECURRENCE_END.search(clause):
+                    continue
                 negative = _is_negated_recurrence(clause) or bool(re.search(r'(?:并非|没有|未)(?:再次?)?复发', clause))
-                for name in names:
-                    claims[name].add(not negative)
+                for mention in mentions:
+                    claims[mention[0]].add(not negative)
                 continue
             if pending:
                 clause = ''.join(clause.split())
