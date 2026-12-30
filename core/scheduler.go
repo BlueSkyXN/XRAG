@@ -533,6 +533,9 @@ func BuildVariantLexicalQuery(spec CodeVariantSpec) string {
 
 // ---------- C2 causal/phenomenon & ambiguity detection (pure) ----------
 
+// 括号和顿号也可标注对象。只剥离数字序号，保留其余限定词供相邻小节核对。
+const sectionNumeral = `[\p{N}〇零一二三四五六七八九十百千]+`
+
 var (
 	causeQueryCues = []string{
 		"为什么", "为何", "原因", "根因", "why", "cause", "root cause",
@@ -553,7 +556,7 @@ var (
 	}
 	causeOrActionCues = append(append([]string{}, causeSectionCues...), actionSectionCues...)
 	sectionCues       = slices.Concat(phenomenonCues, causeOrActionCues)
-	sectionOrdinal    = regexp.MustCompile(`^(?:第[\p{N}〇零一二三四五六七八九十百千]+[章节][.、:：]?|\p{N}+(?:\.\p{N}+)*[.、\p{Pe}\s]+|\p{Ps}(?:\p{N}+|\p{Han})\p{Pe}|\p{Han}、)\s*`)
+	sectionOrdinal    = regexp.MustCompile(`^(?:第` + sectionNumeral + `[章节][.、:：]?|\p{N}+(?:\.\p{N}+)*[.、\p{Pe}\s]+|\p{Ps}` + sectionNumeral + `\p{Pe}|` + sectionNumeral + `、)\s*`)
 	sectionNumberMark = regexp.MustCompile(`^[0-9]+[\s\p{Zs}]+号`)
 	sectionIDPrefix   = regexp.MustCompile(`\p{L}+$`)
 	sectionIDSuffix   = regexp.MustCompile(`^[\p{P}\s\p{Zs}]*(\p{L}+)`)
@@ -1613,7 +1616,7 @@ func sectionNumberSuffix(s string, hasPrefix, nextNeedsName bool) (string, int) 
 	for _, cue := range sectionCues {
 		if name, _, ok := strings.Cut(match[1], cue); ok {
 			// “1 号泵故障现象”中的对象是“1 号泵”。原因和处理标题也可带相同修饰语。
-			if !hasPrefix && strings.HasPrefix(name, "号") {
+			if strings.HasPrefix(name, "号") {
 				name = strings.TrimSuffix(name, "故障")
 				name = strings.TrimSuffix(name, "异常")
 			}
@@ -1896,11 +1899,13 @@ func readbackSlotLimit(plan QueryPlan, existing int) (detail, next string) {
 	return "", ""
 }
 
-// 正文中“造成1 号泵停机”的动词不属于编号。保留这类首轮依据时仍须核对整个数字词元。
+// 标题可带分区，首轮正文可能只写“造成7号泵停机”。省略分区只用于保留已有依据，
+// 不用于选取补查候选，数字仍须整词匹配。
 func mentionsSectionID(body string, id sectionID) bool {
-	if standaloneSectionToken(id.key) && strings.HasPrefix(id.suffix, "号") {
+	if strings.HasPrefix(id.suffix, "号") {
+		number := strings.TrimLeftFunc(id.key, unicode.IsLetter)
 		for _, span := range schedExtTokenRE.FindAllStringIndex(body, -1) {
-			if body[span[0]:span[1]] == id.key && strings.HasPrefix(strings.TrimLeftFunc(body[span[1]:], sectionSeparator), id.suffix) {
+			if body[span[0]:span[1]] == number && strings.HasPrefix(strings.TrimLeftFunc(body[span[1]:], sectionSeparator), id.suffix) {
 				return true
 			}
 		}
