@@ -554,8 +554,9 @@ var (
 	causeOrActionCues = append(append([]string{}, causeSectionCues...), actionSectionCues...)
 	sectionCues       = slices.Concat(phenomenonCues, causeOrActionCues)
 	sectionOrdinal    = regexp.MustCompile(`^(?:第[\p{N}〇零一二三四五六七八九十百千]+[章节][.、:：]?|\p{N}+(?:\.\p{N}+)*[.、\p{Pe}\s]+|\p{Ps}(?:\p{N}+|\p{Han})\p{Pe}|\p{Han}、)\s*`)
+	sectionNumberMark = regexp.MustCompile(`^[0-9]+[\s\p{Zs}]+号`)
 	sectionIDPrefix   = regexp.MustCompile(`\p{L}+$`)
-	sectionIDSuffix   = regexp.MustCompile(`^[\p{P}\s]*(\p{L}+)`)
+	sectionIDSuffix   = regexp.MustCompile(`^[\p{P}\s\p{Zs}]*(\p{L}+)`)
 	sectionLetterID   = regexp.MustCompile(`^(?:[a-z]+[-_.])?[a-z]$`)
 )
 
@@ -1611,6 +1612,11 @@ func sectionNumberSuffix(s string, hasPrefix, nextNeedsName bool) (string, int) 
 	}
 	for _, cue := range sectionCues {
 		if name, _, ok := strings.Cut(match[1], cue); ok {
+			// “1 号泵故障现象”中的对象是“1 号泵”。原因和处理标题也可带相同修饰语。
+			if !hasPrefix && strings.HasPrefix(name, "号") {
+				name = strings.TrimSuffix(name, "故障")
+				name = strings.TrimSuffix(name, "异常")
+			}
 			return name, len(match[0])
 		}
 	}
@@ -1689,7 +1695,10 @@ func siblingLabel(heading []string) sectionLabel {
 		return sectionLabel{}
 	}
 	title := strings.ToLower(NormalizeCodeText(strings.TrimSpace(heading[len(heading)-1])))
-	title = strings.TrimPrefix(title, sectionOrdinal.FindString(title))
+	// “1 号泵”与“1号泵”指向同一对象。“1 主泵”“1. 号段”仍可剥去章节序号。
+	if !sectionNumberMark.MatchString(title) {
+		title = strings.TrimPrefix(title, sectionOrdinal.FindString(title))
+	}
 	label, title := sectionIdentifiers(title)
 	start, end := len(title), len(title)
 	for _, cue := range sectionCues {
@@ -1887,6 +1896,20 @@ func readbackSlotLimit(plan QueryPlan, existing int) (detail, next string) {
 	return "", ""
 }
 
+// 正文中“造成1 号泵停机”的动词不属于编号。保留这类首轮依据时仍须核对整个数字词元。
+func mentionsSectionID(body string, id sectionID) bool {
+	if standaloneSectionToken(id.key) && strings.HasPrefix(id.suffix, "号") {
+		for _, span := range schedExtTokenRE.FindAllStringIndex(body, -1) {
+			if body[span[0]:span[1]] == id.key && strings.HasPrefix(strings.TrimLeftFunc(body[span[1]:], sectionSeparator), id.suffix) {
+				return true
+			}
+		}
+		return false
+	}
+	mentioned, _ := sectionIdentifiers(body)
+	return slices.Contains(mentioned.ids, id)
+}
+
 // 目标类别和对象都可以在标题或正文中。按首轮排名保留依据，不按文件中的先后顺序选择。
 func baselineSubjectIndex(chunks []Chunk, top Chunk, baseline []Item, targetCues []string) int {
 	_, subject := phenomenonLabels(top)
@@ -1924,11 +1947,8 @@ func baselineSubjectIndex(chunks []Chunk, top Chunk, baseline []Item, targetCues
 		if len(subject.ids) == 0 && strings.Contains(body, subject.name) {
 			best = idx
 		}
-		if len(subject.ids) == 1 {
-			mentioned, _ := sectionIdentifiers(body)
-			if slices.Contains(mentioned.ids, subject.ids[0]) {
-				best = idx
-			}
+		if len(subject.ids) == 1 && mentionsSectionID(body, subject.ids[0]) {
+			best = idx
 		}
 	}
 	return best
