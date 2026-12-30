@@ -39,7 +39,7 @@ import route_eval as reval
 ROOT = SCRIPT_DIR.parent
 AGENT_CASES_PATH = ROOT / 'examples/route-eval/agent_cases.json'
 SKILL_PATH = ROOT / 'skills/xrag-retrieval/SKILL.md'
-HARNESS_REVISION = '2026-12-30.c4.10.5'
+HARNESS_REVISION = '2026-12-31.c4.14'
 
 FAILURE_CATEGORIES = (
     'not_found',
@@ -1079,8 +1079,8 @@ class McpToolSandbox(ToolSandbox):
             raw_meta['result_id'] = body['result_id']
         if body.get('summary_ref'):
             raw_meta.update(summary_ref=body['summary_ref'], query_id=body.get('query_id'), summary_kbs=body.get('kbs'))
-            if tool_name == 'data_aggregate':
-                raw_meta['aggregate'] = data
+        if tool_name == 'data_aggregate':
+            raw_meta['aggregate'] = data
         if (tool_name == 'files_read' and args.get('ref') and data.get('kind') == 'aggregate'
                 and not data.get('path') and data.get('ref', args['ref']) == args['ref']):
             # 结构化统计没有文件路径。只保留本次实际回读的结果身份和统计口径。
@@ -3027,7 +3027,15 @@ class Grader:
         return None
 
     @staticmethod
-    def _metric_matches_count(metric: dict, expected: dict) -> bool:
+    def _record_matches_count(rec: ToolCallRecord, expected: dict) -> bool:
+        metric = rec.total or {}
+        if rec.tool == 'data_aggregate':
+            # total 统计分组数，文件数取自同次响应，不能用去重数或当前页长度替代。
+            data = rec.raw_meta.get('aggregate')
+            files = data.get('matched_files') if isinstance(data, dict) else None
+            return (metric.get('unit') == 'groups' and expected['unit'] == 'files'
+                    and type(files) is int and files == expected['value']
+                    and metric['value'] <= files and bool(metric['value']) == bool(files))
         if metric.get('value') != expected['value']:
             return False
         # 严格查无匹配可推出 0 份文件，非零时不能跨单位换算。
@@ -3055,16 +3063,10 @@ class Grader:
                 continue
             if any(key in citation and citation[key] != meta[key] for key in ('result_id', 'query_id')):
                 continue
+            if not self._record_matches_count(rec, expected):
+                continue
             total = rec.total or {}
             aggregate = meta.get('aggregate')
-            if rec.tool == 'data_aggregate':
-                # 分组数和匹配文件数分别核对。此处只核引用，计数判分仍走独立的严格轨迹检查。
-                files = (aggregate or {}).get('matched_files')
-                if (total.get('unit') != 'groups' or expected['unit'] != 'files' or type(files) is not int
-                        or files != expected['value'] or total['value'] > files or bool(total['value']) != bool(files)):
-                    continue
-            elif not self._metric_matches_count(total, expected):
-                continue
             for read in trace[i + 1:]:
                 if not read.ok or read.tool != 'files_read' or read.arguments.get('ref') != ref:
                     continue
@@ -3091,14 +3093,16 @@ class Grader:
             return want_scope == 'corpus' and want_unit == 'files' and members is not None and len(members) == want_val
 
         for index, rec in enumerate(trace):
-            if not rec.ok or rec.tool not in ('search_keyword', 'files_tree', 'files_grep'):
+            if not rec.ok or rec.tool not in ('search_keyword', 'files_tree', 'files_grep', 'data_aggregate'):
+                continue
+            if rec.tool == 'data_aggregate' and not scope:
                 continue
             tot = rec.total or {}
             if not reval.exact_total_for_scope(tot, rec.coverage or {}, want_scope):
                 continue
             if scope and not self._matches_scope(trace, index, scope):
                 continue
-            if self._metric_matches_count(tot, expected_count):
+            if self._record_matches_count(rec, expected_count):
                 return True
         return False
 

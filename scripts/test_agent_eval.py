@@ -698,6 +698,50 @@ class FailureAttributionTest(unittest.TestCase):
                                retrieved_paths=['cases/c1.md'])
             self.assertEqual(ok, self.grader.grade(case, claim, [row], self.group_c, self.budget)['passed'])
 
+    def test_aggregate_count_uses_matched_files_after_checking_scope(self):
+        case = CASES_BY_ID['agent-count-03']
+        args = {'filters': [{'field': 'fields.products', 'op': 'eq', 'value': 'VSU'}],
+                'group_by': ['fields.status'], 'distinct_by': 'fields.year', 'limit': 1}
+        body = {'total': _exact_total(2, 'groups'), 'next_cursor': 'more',
+                'coverage': {'execution_partial': False, 'display_truncated': True},
+                'items': [{'kind': 'group', 'support_refs': ['file']}],
+                'data': {'matched_files': 3, 'distinct_count': 2, 'group_by': ['fields.status']}}
+        client = FakeMCPClient(tools=[{'name': 'data_aggregate'}], responses={'data_aggregate': body})
+        sb = ae.McpToolSandbox(client, None, ae.BudgetTracker(ae.BudgetConfig()), mcp_profile='pr19', authorized_kbs=['demo'])
+        sb.call('data_aggregate', args)
+        agg = sb.trace[0]
+        path = 'manual/cases/c1.md'
+        read = _make_record(tool='files_read', retrieved_paths=[path], read_entries=[{'path': path, 'ref': 'file', 'text': 'VSU'}])
+        sub = ae.AgentSubmission(verdict='answered', answer='共 3 份文件', citations=[{'path': path, 'ref': 'file'}],
+                                 count_claim={'value': 3, 'unit': 'files', 'scope': 'corpus', 'complete': True, 'exact': True})
+
+        def grade(*trace):
+            return self.grader.grade(case, sub, list(trace), self.group_c, self.budget)
+
+        self.assertTrue(grade(agg, read)['passed'])
+        self.assertTrue(grade(agg)['count_ok'])
+        self.assertFalse(grade(agg)['citation_ok'])
+        self.assertFalse(self.grader._trace_supports_complete_set([agg], self.group_c))
+        root = _make_record(tool='files_tree', arguments={'kbs': ['demo']}, handle='h',
+                            total=_exact_total(16, 'files'), raw_meta={'saved_basis': 'corpus'})
+        agg.arguments['within'] = 'h'
+        self.assertFalse(grade(agg, read)['count_ok'])
+        self.assertTrue(grade(root, agg, read)['passed'])
+        root.arguments['filters'] = [{'field': 'fields.year', 'op': 'eq', 'value': 2025}]
+        self.assertFalse(grade(root, agg, read)['count_ok'])
+        fields = dict(tool='data_aggregate', arguments={'kbs': ['demo'], **args},
+                      total=body['total'], raw_meta={'aggregate': body['data']})
+        for changes in [
+            {'arguments': {'kbs': ['other'], **args}},
+            {'arguments': {'kbs': ['demo'], 'filters': root.arguments['filters']}},
+            {'total': _exact_total(2, 'groups', 'candidate')}, {'total': _exact_total(3, 'files')},
+            {'total': _exact_total(0, 'groups')}, {'total': _exact_total(4, 'groups')},
+            {'total': {**body['total'], 'calculation_complete': False}}, {'ok': False},
+            {'coverage': {'execution_partial': True}}, {'coverage': {'execution_partial': False, 'approximate': True}},
+            {'raw_meta': {}}, *[{'raw_meta': {'aggregate': {'matched_files': v}}} for v in (3.0, '3', True, 2)],
+        ]:
+            self.assertFalse(grade(_make_record(**{**fields, **changes}), read)['count_ok'], changes)
+
     def test_summary_citation_requires_its_own_scoped_result_and_readback(self):
         case = CASES_BY_ID['agent-count-03']
         file = {'path': 'manual/cases/c1.md', 'ref': 'file', 'kb': 'demo'}
@@ -759,8 +803,12 @@ class FailureAttributionTest(unittest.TestCase):
         sb.call('data_aggregate', {**args, 'group_by': ['fields.status']})
         sb.call('files_read', {'ref': 'summary'})
         agg, back = sb.trace[-2:]
+        file_read = _make_record(tool='files_read', read_entries=[file], retrieved_paths=[file['path']])
+        self.assertTrue(grade([agg, file_read, back])['passed'])
+        self.assertFalse(grade([agg, file_read])['citation_ok'])
         self.assertTrue(grade([baseline, agg, back])['passed'])
         back.raw_meta['summary_read']['data']['matched_files'] = 2
+        self.assertFalse(grade([agg, file_read, back])['passed'])
         self.assertFalse(grade([baseline, agg, back])['citation_ok'])
 
     def test_zero_summary_needs_a_successful_read_of_the_issued_reference(self):
