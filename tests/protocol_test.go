@@ -332,12 +332,13 @@ func TestDirectAdapterCarriesOriginIntoSemanticQueryFixture(t *testing.T) {
 	payload := map[string]any{}
 	must(t, json.Unmarshal([]byte(core.JSON(c)), &payload))
 	payload["origin_id"] = origin
+	payload["physical_collection"] = physical
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case strings.Contains(r.URL.Path, "xrag_demo_meta/points/"):
 			fmt.Fprintf(w, `{"result":{"payload":{"physical_collection":%q,"origin_id":%q,"kb":"demo","model_identity":%q}}}`, physical, origin, ep.SemanticID())
 		case strings.HasSuffix(r.URL.Path, "points/scroll"):
-			json.NewEncoder(w).Encode(map[string]any{"result": map[string]any{"points": []any{map[string]any{"payload": payload}}, "next_page_offset": nil}})
+			json.NewEncoder(w).Encode(map[string]any{"result": map[string]any{"points": []any{map[string]any{"id": c.ID, "payload": payload}}, "next_page_offset": nil}})
 		case strings.HasSuffix(r.URL.Path, "embeddings"):
 			io.WriteString(w, `{"data":[{"index":0,"embedding":[1,0]}]}`)
 		case strings.HasSuffix(r.URL.Path, "points/query"):

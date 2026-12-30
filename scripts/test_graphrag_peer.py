@@ -233,21 +233,72 @@ class PeerTests(unittest.TestCase):
                 thread.join()
 
 
-@unittest.skipUnless(os.environ.get("XRAG_TEST_GRAPHRAG_INDEX"),
-                     "微软引擎联调需显式指定 XRAG_TEST_GRAPHRAG_INDEX 和对应版本的 SDK")
 class GraphRAGEngineTests(unittest.TestCase):
+    @unittest.skipUnless(os.environ.get("XRAG_TEST_GRAPHRAG_INDEX"),
+                         "用已有索引测试时请设置 XRAG_TEST_GRAPHRAG_INDEX")
     def test_global_search_with_local_completion(self):
+        self.check_engine(Path(os.environ["XRAG_TEST_GRAPHRAG_INDEX"]))
+
+    @unittest.skipUnless(os.environ.get("XRAG_TEST_GRAPHRAG_SDK") == "1",
+                         "设置 XRAG_TEST_GRAPHRAG_SDK=1 后用合成索引测试微软查询引擎")
+    def test_global_search_from_synthetic_index(self):
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+
+        # 两个独立社区都进入上下文。回答只引用社区 1，不能附上社区 2 的原文。
+        data = {
+            "text_units": [
+                dict(id=f"u{i}", document_id=f"d{i}", text=f"原文 {i}，请核对。\r\n下一行")
+                for i in (1, 2)],
+            "entities": [
+                dict(id=f"e{i}", human_readable_id=i, title=f"模块 {i}", type="service",
+                     description=f"模块 {i} 的维护记录", text_unit_ids=[f"u{i}"], degree=1)
+                for i in (1, 2)],
+            "communities": [
+                dict(id=f"c{i}", community=i, title=f"社区 {i}", level=0, parent=-1,
+                     children=[], entity_ids=[f"e{i}"], text_unit_ids=[f"u{i}"])
+                for i in (1, 2)],
+            "community_reports": [
+                dict(id=f"r{i}", community=i, level=0, title=f"报告 {i}",
+                     full_content=f"模块 {i} 的完整报告", summary=f"模块 {i} 的摘要", rank=8.0-i)
+                for i in (1, 2)],
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for name, rows in data.items():
+                pq.write_table(pa.Table.from_pylist(rows), root / (name + ".parquet"))
+            out = self.check_engine(root, expected_reports=data["community_reports"])
+        summary, source = out["items"]
+        self.assertEqual(summary["fields"]["context_reports"], 2)
+        self.assertEqual(summary["fields"]["cited_reports"], ["1"])
+        self.assertEqual(source["fields"]["candidate_report_ids"], ["r1"])
+        self.assertEqual(source["fields"]["text_unit_id"], "u1")
+        self.assertEqual(source["fields"]["document_id"], "d1")
+        self.assertEqual(source["text"], data["text_units"][0]["text"])
+
+    def check_engine(self, directory, *, expected_reports=None):
         # 静态索引和 SDK 走真实读取、分组及归并。仅替换分词器和模型，禁止建立网络连接。
-        data = gr.load_tables(Path(os.environ["XRAG_TEST_GRAPHRAG_INDEX"]))
+        data = gr.load_tables(directory)
         index = gr.Index("reviews", data)
         cited = str(min(gr.community_key(row) for row in data["community_reports"])[0])
-        answer = f"合成测试结论 [Data: Reports ({cited})]"
+        point = f"分组阶段的候选要点 [Data: Reports ({cited})]"
+        answer = f"归并后的最终结论 [Data: Reports ({cited})]"
         calls = []
+        map_rows, reduce_inputs = [], []
 
         class Model:
             tokenizer = SimpleNamespace(encode=lambda text: list(text), num_tokens=len)
 
             async def completion_async(self, **kwargs):
+                # 只核对合成材料。外部索引的正文不进入断言或错误输出。
+                if expected_reports is not None:
+                    for msg in kwargs["messages"]:
+                        if msg["role"] != "system":
+                            continue
+                        if kwargs.get("stream"):
+                            reduce_inputs.append(msg["content"])
+                        else:
+                            map_rows.extend(line.split("|") for line in msg["content"].splitlines())
                 if kwargs.get("stream"):
                     calls.append("reduce")
 
@@ -256,7 +307,7 @@ class GraphRAGEngineTests(unittest.TestCase):
 
                     return stream()
                 calls.append("map")
-                output = json.dumps({"points": [{"description": answer, "score": 80}]})
+                output = json.dumps({"points": [{"description": point, "score": 80}]})
                 return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=output))])
 
         with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {"LITELLM_LOCAL_MODEL_COST_MAP": "True"}), \
@@ -274,7 +325,17 @@ class GraphRAGEngineTests(unittest.TestCase):
             self.assertEqual(calls[-1], "reduce")
             self.assertGreaterEqual(calls.count("map"), 1)
             self.assertEqual(out["usage"]["llm_calls"], len(calls))
+            if expected_reports is not None:
+                for report in expected_reports:
+                    rows = [row for row in map_rows if row[0] == str(report["community"])]
+                    self.assertEqual(len(rows), 1)
+                    self.assertIn(report["title"], rows[0])
+                    self.assertIn(report["full_content"], rows[0])
+                self.assertEqual(len(reduce_inputs), 1)
+                self.assertIn(point, reduce_inputs[0])
+            self.assertEqual(out["items"][0]["text"], answer)
             self.assertEqual(out["items"][0]["fields"]["cited_reports"], [cited])
             source = out["items"][1]
             read = peer.request("/v1/files/read", {"kbs": ["reviews"], "ref": source["ref"]})
             self.assertEqual(read["data"]["text"], index.units[source["fields"]["text_unit_id"]]["text"])
+            return out

@@ -76,4 +76,12 @@ python3 scripts/graphrag_peer.py --root /path/to/reviews --kb reviews \
 
 ## 离线检查
 
-在源码根目录运行 `python3 -m unittest discover -s scripts -p 'test_graphrag_peer.py'`。默认使用标准库和合成数据测试本地 HTTP 协议、引用与续读。设置 `XRAG_TEST_GRAPHRAG_PARQUET=1` 可启用 PyArrow 合成表测试。设置 `XRAG_TEST_GRAPHRAG_INDEX` 指向可信的索引目录可启用 SDK 测试，该测试替换分词器和模型并禁止网络连接。
+在源码根目录运行 `python3 -m unittest discover -s scripts -p 'test_graphrag_peer.py'`。默认使用标准库和合成数据测试本地 HTTP 协议、引用与续读。设置 `XRAG_TEST_GRAPHRAG_PARQUET=1` 可启用 PyArrow 合成表测试。
+
+在已安装 `graphrag==3.3.0` 和 PyArrow 的环境中，无需准备索引即可验证查询引擎。下面的命令在临时目录创建四张表，运行 Global Search 的分组与归并，检查两个社区同时进入上下文时，只回读回答所引用社区的原文。
+
+```bash
+XRAG_TEST_GRAPHRAG_SDK=1 python3 -m unittest discover -s scripts -p 'test_graphrag_peer.py' -v
+```
+
+要另测自己的索引，可将 `XRAG_TEST_GRAPHRAG_INDEX` 指向可信的四表目录。两项 SDK 测试可以同时运行，均替换分词器和模型并禁止网络连接。

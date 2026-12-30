@@ -3,7 +3,6 @@ package adapters
 import (
 	"context"
 	"encoding/json"
-	"fmt"
 	"github.com/BlueSkyXN/XRAG/core"
 	"sort"
 	"strings"
@@ -28,6 +27,12 @@ func (d *Direct) checkIdentity(ctx context.Context) (string, error) {
 	if d.Q == nil {
 		if d.Neo == nil || d.Origin == "" {
 			return "", core.Err("REF_ORIGIN_MISMATCH", "Neo4j direct requires an explicit origin_id", 409)
+		}
+		if d.Neo.Origin == "" {
+			d.Neo.Origin = d.Origin
+		}
+		if d.Neo.Origin != d.Origin {
+			return "", core.Err("REF_ORIGIN_MISMATCH", "graph binding identity changed", 409)
 		}
 		return d.Origin, nil
 	}
@@ -63,14 +68,31 @@ func (d *Direct) checkIdentity(ctx context.Context) (string, error) {
 	}
 	return origin, nil
 }
-func (d *Direct) point(p directPoint) (core.Chunk, error) {
-	var c core.Chunk
-	var m map[string]any
-	if json.Unmarshal(p.Payload, &c) != nil || json.Unmarshal(p.Payload, &m) != nil {
-		return c, core.Err("BACKEND_UNAVAILABLE", "invalid point payload", 503)
+
+// 全量扫描、元数据查询和引用回读使用同一套点身份检查。
+func decodeDirectPoint(p directPoint, collection string) (core.Chunk, string, error) {
+	var payload struct {
+		core.Chunk
+		Origin     string `json:"origin_id"`
+		Collection string `json:"physical_collection"`
 	}
-	if c.ID == "" || c.ID != p.ID || c.KB != d.KB || c.Edition == "" || c.Path == "" || c.FileHash == "" || m["origin_id"] != d.Origin || m["physical_collection"] != d.Collection {
-		return c, core.Err("REF_ORIGIN_MISMATCH", "point/collection identity mismatch", 409)
+	if json.Unmarshal(p.Payload, &payload) != nil {
+		return core.Chunk{}, "", core.Err("BACKEND_UNAVAILABLE", "invalid point payload", 503)
+	}
+	c := payload.Chunk
+	if c.ID == "" || c.ID != p.ID || c.KB == "" || c.Edition == "" || c.Path == "" || c.FileHash == "" || payload.Origin == "" || payload.Collection != collection {
+		return core.Chunk{}, "", core.Err("REF_ORIGIN_MISMATCH", "point/collection identity mismatch", 409)
+	}
+	return c, payload.Origin, nil
+}
+
+func (d *Direct) point(p directPoint) (core.Chunk, error) {
+	c, origin, err := decodeDirectPoint(p, d.Collection)
+	if err != nil {
+		return core.Chunk{}, err
+	}
+	if c.KB != d.KB || origin != d.Origin {
+		return core.Chunk{}, core.Err("REF_ORIGIN_MISMATCH", "point/collection identity mismatch", 409)
 	}
 	return c, nil
 }
@@ -148,7 +170,7 @@ func (d *Direct) HydrateItems(ctx context.Context, items []core.Item) ([]core.It
 		if err != nil {
 			return nil, err
 		}
-		if ref.Origin != d.Origin || c.KB != ref.KB || c.Path != ref.Path || c.Edition != ref.Edition || c.FileHash != ref.FileHash || (ref.Generation != "" && ref.Generation != c.Generation) {
+		if ref.Origin != d.Origin || !matchesDirectRef(c, ref) {
 			return nil, core.Err("REF_IDENTITY_MISMATCH", "saved point identity changed", 409)
 		}
 		out[i].Text = c.Text
@@ -164,26 +186,31 @@ func (d *Direct) ViewFromReferences(ctx context.Context, refs []core.Ref) (core.
 		return v, e
 	}
 	ids := []string{}
-	expected := map[string]core.Ref{}
 	for _, r := range refs {
 		if r.Origin != origin || r.KB != d.KB || r.ChunkID == "" {
 			return v, core.Err("REF_ORIGIN_MISMATCH", "scope is not a chunk scope in this binding", 409)
 		}
 		ids = append(ids, r.ChunkID)
-		expected[r.ChunkID] = r
 	}
-	cs, e := d.fetchChunks(ctx, core.Unique(ids), false)
+	ids = core.Unique(ids)
+	cs, e := d.fetchChunks(ctx, ids, false)
 	if e != nil {
 		return v, e
 	}
-	if len(cs) != len(expected) {
+	if len(cs) != len(ids) {
 		return v, core.Err("HANDLE_STALE", "saved scope lost a point", 409)
 	}
-	for _, c := range cs {
-		r := expected[c.ID]
-		if c.Path != r.Path || c.Edition != r.Edition || c.FileHash != r.FileHash {
+	// 同一个块只向后端请求一次，但需分别核对每条引用。
+	positions := make(map[string]int, len(cs))
+	for i := range cs {
+		positions[cs[i].ID] = i
+	}
+	for _, r := range refs {
+		if i, ok := positions[r.ChunkID]; !ok || !matchesDirectRef(cs[i], r) {
 			return v, core.Err("REF_IDENTITY_MISMATCH", "scope point changed", 409)
 		}
+	}
+	for _, c := range cs {
 		v.Documents = append(v.Documents, chunkDocument(c))
 	}
 	return v, nil
@@ -207,49 +234,29 @@ func (d *Direct) QueryView(ctx context.Context, kbs []string, refs []core.Ref, w
 		}
 		return v, e
 	}
-	var offset any
-	seenOffsets := map[string]bool{}
-	seenPoints := map[string]bool{}
+	var pages qdrantScroll
 	for {
-		var res struct {
-			Result struct {
-				Points []directPoint `json:"points"`
-				Next   any           `json:"next_page_offset"`
-			} `json:"result"`
-		}
 		body := map[string]any{"filter": map[string]any{"must": []any{map[string]any{"key": "kb", "match": map[string]any{"value": d.KB}}, map[string]any{"key": "origin_id", "match": map[string]any{"value": origin}}}}, "limit": 256, "with_payload": directMetadataFields, "with_vector": false}
-		if offset != nil {
-			body["offset"] = offset
+		points, err := pages.page(ctx, d.Q, d.Collection, body)
+		if err != nil {
+			return core.View{}, err
 		}
-		if e = d.Q.call(ctx, "POST", "/collections/"+d.Collection+"/points/scroll", body, &res); e != nil {
-			return v, e
-		}
-		for _, p := range res.Result.Points {
-			if seenPoints[p.ID] {
-				return v, core.Err("BACKEND_UNAVAILABLE", "duplicate point in live scroll", 503)
-			}
-			seenPoints[p.ID] = true
+		for _, p := range points {
 			c, er := d.point(p)
 			if er != nil {
-				return v, er
+				return core.View{}, er
 			}
 			if c.MentionNames == nil {
-				return v, core.Err("PAYLOAD_SCHEMA_UNSUPPORTED", "rebuild with demo8 metadata before compact direct graph queries", 409)
+				return core.View{}, core.Err("PAYLOAD_SCHEMA_UNSUPPORTED", "rebuild with demo8 metadata before compact direct graph queries", 409)
 			}
 			v.Documents = append(v.Documents, chunkDocument(c))
 			if len(v.Documents) > 200000 {
-				return v, core.Err("VIEW_TOO_LARGE", "direct metadata exceeds 200000 points; narrow the binding", 422)
+				return core.View{}, core.Err("VIEW_TOO_LARGE", "direct metadata exceeds 200000 points; narrow the binding", 422)
 			}
 		}
-		if res.Result.Next == nil {
+		if pages.next == nil {
 			break
 		}
-		key := fmt.Sprint(res.Result.Next)
-		if seenOffsets[key] {
-			return v, core.Err("BACKEND_UNAVAILABLE", "repeating backend cursor", 503)
-		}
-		seenOffsets[key] = true
-		offset = res.Result.Next
 	}
 	return v, nil
 }
@@ -335,6 +342,7 @@ func (d *Direct) selectIndex(ctx context.Context, action string, q core.Request,
 		filter["must"] = append(filter["must"].([]any), map[string]any{"has_id": ids})
 	}
 	var pts []directPoint
+	var generation string
 	metric := core.Unknown("chunks", "live backend query")
 	out.Metric = &metric
 	if action == "search.lexical" {
@@ -342,16 +350,10 @@ func (d *Direct) selectIndex(ctx context.Context, action string, q core.Request,
 		if len(vec.Indices) == 0 {
 			return out, core.Err("INVALID_ARGUMENT", "query needs at least one term", 400)
 		}
-		var res struct {
-			Result struct {
-				Points []directPoint `json:"points"`
-			} `json:"result"`
-		}
-		e = d.Q.call(ctx, "POST", "/collections/"+d.Collection+"/points/query", map[string]any{"using": core.LexicalVectorName, "query": vec, "filter": filter, "limit": min(core.DefaultAskCandidateWindow, capacity), "with_payload": directMetadataFields, "with_vector": false}, &res)
+		pts, e = d.Q.queryPoints(ctx, d.Collection, map[string]any{"using": core.LexicalVectorName, "query": vec, "filter": filter, "limit": min(core.DefaultAskCandidateWindow, capacity), "with_payload": directMetadataFields, "with_vector": false})
 		if e != nil {
 			return out, e
 		}
-		pts = res.Result.Points
 	} else if action == "search.semantic" {
 		if d.Q.Embed == nil {
 			return out, core.Err("CAPABILITY_UNAVAILABLE", "direct semantic requires its matching embedding model", 422)
@@ -360,65 +362,44 @@ func (d *Direct) selectIndex(ctx context.Context, action string, q core.Request,
 		if er != nil {
 			return out, er
 		}
-		var res struct {
-			Result struct {
-				Points []directPoint `json:"points"`
-			} `json:"result"`
-		}
-		e = d.Q.call(ctx, "POST", "/collections/"+d.Collection+"/points/query", map[string]any{"query": vec[0], "filter": filter, "limit": min(core.DefaultAskCandidateWindow, capacity), "with_payload": directMetadataFields, "with_vector": false}, &res)
+		generation = d.Q.Embed.Config.SemanticID()
+		pts, e = d.Q.queryPoints(ctx, d.Collection, map[string]any{"query": vec[0], "filter": filter, "limit": min(core.DefaultAskCandidateWindow, capacity), "with_payload": directMetadataFields, "with_vector": false})
 		if e != nil {
 			return out, e
 		}
-		pts = res.Result.Points
 		out.Approximate = true
 	} else {
 		must := filter["must"].([]any)
 		filter["must"] = append(must, map[string]any{"key": "text", "match": map[string]any{"text": q.Q}})
-		var offset any
-		seen := map[string]bool{}
+		var pages qdrantScroll
 		for len(pts) <= capacity {
-			var res struct {
-				Result struct {
-					Points []directPoint `json:"points"`
-					Next   any           `json:"next_page_offset"`
-				} `json:"result"`
-			}
 			body := map[string]any{"filter": filter, "limit": min(256, capacity+1-len(pts)), "with_payload": directMetadataFields, "with_vector": false}
-			if offset != nil {
-				body["offset"] = offset
+			points, err := pages.page(ctx, d.Q, d.Collection, body)
+			if err != nil {
+				return out, err
 			}
-			if e = d.Q.call(ctx, "POST", "/collections/"+d.Collection+"/points/scroll", body, &res); e != nil {
-				return out, e
-			}
-			pts = append(pts, res.Result.Points...)
-			if res.Result.Next == nil {
+			pts = append(pts, points...)
+			if pages.next == nil {
 				break
 			}
-			key := fmt.Sprint(res.Result.Next)
-			if seen[key] {
-				return out, core.Err("BACKEND_UNAVAILABLE", "repeating backend cursor", 503)
-			}
-			seen[key] = true
-			offset = res.Result.Next
 		}
 	}
 	allowed := map[string]bool{}
 	for _, id := range ids {
 		allowed[id] = true
 	}
-	seen := map[string]bool{}
 	per := map[string]int{}
+	items := []core.Item{}
 	for _, p := range pts {
 		if ids != nil && !allowed[p.ID] {
 			return out, core.Err("BACKEND_FILTER_MISMATCH", "backend returned a candidate outside the requested scope", 503)
 		}
-		if seen[p.ID] {
-			return out, core.Err("BACKEND_UNAVAILABLE", "duplicate candidate", 503)
-		}
-		seen[p.ID] = true
 		c, er := d.point(p)
 		if er != nil {
 			return out, er
+		}
+		if generation != "" && c.Generation != generation {
+			return out, core.Err("MODEL_MISMATCH", "Qdrant point uses a different embedding profile", 409)
 		}
 		ok, er := core.MatchesFilters(c, q.Filters)
 		if er != nil {
@@ -441,8 +422,9 @@ func (d *Direct) selectIndex(ctx context.Context, action string, q core.Request,
 		} else if action == "search.lexical" {
 			it.Ranking = "qdrant_bm25"
 		}
-		out.Items = append(out.Items, it)
+		items = append(items, it)
 	}
+	out.Items = items
 	out.SelectedTotal = len(out.Items)
 	if len(pts) > capacity {
 		out.SelectedTotal = max(out.SelectedTotal, capacity+1)

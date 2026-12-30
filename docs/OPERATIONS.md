@@ -58,6 +58,28 @@ Git 不 checkout，不读取未提交修改，不执行仓库 hooks，不展开�
 
 构建按 KB 互斥；触发来源通知后构建的是整个 KB。配置模型后，这些操作可能产生外部调用。`--wait` 超时只结束客户端等待，需另行取消后台任务。详情包含文件结果、edition、Git commit、触发原因与用量；最多 1,000 项文件详情和 100 条触发记录。
 
+## 检查重复查询和任务等待
+
+在源码根目录用 Python 3.11+ 运行[只读诊断脚本](../scripts/backend_diagnostics.py)。将 `team` 换成已配置的 Server profile。脚本执行 `trace list` 和 `jobs list`，只输出汇总，不重跑查询或任务。
+
+```bash
+python3 scripts/backend_diagnostics.py --client ./bin/xrag --profile team --window-seconds 300
+```
+
+先看 `queries.comparable`。脚本只比较关键词、语义和 `+ask` 返回的非空第一页，要求该页的每条记录都能定位文件版和块。外部路线、失败或执行不完整的请求不参与。Server 先取最多 100 条有效查询记录和最近 200 个任务，再按权限筛选，因此这两组样本的时间范围可能不同。
+
+翻到第二页后，Server 可能用翻页请求覆盖同一查询 ID 的原始记录。此时可比较的查询数可能减少，请勿用这些样本统计全部访问量。
+
+| 指标 | 读法 |
+|---|---|
+| `repeated_request` | 在可比较记录中，同一身份、库范围、撤回版本、动作和请求参数再次出现，且与上一次间隔不超过指定秒数 |
+| `same_page`、`changed_page`、`ambiguous_order` | 比较两次返回的文件版和块 ID 顺序。同一秒内出现不同页面时，受影响的比较单列为顺序不明。这三项之和等于 `repeated_request` |
+| `semantic_on_same_page` | 页面相同且可以确认再次执行了语义路线的次数。结合模型用量判断重复计算成本 |
+| `jobs.states`、`oldest_queued_seconds` | 各状态的任务数，以及按本机时间估算的最长首次排队秒数。恢复任务没有重新入队时间，不参与当前等待时长计算 |
+| `start_wait_p95_seconds`、`retried` | 已启动任务从创建到首次执行的等待时间 P95，以及执行尝试超过一次的任务数 |
+
+缺少等待样本时，对应时间为 `null`。判断是否值得引入 Redis 前，还需要核对跨实例复用量、版本失效和高峰排队情况。重复页只能说明两次返回的成员一致，`cache_hit_rate` 和 `cross_instance_reuse` 在现有记录里无法测量，均返回 `null`。
+
 ## 持续更新
 
 ```mermaid
