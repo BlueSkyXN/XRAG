@@ -560,7 +560,7 @@ var (
 	sectionOrdinal    = regexp.MustCompile(`^(?:第` + sectionNumeral + `[章节][.、:：]?|\p{N}+(?:\.\p{N}+)*[.、\p{Pe}\s]+|\p{Ps}` + sectionNumeral + `\p{Pe}|` + sectionNumeral + `、)\s*`)
 	sectionNumberMark = regexp.MustCompile(`^` + sectionNumberPattern)
 	bodyNumberMark    = regexp.MustCompile(sectionNumberPattern)
-	bodyQualifier     = regexp.MustCompile(`(?:\p{L}+区|\p{Ps}\p{L}+\p{Pe}|\p{L}、)[\s\p{Zs}:：\p{Ps}-]*$`)
+	bodyQualifier     = regexp.MustCompile(`(\p{L}+区|\p{Ps}\p{L}+\p{Pe}|\p{L}+、)[\s\p{Zs}:：\p{Ps}-]*$`)
 	sectionIDPrefix   = regexp.MustCompile(`\p{L}+$`)
 	sectionIDSuffix   = regexp.MustCompile(`^[\p{P}\s\p{Zs}]*(\p{L}+)`)
 	sectionLetterID   = regexp.MustCompile(`^(?:[a-z]+[-_.])?[a-z]$`)
@@ -1909,6 +1909,27 @@ func readbackSlotLimit(plan QueryPlan, existing int) (detail, next string) {
 	return "", ""
 }
 
+// 先取完整限定再比较。“6号泵、7号泵”中的“号泵”属于上一项，不能截出“泵、”作为限定。
+func conflictingBodyQualifier(before, prefix string) bool {
+	if prefix == "" {
+		return false
+	}
+	match := bodyQualifier.FindStringSubmatch(before)
+	if match == nil || sectionOrdinal.MatchString(match[1]) {
+		return false
+	}
+	mark := match[1]
+	name := strings.TrimFunc(mark, sectionSeparator)
+	if strings.HasSuffix(mark, "、") && utf8.RuneCountInString(name) != 1 {
+		return false
+	}
+	// 裸分区可能紧跟因果谓语。只在明确的分界处截取，括注和地名本身必须完整对应。
+	if strings.HasSuffix(mark, "区") && (strings.HasSuffix(name, "造成"+prefix) || strings.HasSuffix(name, "影响"+prefix)) {
+		return false
+	}
+	return name != prefix
+}
+
 // 标题可带分区，首轮正文可能只写“造成7号泵停机”。省略分区只用于保留已有依据，
 // 不用于选取补查候选，数字仍须整词匹配。
 func mentionsSectionID(body string, id sectionID) bool {
@@ -1919,14 +1940,9 @@ func mentionsSectionID(body string, id sectionID) bool {
 			if body[span[0]:span[1]] != number || !strings.HasPrefix(strings.TrimLeftFunc(body[span[1]:], sectionSeparator), id.suffix) {
 				continue
 			}
-			// 只核对紧邻编号的明确分区或括注，不能把“造成”等叙述文字当作分区。
-			if prefix != "" {
-				mark := bodyQualifier.FindString(body[:span[0]])
-				if mark != "" && !sectionOrdinal.MatchString(mark) && !strings.HasSuffix(strings.TrimFunc(mark, sectionSeparator), prefix) {
-					continue
-				}
+			if !conflictingBodyQualifier(body[:span[0]], prefix) {
+				return true
 			}
-			return true
 		}
 		return false
 	}
