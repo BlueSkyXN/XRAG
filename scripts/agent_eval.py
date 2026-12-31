@@ -39,7 +39,7 @@ import route_eval as reval
 ROOT = SCRIPT_DIR.parent
 AGENT_CASES_PATH = ROOT / 'examples/route-eval/agent_cases.json'
 SKILL_PATH = ROOT / 'skills/xrag-retrieval/SKILL.md'
-HARNESS_REVISION = '2026-12-31.c4.19'
+HARNESS_REVISION = '2026-12-31.c4.20'
 
 FAILURE_CATEGORIES = (
     'not_found',
@@ -2861,10 +2861,12 @@ class Grader:
         failures: list[str] = []
         stages: list[str] = []
 
-        # Count task where positive count had zero retrieved evidence
+        # 正数统计要有来源。首页可能只有题面允许的另一份样本，必需证据仍由第 1 步逐项核对。
         if expected_count is not None and expected_count.get('value', 0) > 0 and required_ev:
             if not any(ev['path'] in retrieved_paths for ev in required_ev):
-                any_not_found = True
+                samples = {p: citations_by_path[p] for p in expected_cits & cited_set}
+                if not self._read_count_sample(trace, scope, expected_count, samples):
+                    any_not_found = True
 
         if any_not_found:
             failures.append('not_found')
@@ -3232,6 +3234,36 @@ class Grader:
                     return True
         return False
 
+    def _read_count_sample(self, trace: list[ToolCallRecord], scope: dict | None, expected: dict,
+                           citations: dict[str, list[dict]]) -> bool:
+        """替代样本须来自对应的严格统计，并回读命中引用或同版全文。"""
+        if not scope or not citations:
+            return False
+        for index, rec in self._count_results(trace, expected, scope):
+            for hit in rec.chunk_entries:
+                edition = _source_edition(hit)
+                if not edition or edition[0] not in scope['kbs'] or not hit.get('ref'):
+                    continue
+                cited = citations.get(canonical_path(hit['path'], self.path_prefix))
+                if not cited:
+                    continue
+                reads = (rd for call in trace[index + 1:] if call.ok and call.tool == 'files_read'
+                         for rd in call.read_entries)
+                for rd in reads:
+                    if _source_edition(rd) != edition or not rd.get('ref'):
+                        continue
+                    if rd['ref'] != hit['ref'] and not rd.get('whole_document'):
+                        continue
+                    # 只读了标题开头不能核实样本。可读回命中块，也可直接定位到所查字面。
+                    body = (rd.get('text') or '').strip()
+                    text = (hit.get('text') or '').strip()
+                    complete = text and not hit.get('content_truncated') and text in body
+                    if not complete and not (body in text and self._question_attempt(body, scope)):
+                        continue
+                    if any(c.get('ref') in (None, hit['ref'], rd['ref']) for c in cited):
+                        return True
+        return False
+
     def _trace_supports_count(self, trace: list[ToolCallRecord], group: ControlGroupSpec,
                               expected_count: dict[str, Any], scope: dict | None = None) -> bool:
         want_val = expected_count['value']
@@ -3240,7 +3272,10 @@ class Grader:
         if group.surface_kind == 'fs_rg':
             members = self._fs_members(trace, scope or {})
             return want_scope == 'corpus' and want_unit == 'files' and members is not None and len(members) == want_val
+        return any(self._count_results(trace, expected_count, scope))
 
+    def _count_results(self, trace: list[ToolCallRecord], expected_count: dict, scope: dict | None):
+        want_scope = expected_count.get('scope', 'corpus')
         for index, rec in enumerate(trace):
             if not rec.ok or rec.tool not in ('search_keyword', 'files_tree', 'files_grep', 'data_aggregate'):
                 continue
@@ -3252,18 +3287,17 @@ class Grader:
             if scope and not self._matches_scope(trace, index, scope):
                 continue
             if self._record_matches_count(rec, expected_count):
-                return True
-        return False
+                yield from self._result_pages(trace, index)
 
     @staticmethod
-    def _complete_pages(trace: list[ToolCallRecord], index: int) -> list[ToolCallRecord]:
-        # 只能用同一次检索返回的游标逐页补齐，其他查询没有下一页不能替它证明完整。
-        rec = trace[index]
-        pages = [rec]
-        for nxt in trace[index + 1:]:
-            page = pages[-1]
+    def _result_pages(trace: list[ToolCallRecord], index: int):
+        # 只跟随同一次检索的游标。核实统计样本不要求读完全部页面。
+        page = rec = trace[index]
+        yield index, page
+        for i in range(index + 1, len(trace)):
             if not page.next_cursor or page.cache_complete is False:
                 break
+            nxt = trace[i]
             if not nxt.ok or nxt.tool != 'results_page' or nxt.arguments.get('cursor') != page.next_cursor:
                 continue
             if not rec.raw_meta.get('result_id') or nxt.raw_meta.get('result_id') != rec.raw_meta['result_id']:
@@ -3272,7 +3306,12 @@ class Grader:
                 continue
             if nxt.total != rec.total or not reval.exact_total_for_scope(nxt.total or {}, nxt.coverage or {}):
                 continue
-            pages.append(nxt)
+            page = nxt
+            yield i, page
+
+    @staticmethod
+    def _complete_pages(trace: list[ToolCallRecord], index: int) -> list[ToolCallRecord]:
+        pages = [page for _, page in Grader._result_pages(trace, index)]
         last = pages[-1]
         if last.next_cursor or last.cache_complete is False or (last.coverage or {}).get('display_truncated'):
             return []
