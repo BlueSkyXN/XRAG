@@ -152,11 +152,17 @@ func TestStrictIdentifierBoundaries(t *testing.T) {
 		"bold.md":   "__API_KEY__.",
 		"long.md":   "PRE_E203 E203.1 E203-1 E203_1 PRE_API_KEY API_KEY_BACKUP API_KEY_",
 		"split.md":  "API-KEY API.KEY API KEY E-203",
+		"number.md": "# 设备203告警\n独立编号。",
+		"point.md":  "203. 记录。",
+		"part.md":   "设备203.1告警，E-203 203_1 203-1。",
 	}
 	for _, e := range retrievalEngines(t, docs) {
 		scope := run(t, e, "files.tree", core.Request{SaveScope: "required"})
 		for _, within := range []string{"", scope.Handle} {
-			for q, want := range map[string][]string{"E203": {"plain.md", "anchor.md"}, "API_KEY": {"plain.md", "em.md", "bold.md"}} {
+			for q, want := range map[string][]string{
+				"E203": {"plain.md", "anchor.md"}, "API_KEY": {"plain.md", "em.md", "bold.md"},
+				"203.": {"number.md", "point.md"}, "设备203告警": {"number.md"},
+			} {
 				got := run(t, e, "search.keyword", core.Request{Q: q, Within: within, CountBy: "files", RequireComplete: true})
 				if got.Returned != len(want) || *got.Total.Value != len(want) || *got.MatchedChunks != len(want) {
 					t.Errorf("%s %s: want %v, got %d files and %d chunks", e.Mode, q, want, *got.Total.Value, *got.MatchedChunks)
@@ -165,6 +171,29 @@ func TestStrictIdentifierBoundaries(t *testing.T) {
 					if !slices.Contains(want, hit.Path) {
 						t.Errorf("%s %s: unexpected hit in %s", e.Mode, q, hit.Path)
 					}
+				}
+			}
+		}
+	}
+}
+
+func TestStrictNumericToken(t *testing.T) {
+	docs := map[string]string{"number.md": "203", "code.md": "E-203", "decimal.md": "203.1"}
+	for _, e := range retrievalEngines(t, docs) {
+		scope := run(t, e, "files.tree", core.Request{SaveScope: "required"})
+		if scope.Handle == "" {
+			t.Fatal("missing tree scope")
+		}
+		for _, within := range []string{"", scope.Handle} {
+			for path, q := range docs {
+				got := run(t, e, "search.keyword", core.Request{Q: q, Within: within, CountBy: "files", RequireComplete: true})
+				if got.Total.Value == nil || *got.Total.Value != 1 || got.MatchedChunks == nil || *got.MatchedChunks != 1 || len(got.Items) != 1 || got.Items[0].Path != path {
+					t.Errorf("%s within=%t q=%s: want only %s, got %s / %s chunks", e.Mode, within != "", q, path, core.JSON(got.Total), core.JSON(got.MatchedChunks))
+					continue
+				}
+				read := run(t, e, "files.read", core.Request{Ref: got.Items[0].Ref}).Data.(core.ReadData)
+				if read.Path != path || read.Text != q || read.Edition != got.Items[0].Edition {
+					t.Errorf("%s q=%s: wrong source %s %q", e.Mode, q, read.Path, read.Text)
 				}
 			}
 		}
