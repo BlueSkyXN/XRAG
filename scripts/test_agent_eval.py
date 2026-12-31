@@ -880,6 +880,29 @@ class FailureAttributionTest(unittest.TestCase):
                 search.arguments['q'] = 'CTR-770'
                 self.assertFalse(grade(search, read())['passed'])
 
+    def test_count_sample_uses_the_read_text_even_when_the_hit_is_clipped(self):
+        case = CASES_BY_ID['agent-count-02']
+        listed = ['manual/' + p for p in case['rubric']['expected_citations']]
+        tree = _make_record(tool='files_tree', arguments={'kbs': ['demo']}, retrieved_paths=listed)
+        for path in listed:
+            hit = {'kb': 'demo', 'path': path, 'edition_id': 'ed', 'ref': 'hit', 'kind': 'chunk',
+                   'text': '#', 'content_truncated': True}
+            search = _make_record(arguments={'kbs': ['demo'], 'q': 'CTR-77', 'max_chars': 1},
+                                  total=_exact_total(5, 'chunks'), retrieved_paths=[path], chunk_entries=[hit])
+            sub = ae.AgentSubmission(verdict='answered', answer='5 chunks', citations=[{'path': path, 'ref': 'hit'}],
+                                     count_claim={'value': 5, 'unit': 'chunks', 'scope': 'corpus', 'complete': True, 'exact': True})
+            for text, whole, valid in [('# 巡检\nCTR-77 正常。', False, True), ('CTR-77', False, True),
+                                       ('# 巡检\nCTR-77 正常。', True, True), ('#', False, False),
+                                       ('CTR-770', False, False), ('CTR-77.1', False, False),
+                                       ('CTR-77-1', False, False), ('', False, False), (None, False, False)]:
+                read = {**hit, 'ref': 'doc' if whole else 'hit', 'whole_document': whole, 'text': text}
+                calls = [] if text is None else [_make_record(tool='files_read', read_entries=[read], retrieved_paths=[path])]
+                for before in ([], [tree]):
+                    with self.subTest(path=path, text=text, whole=whole, listed=bool(before)):
+                        result = self.grader.grade(case, sub, before + [search] + calls, self.group_c, self.budget)
+                        self.assertTrue(result['count_ok'])
+                        self.assertEqual(valid, result['passed'], result['failure_attributions'])
+
     def test_count_sample_on_a_linked_page_needs_its_own_read(self):
         case = CASES_BY_ID['agent-count-02']
         path = 'manual/stats/inspection-03.md'

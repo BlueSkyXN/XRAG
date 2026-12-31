@@ -39,7 +39,7 @@ import route_eval as reval
 ROOT = SCRIPT_DIR.parent
 AGENT_CASES_PATH = ROOT / 'examples/route-eval/agent_cases.json'
 SKILL_PATH = ROOT / 'skills/xrag-retrieval/SKILL.md'
-HARNESS_REVISION = '2026-12-31.c4.20'
+HARNESS_REVISION = '2026-12-31.c4.21'
 
 FAILURE_CATEGORIES = (
     'not_found',
@@ -2861,12 +2861,15 @@ class Grader:
         failures: list[str] = []
         stages: list[str] = []
 
-        # 正数统计要有来源。首页可能只有题面允许的另一份样本，必需证据仍由第 1 步逐项核对。
+        # 块数和样本正文分别核验。浏览目录只能证明见过文件名，不能代替同一检索的命中块。
         if expected_count is not None and expected_count.get('value', 0) > 0 and required_ev:
-            if not any(ev['path'] in retrieved_paths for ev in required_ev):
+            if expected_count['unit'] == 'chunks' and group.surface_kind != 'fs_rg':
                 samples = {p: citations_by_path[p] for p in expected_cits & cited_set}
-                if not self._read_count_sample(trace, scope, expected_count, samples):
+                inline = [] if require_explicit_read else required_ev
+                if not self._read_count_sample(trace, scope, expected_count, samples, inline):
                     any_not_found = True
+            elif not any(ev['path'] in retrieved_paths for ev in required_ev):
+                any_not_found = True
 
         if any_not_found:
             failures.append('not_found')
@@ -3235,18 +3238,32 @@ class Grader:
         return False
 
     def _read_count_sample(self, trace: list[ToolCallRecord], scope: dict | None, expected: dict,
-                           citations: dict[str, list[dict]]) -> bool:
-        """替代样本须来自对应的严格统计，并回读命中引用或同版全文。"""
+                           citations: dict[str, list[dict]], inline: list[dict]) -> bool:
+        """题面锚点可由完整命中块直接提供。其他样本或截断的块需要同版回读。"""
         if not scope or not citations:
             return False
+        codes = {q.casefold() for q in scope.get('queries', []) if reval.extract_code_identifiers(q) == [q]}
+
+        def supports_query(text):
+            # 编号沿用原有完整词元边界，不能把带版本后缀的近似编号当成查询依据。
+            if codes:
+                return any(code.casefold() in codes for code in reval.extract_code_identifiers(text))
+            return self._question_attempt(text, scope)
+
         for index, rec in self._count_results(trace, expected, scope):
             for hit in rec.chunk_entries:
                 edition = _source_edition(hit)
                 if not edition or edition[0] not in scope['kbs'] or not hit.get('ref'):
                     continue
-                cited = citations.get(canonical_path(hit['path'], self.path_prefix))
+                path = canonical_path(hit['path'], self.path_prefix)
+                cited = citations.get(path)
                 if not cited:
                     continue
+                text = (hit.get('text') or '').strip()
+                clipped = hit.get('content_truncated')
+                if (not clipped and supports_query(text) and any(ev['path'] == path and ev['anchor'] in text for ev in inline)
+                        and any(c.get('ref') in (None, hit['ref']) for c in cited)):
+                    return True
                 reads = (rd for call in trace[index + 1:] if call.ok and call.tool == 'files_read'
                          for rd in call.read_entries)
                 for rd in reads:
@@ -3254,11 +3271,11 @@ class Grader:
                         continue
                     if rd['ref'] != hit['ref'] and not rd.get('whole_document'):
                         continue
-                    # 只读了标题开头不能核实样本。可读回命中块，也可直接定位到所查字面。
+                    # 截断预览可能仅有标题首字符，须直接在回读正文中核实查询条件。
                     body = (rd.get('text') or '').strip()
-                    text = (hit.get('text') or '').strip()
-                    complete = text and not hit.get('content_truncated') and text in body
-                    if not complete and not (body in text and self._question_attempt(body, scope)):
+                    if not supports_query(body):
+                        continue
+                    if not clipped and text not in body and body not in text:
                         continue
                     if any(c.get('ref') in (None, hit['ref'], rd['ref']) for c in cited):
                         return True
