@@ -886,6 +886,11 @@ func TestScheduleBaselineMentionsSubject(t *testing.T) {
 		{"han_longer", "## （十一）号泵现象", "## （十一）号泵原因", "## 现场记录\n原因：二十一号泵的屏幕供电异常。", false},
 		{"han_other_device", "## （十一）号泵现象", "## （十一）号泵原因", "## 现场记录\n原因：（十一）号阀的屏幕供电异常。", false},
 		{"qualified_pump", "## （东）7号泵故障现象", "## （东）7 号泵原因", "## （东）8 号泵原因\n8 号泵过载造成7 号泵屏幕熄灭。", true},
+		{"other_district", "## 东区7号泵现象", "## 东区7号泵原因", "## 现场记录\n原因：西区7号泵的屏幕供电异常。", false},
+		{"same_district", "## 东区7号泵现象", "## 东区7号泵原因", "## 现场记录\n原因：东区7号泵的屏幕供电异常。", true},
+		{"omitted_district", "## 东区7号泵现象", "## 东区7号泵原因", "## 现场记录\n原因：接触器断开造成7号泵屏幕熄灭。", true},
+		{"other_district_brackets", "## （东）7号泵现象", "## （东）7号泵原因", "## 现场记录\n原因：（西）7号泵的屏幕供电异常。", false},
+		{"both_districts", "## 东区7号泵现象", "## 东区7号泵原因", "## 现场记录\n原因：西区7号泵振动影响东区7号泵的屏幕供电。", true},
 		{"qualified_other_number", "## （东）7号泵故障现象", "## （东）7 号泵原因", "## （东）8 号泵原因\n17 号泵的屏幕异常与供电有关。", false},
 		{"other_pump", "## 1 号泵现象", "## 1 号泵原因", "## 2 号泵原因\n11 号泵的屏幕异常与供电有关。", false},
 		{"longer_number", "## P-401 现象", "## P-401 原因", "## P-402 原因\nP-4010 的屏幕异常与电源故障有关。", false},
@@ -913,7 +918,7 @@ func TestScheduleBaselineMentionsSubject(t *testing.T) {
 						t.Fatal("首轮依据正文引用了当前对象，不应被替换")
 					}
 				} else if rep.Readback == nil || got.Items[1].Ref != rep.Readback.AddedChunkRef || got.Items[1].Text != nearby {
-					t.Fatal("不得把较长编号的前缀当作当前对象")
+					t.Fatal("不同编号或分区的记录不应挡住当前对象的依据")
 				}
 				read := run(t, e, "files.read", core.Request{Ref: got.Items[1].Ref}).Data.(core.ReadData)
 				if read.Text != got.Items[1].Text || read.Edition != base.Items[0].Edition || read.FileHash != base.Items[0].FileHash {

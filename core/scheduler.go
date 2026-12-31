@@ -560,6 +560,7 @@ var (
 	sectionOrdinal    = regexp.MustCompile(`^(?:第` + sectionNumeral + `[章节][.、:：]?|\p{N}+(?:\.\p{N}+)*[.、\p{Pe}\s]+|\p{Ps}` + sectionNumeral + `\p{Pe}|` + sectionNumeral + `、)\s*`)
 	sectionNumberMark = regexp.MustCompile(`^` + sectionNumberPattern)
 	bodyNumberMark    = regexp.MustCompile(sectionNumberPattern)
+	bodyQualifier     = regexp.MustCompile(`(?:\p{L}+区|\p{Ps}\p{L}+\p{Pe}|\p{L}、)[\s\p{Zs}:：\p{Ps}-]*$`)
 	sectionIDPrefix   = regexp.MustCompile(`\p{L}+$`)
 	sectionIDSuffix   = regexp.MustCompile(`^[\p{P}\s\p{Zs}]*(\p{L}+)`)
 	sectionLetterID   = regexp.MustCompile(`^(?:[a-z]+[-_.])?[a-z]$`)
@@ -1913,10 +1914,19 @@ func readbackSlotLimit(plan QueryPlan, existing int) (detail, next string) {
 func mentionsSectionID(body string, id sectionID) bool {
 	if strings.HasPrefix(id.suffix, "号") {
 		number := strings.TrimLeftFunc(id.key, unicode.IsLetter)
+		prefix := strings.TrimSuffix(id.key, number)
 		for _, span := range schedExtTokenRE.FindAllStringIndex(body, -1) {
-			if body[span[0]:span[1]] == number && strings.HasPrefix(strings.TrimLeftFunc(body[span[1]:], sectionSeparator), id.suffix) {
-				return true
+			if body[span[0]:span[1]] != number || !strings.HasPrefix(strings.TrimLeftFunc(body[span[1]:], sectionSeparator), id.suffix) {
+				continue
 			}
+			// 只核对紧邻编号的明确分区或括注，不能把“造成”等叙述文字当作分区。
+			if prefix != "" {
+				mark := bodyQualifier.FindString(body[:span[0]])
+				if mark != "" && !sectionOrdinal.MatchString(mark) && !strings.HasSuffix(strings.TrimFunc(mark, sectionSeparator), prefix) {
+					continue
+				}
+			}
+			return true
 		}
 		return false
 	}
