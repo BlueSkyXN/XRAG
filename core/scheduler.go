@@ -1910,41 +1910,82 @@ func readbackSlotLimit(plan QueryPlan, existing int) (detail, next string) {
 }
 
 // 先取完整限定再比较。“6号泵、7号泵”中的“号泵”属于上一项，不能截出“泵、”作为限定。
-func conflictingBodyQualifier(before, prefix string) bool {
-	if prefix == "" {
-		return false
-	}
+func sectionQualifier(before string) (name string, marked bool) {
 	match := bodyQualifier.FindStringSubmatch(before)
 	if match == nil || sectionOrdinal.MatchString(match[1]) {
-		return false
+		return "", false
 	}
 	mark := match[1]
-	name := strings.TrimFunc(mark, sectionSeparator)
-	if strings.HasSuffix(mark, "、") && utf8.RuneCountInString(name) != 1 {
-		return false
+	name = strings.TrimFunc(mark, sectionSeparator)
+	if strings.HasSuffix(mark, "、") && !strings.HasSuffix(name, "区") && utf8.RuneCountInString(name) != 1 {
+		return "", false
 	}
-	// 裸分区可能紧跟因果谓语。只在明确的分界处截取，括注和地名本身必须完整对应。
-	if strings.HasSuffix(mark, "区") && (strings.HasSuffix(name, "造成"+prefix) || strings.HasSuffix(name, "影响"+prefix)) {
-		return false
-	}
-	return name != prefix
+	return name, !strings.HasSuffix(mark, "区") || strings.ContainsAny(match[0][len(mark):], ":：-")
 }
 
-// 标题可带分区，首轮正文可能只写“造成7号泵停机”。省略分区只用于保留已有依据，
-// 不用于选取补查候选，数字仍须整词匹配。
-func mentionsSectionID(body string, id sectionID) bool {
-	if strings.HasPrefix(id.suffix, "号") {
-		number := strings.TrimLeftFunc(id.key, unicode.IsLetter)
-		prefix := strings.TrimSuffix(id.key, number)
-		for _, span := range schedExtTokenRE.FindAllStringIndex(body, -1) {
-			if body[span[0]:span[1]] != number || !strings.HasPrefix(strings.TrimLeftFunc(body[span[1]:], sectionSeparator), id.suffix) {
-				continue
+// 只认本次固定版本回读中的独立标题或明确标注，不借用别的文件或普通叙述。
+func declaredSectionQualifier(chunks []Chunk, name string) bool {
+	for _, c := range chunks {
+		if strings.Contains(c.Text, name) {
+			for _, span := range bodyNumberMark.FindAllStringIndex(c.Text, -1) {
+				if other, marked := sectionQualifier(c.Text[:span[0]]); marked && other == name {
+					return true
+				}
 			}
-			if !conflictingBodyQualifier(body[:span[0]], prefix) {
+		}
+		if len(c.Heading) == 0 || !strings.Contains(c.Heading[len(c.Heading)-1], name) {
+			continue
+		}
+		label := siblingLabel(c.Heading)
+		if label.name == name {
+			return true
+		}
+		for _, id := range label.ids {
+			if strings.HasPrefix(id.suffix, "号") && strings.TrimRightFunc(id.key, unicode.IsDigit) == name {
 				return true
 			}
 		}
-		return false
+	}
+	return false
+}
+
+// “东北区”和“导致北区”都以“北区”结尾。没有独立分界时保留首轮，但不能据此新增归因。
+func numberedBodyEvidence(body string, id sectionID, chunks []Chunk) (keepExisting, rejectNew bool) {
+	number := strings.TrimLeftFunc(id.key, unicode.IsLetter)
+	prefix := strings.TrimSuffix(id.key, number)
+	for _, span := range schedExtTokenRE.FindAllStringIndex(body, -1) {
+		if !strings.HasPrefix(strings.TrimLeftFunc(body[span[1]:], sectionSeparator), id.suffix) {
+			continue
+		}
+		if body[span[0]:span[1]] != number {
+			rejectNew = true
+			continue
+		}
+		name, marked := sectionQualifier(body[:span[0]])
+		if prefix == "" || name == "" || name == prefix {
+			keepExisting = true
+			continue
+		}
+		rejectNew = true
+		if !keepExisting && !marked && strings.HasSuffix(name, prefix) && !declaredSectionQualifier(chunks, name) {
+			keepExisting = true
+		}
+	}
+	return keepExisting, rejectNew
+}
+
+func sectionBody(c Chunk) string {
+	if chunkHeadingMarker(c) != "" {
+		_, body, _ := strings.Cut(c.Text, "\n")
+		return body
+	}
+	return c.Text
+}
+
+func mentionsSectionID(body string, id sectionID, chunks []Chunk) bool {
+	if strings.HasPrefix(id.suffix, "号") {
+		keep, _ := numberedBodyEvidence(body, id, chunks)
+		return keep
 	}
 	mentioned, _ := sectionIdentifiers(body)
 	return slices.Contains(mentioned.ids, id)
@@ -1985,10 +2026,7 @@ func baselineSubjectIndex(chunks []Chunk, top Chunk, baseline []Item, targetCues
 		if !hit || best >= 0 && idx >= best {
 			continue
 		}
-		body := c.Text
-		if chunkHeadingMarker(c) != "" {
-			_, body, _ = strings.Cut(body, "\n")
-		}
+		body := sectionBody(c)
 		inHeading := len(c.Heading) > 0 && containsAnyCue(c.Heading[len(c.Heading)-1], targetCues)
 		if !inHeading && !containsAnyCue(body, targetCues) {
 			continue
@@ -2001,7 +2039,7 @@ func baselineSubjectIndex(chunks []Chunk, top Chunk, baseline []Item, targetCues
 		if len(subject.ids) == 0 && mentionsSectionName(body, subject.name) {
 			best = idx
 		}
-		if len(subject.ids) == 1 && mentionsSectionID(body, subject.ids[0]) {
+		if len(subject.ids) == 1 && mentionsSectionID(body, subject.ids[0], chunks) {
 			best = idx
 		}
 	}
@@ -2064,6 +2102,7 @@ func selectAdjacentWindowChunk(docChunks []Chunk, citeChunk Chunk, win ReadWindo
 	}
 	cands := []candidate{}
 	marker := chunkHeadingMarker(citeChunk)
+	_, subject := phenomenonLabels(citeChunk)
 	for _, c := range docChunks {
 		if !pending[c.ID] {
 			continue
@@ -2098,6 +2137,12 @@ func selectAdjacentWindowChunk(docChunks []Chunk, citeChunk Chunk, win ReadWindo
 			sc += 8
 		} else {
 			continue // 邻近本身不足以说明这一块包含所需的原因或措施。
+		}
+		if len(subject.ids) == 1 && strings.HasPrefix(subject.ids[0].suffix, "号") {
+			body := strings.ToLower(NormalizeCodeText(sectionBody(c)))
+			if _, reject := numberedBodyEvidence(body, subject.ids[0], nil); reject {
+				continue
+			}
 		}
 		cands = append(cands, candidate{chunk: c, score: sc})
 	}
