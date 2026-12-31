@@ -536,6 +536,7 @@ func BuildVariantLexicalQuery(spec CodeVariantSpec) string {
 // 括号和顿号也可标注对象。只剥离数字序号，保留其余限定词供相邻小节核对。
 const sectionNumeral = `[\p{N}〇零一二三四五六七八九十百千]+`
 const sectionNumberPattern = `(?:` + sectionNumeral + `|\p{Ps}` + sectionNumeral + `\p{Pe})[\s\p{Zs}]*号`
+const sectionLabelSeparators = ":：/／"
 
 var (
 	causeQueryCues = []string{
@@ -560,7 +561,7 @@ var (
 	sectionOrdinal    = regexp.MustCompile(`^(?:第` + sectionNumeral + `[章节][.、:：]?|\p{N}+(?:\.\p{N}+)*[.、\p{Pe}\s]+|\p{Ps}` + sectionNumeral + `\p{Pe}|` + sectionNumeral + `、)\s*`)
 	sectionNumberMark = regexp.MustCompile(`^` + sectionNumberPattern)
 	bodyNumberMark    = regexp.MustCompile(sectionNumberPattern)
-	bodyQualifier     = regexp.MustCompile(`(\p{L}+区|\p{Ps}\p{L}+\p{Pe}|\p{L}+、)[\s\p{Zs}:：\p{Ps}-]*$`)
+	bodyQualifier     = regexp.MustCompile(`(\p{L}+区|\p{Ps}\p{L}+\p{Pe}|\p{L}+、)[\s\p{Zs}\p{Ps}` + sectionLabelSeparators + `-]*$`)
 	sectionIDPrefix   = regexp.MustCompile(`\p{L}+$`)
 	sectionIDSuffix   = regexp.MustCompile(`^[\p{P}\s\p{Zs}]*(\p{L}+)`)
 	sectionLetterID   = regexp.MustCompile(`^(?:[a-z]+[-_.])?[a-z]$`)
@@ -1722,7 +1723,7 @@ func siblingLabel(heading []string) sectionLabel {
 	// 段名前已有分组或错误码时，仍需保留分隔符或括号后的对象名。
 	name := strings.TrimFunc(title[:start], sectionSeparator)
 	after := title[end:]
-	sep := strings.IndexAny(after, ":：/／")
+	sep := strings.IndexAny(after, sectionLabelSeparators)
 	if sep < 0 {
 		sep = strings.IndexFunc(after, func(r rune) bool {
 			return unicode.Is(unicode.Pd, r) || unicode.Is(unicode.Ps, r) || start == 0 && sectionSeparator(r)
@@ -1920,7 +1921,7 @@ func sectionQualifier(before string) (name string, marked bool) {
 	if strings.HasSuffix(mark, "、") && !strings.HasSuffix(name, "区") && utf8.RuneCountInString(name) != 1 {
 		return "", false
 	}
-	return name, !strings.HasSuffix(mark, "区") || strings.ContainsAny(match[0][len(mark):], ":：-")
+	return name, !strings.HasSuffix(mark, "区") || strings.ContainsAny(match[0][len(mark):], sectionLabelSeparators+"-")
 }
 
 // 只认本次固定版本回读中的独立标题或明确标注，不借用别的文件或普通叙述。
@@ -1953,11 +1954,23 @@ func declaredSectionQualifier(chunks []Chunk, name string) bool {
 func numberedBodyEvidence(body string, id sectionID, chunks []Chunk) (keepExisting, rejectNew bool) {
 	number := strings.TrimLeftFunc(id.key, unicode.IsLetter)
 	prefix := strings.TrimSuffix(id.key, number)
+	otherDevice := false
 	for _, span := range schedExtTokenRE.FindAllStringIndex(body, -1) {
-		if !strings.HasPrefix(strings.TrimLeftFunc(body[span[1]:], sectionSeparator), id.suffix) {
+		token := body[span[0]:span[1]]
+		suffix := strings.TrimLeftFunc(body[span[1]:], sectionSeparator)
+		if !strings.HasPrefix(suffix, id.suffix) {
+			// 异区的同号设备可能是关联设备。只有缺少目标依据时，才据此阻止新增。
+			label, ok := strings.CutPrefix(suffix, "号")
+			first, _ := utf8.DecodeRuneInString(label)
+			if prefix != "" && token == number && ok && unicode.IsLetter(first) {
+				name, marked := sectionQualifier(body[:span[0]])
+				if name != "" && name != prefix && (marked || !strings.HasSuffix(name, prefix)) {
+					otherDevice = true
+				}
+			}
 			continue
 		}
-		if body[span[0]:span[1]] != number {
+		if token != number {
 			rejectNew = true
 			continue
 		}
@@ -1971,7 +1984,7 @@ func numberedBodyEvidence(body string, id sectionID, chunks []Chunk) (keepExisti
 			keepExisting = true
 		}
 	}
-	return keepExisting, rejectNew
+	return keepExisting, rejectNew || otherDevice && !keepExisting
 }
 
 func sectionBody(c Chunk) string {
@@ -2139,7 +2152,8 @@ func selectAdjacentWindowChunk(docChunks []Chunk, citeChunk Chunk, win ReadWindo
 			continue // 邻近本身不足以说明这一块包含所需的原因或措施。
 		}
 		if len(subject.ids) == 1 && strings.HasPrefix(subject.ids[0].suffix, "号") {
-			body := strings.ToLower(NormalizeCodeText(sectionBody(c)))
+			// 标题已明确目标时，正文可以说明与其他设备的关联。
+			body := strings.ToLower(NormalizeCodeText(c.Text))
 			if _, reject := numberedBodyEvidence(body, subject.ids[0], nil); reject {
 				continue
 			}
