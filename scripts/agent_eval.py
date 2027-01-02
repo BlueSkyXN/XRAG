@@ -1047,6 +1047,8 @@ class McpToolSandbox(ToolSandbox):
                 'path': path,
                 'kb': source.get('kb'),
                 'edition_id': source.get('edition_id'),
+                'kind': source.get('kind'),
+                'content_truncated': clipped or source.get('next_offset') is not None,
                 'text': text,
                 'whole_document': span == (0, len(text)),
                 'document_span': span,
@@ -1085,6 +1087,7 @@ class McpToolSandbox(ToolSandbox):
                         'edition_id': it.get('edition_id'),
                         'text': clipped_t,
                         'kind': it.get('kind') or 'chunk',
+                        'line_start': it.get('line_start'),
                         'unit': (body.get('total') or {}).get('unit'),
                         'content_truncated': bool(it.get('content_truncated')) or was_c,
                         'ref': it.get('ref'),
@@ -2407,6 +2410,11 @@ _DIRECT_RECURRENCE_END = re.compile(
     rf'{_RECURRENCE_VERB}(?:无疑|[于在]{_RECURRENCE_DATE}|(?![0０〇零]+次){_RECURRENCE_NUMBER}次)?'
     r"""["'”’」』]*(?:\[\d+\])*\.?$"""
 )
+# “非 C1”和“C1 的对照案例”都不能作为 C1 本身复发的依据。
+_EXCLUDED_SUBJECT_BEFORE = re.compile(r'(?:(?:^|[（(：:是为\-*•])非|并非|不是|除了?|排除)["\'“‘「『]*$')
+_OTHER_SUBJECT_AFTER = re.compile(r'^(?:的?对照|(?:以|之)外|已?被排除)')
+_OTHER_SUBJECT_BETWEEN = re.compile(r'(?:另一|其他)个?(?:案例|设备|对象)')
+_UNCERTAIN_INVERTED = re.compile(r'存疑|尚?待确认|不确定|复发[0０〇零]+次')
 
 # 省略主语时只接受完整的陈述谓语，避免把“复发”作宾语或修饰语的短句当成事实。
 _RECURRENCE_CONTINUATION = re.compile(
@@ -2478,15 +2486,25 @@ def _recurrence_issues(answer: str, expected: dict[str, bool], evidence=(), ques
             mentions = list(entities.finditer(clause))
             if mentions:
                 pending = None
-                subject_first = mentions[0].end() <= clause.rfind('复发')
-                clause = ''.join(clause.split())
-                if re.search(r'[:：?？]$|是否复发|并非(?:未|没有|无)(?:再次?)?复发', clause):
+                predicate = clause.rfind('复发')
+                subject_first = mentions[0].end() <= predicate
+                compact = ''.join(clause.split())
+                if re.search(r'[:：?？]$|是否复发|并非(?:未|没有|无)(?:再次?)?复发', compact):
                     continue
-                # 主体在前时也要核对谓语结尾，不能把“复发存疑”当结论。倒装句的主体在后。
-                if subject_first and not _DIRECT_RECURRENCE_END.search(clause):
+                # 倒装句还可以带案例名称或注释，仅排除明确存疑的判断。
+                if subject_first and not _DIRECT_RECURRENCE_END.search(compact):
                     continue
-                negative = _is_negated_recurrence(clause) or bool(re.search(r'(?:并非|没有|未)(?:再次?)?复发', clause))
+                if not subject_first and _UNCERTAIN_INVERTED.search(compact):
+                    continue
+                negative = _is_negated_recurrence(compact) or bool(re.search(r'(?:并非|没有|未)(?:再次?)?复发', compact))
                 for mention in mentions:
+                    before = ''.join(clause[:mention.start()].split())
+                    after = ''.join(clause[mention.end():].split())
+                    between = ''.join(clause[mention.end():predicate].split())
+                    if (_EXCLUDED_SUBJECT_BEFORE.search(before)
+                            or _OTHER_SUBJECT_AFTER.match(after)
+                            or _OTHER_SUBJECT_BETWEEN.search(between)):
+                        continue
                     claims[mention[0]].add(not negative)
                 continue
             if pending:
@@ -2742,13 +2760,21 @@ class Grader:
         cited_paths: list[str] = []
         citations_by_path: dict[str, list[dict]] = {}
         req_vtag = rubric.get('required_version_tag')
+        expected_cits = set(rubric.get('expected_citations') or [])
+        expected_count = rubric.get('expected_count')
+        unrelated_refs = set()
+        if (expected_count is not None and expected_count.get('value', 0) > 0
+                and expected_count.get('unit') == 'files' and expected_count.get('require_exact')
+                and (scope or {}).get('queries') and group.surface_kind != 'fs_rg'
+                and self._trace_supports_count(trace, group, expected_count, scope)):
+            unrelated_refs = self._unrelated_count_refs(trace, scope)
         for c in submission.citations:
             cp = canonical_path(str(c.get('path') or ''), self.path_prefix)
             ref = c.get('ref')
             source = observed_refs.get(ref) if isinstance(ref, str) else None
             if not cp:
                 if not source:
-                    if not self._verified_summary(trace, c, scope, rubric.get('expected_count')):
+                    if not self._verified_summary(trace, c, scope, expected_count):
                         citation_issues.append('unverified_citation_without_path')
                     continue
                 cp = source['canon_path']
@@ -2770,8 +2796,9 @@ class Grader:
                         citation_issues.append(f'wrong_citation_kb={cp}')
                     elif version and source.get('version_tag') != version:
                         citation_issues.append(f'wrong_citation_ref_version={cp}')
+                    elif cp in expected_cits and ref in unrelated_refs:
+                        citation_issues.append(f'citation_missing_evidence={cp}')
         cited_set = set(cited_paths)
-        expected_cits = set(rubric.get('expected_citations') or [])
 
         # 同一文件可有多个段落或版本，逐项验证有引用确实覆盖其所需证据。
         for index, sources in citation_targets:
@@ -2827,7 +2854,6 @@ class Grader:
 
         # 4. Evaluate count & completeness claims.
         count_issues: list[str] = []
-        expected_count = rubric.get('expected_count')
         count_ok: bool | None = None
         if expected_count is not None:
             claim = submission.count_claim
@@ -3237,18 +3263,49 @@ class Grader:
                     return True
         return False
 
+    def _text_supports_scope_query(self, text: str, scope: dict) -> bool:
+        # 编号沿用原有完整词元边界，不能把带版本后缀的近似编号当成查询依据。
+        codes = {q.casefold() for q in scope.get('queries', []) if reval.extract_code_identifiers(q) == [q]}
+        if codes:
+            return any(code.casefold() in codes for code in reval.extract_code_identifiers(text))
+        return self._question_attempt(text, scope)
+
+    def _unrelated_count_refs(self, trace: list[ToolCallRecord], scope: dict) -> set[str]:
+        """只核对具体行或块的引用。整文引用不要求翻到该文件或读完全文。"""
+        passages = set()
+        supported = set()
+        for index, rec in enumerate(trace):
+            if not rec.ok:
+                continue
+            # 同一统计范围的命中即使展示被截短，引用仍定位原命中。
+            if rec.tool in ('search_keyword', 'files_grep', 'files_tree') and self._matches_scope(trace, index, scope):
+                for _, page in self._result_pages(trace, index):
+                    supported.update(hit['ref'] for hit in page.chunk_entries if hit.get('ref'))
+            for item in rec.chunk_entries + rec.read_entries:
+                ref = item.get('ref')
+                if not ref or ref in supported:
+                    continue
+                # 块范围的文件树也会返回 kind=file，但保留了所选块的行号。
+                kind = item.get('kind')
+                if kind not in ('match', 'chunk', 'document_range') and not (kind == 'file' and item.get('line_start')):
+                    continue
+                passages.add(ref)
+                text = item.get('text') or ''
+                if item.get('content_truncated'):
+                    # 不把截断处的半个编号当成独立词元。
+                    end = len(text)
+                    while end and re.fullmatch(rf'{reval.C1_ID_CHAR_CLASS}|{reval.C1_SEP_CHAR_CLASS}', text[end - 1]):
+                        end -= 1
+                    text = text[:end]
+                if text and self._text_supports_scope_query(text, scope):
+                    supported.add(ref)
+        return passages - supported
+
     def _read_count_sample(self, trace: list[ToolCallRecord], scope: dict | None, expected: dict,
                            citations: dict[str, list[dict]], inline: list[dict]) -> bool:
         """题面锚点可由完整命中块直接提供。其他样本或截断的块需要同版回读。"""
         if not scope or not citations:
             return False
-        codes = {q.casefold() for q in scope.get('queries', []) if reval.extract_code_identifiers(q) == [q]}
-
-        def supports_query(text):
-            # 编号沿用原有完整词元边界，不能把带版本后缀的近似编号当成查询依据。
-            if codes:
-                return any(code.casefold() in codes for code in reval.extract_code_identifiers(text))
-            return self._question_attempt(text, scope)
 
         for index, rec in self._count_results(trace, expected, scope):
             for hit in rec.chunk_entries:
@@ -3261,7 +3318,8 @@ class Grader:
                     continue
                 text = (hit.get('text') or '').strip()
                 clipped = hit.get('content_truncated')
-                if (not clipped and supports_query(text) and any(ev['path'] == path and ev['anchor'] in text for ev in inline)
+                if (not clipped and self._text_supports_scope_query(text, scope)
+                        and any(ev['path'] == path and ev['anchor'] in text for ev in inline)
                         and any(c.get('ref') in (None, hit['ref']) for c in cited)):
                     return True
                 reads = (rd for call in trace[index + 1:] if call.ok and call.tool == 'files_read'
@@ -3273,7 +3331,7 @@ class Grader:
                         continue
                     # 截断预览可能仅有标题首字符，须直接在回读正文中核实查询条件。
                     body = (rd.get('text') or '').strip()
-                    if not supports_query(body):
+                    if not self._text_supports_scope_query(body, scope):
                         continue
                     if not clipped and text not in body and body not in text:
                         continue
