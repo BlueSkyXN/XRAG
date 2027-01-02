@@ -2407,6 +2407,11 @@ _DIRECT_RECURRENCE_END = re.compile(
     rf'{_RECURRENCE_VERB}(?:无疑|[于在]{_RECURRENCE_DATE}|(?![0０〇零]+次){_RECURRENCE_NUMBER}次)?'
     r"""["'”’」』]*(?:\[\d+\])*\.?$"""
 )
+# “非 C1”和“C1 的对照案例”都不能作为 C1 本身复发的依据。
+_EXCLUDED_SUBJECT_BEFORE = re.compile(r'(?:(?:^|[（(：:是为\-*•])非|并非|不是|除了?|排除)["\'“‘「『]*$')
+_OTHER_SUBJECT_AFTER = re.compile(r'^(?:的?对照|(?:以|之)外|已?被排除)')
+_OTHER_SUBJECT_BETWEEN = re.compile(r'(?:另一|其他)个?(?:案例|设备|对象)')
+_UNCERTAIN_INVERTED = re.compile(r'存疑|尚?待确认|不确定|复发[0０〇零]+次')
 
 # 省略主语时只接受完整的陈述谓语，避免把“复发”作宾语或修饰语的短句当成事实。
 _RECURRENCE_CONTINUATION = re.compile(
@@ -2478,15 +2483,25 @@ def _recurrence_issues(answer: str, expected: dict[str, bool], evidence=(), ques
             mentions = list(entities.finditer(clause))
             if mentions:
                 pending = None
-                subject_first = mentions[0].end() <= clause.rfind('复发')
-                clause = ''.join(clause.split())
-                if re.search(r'[:：?？]$|是否复发|并非(?:未|没有|无)(?:再次?)?复发', clause):
+                predicate = clause.rfind('复发')
+                subject_first = mentions[0].end() <= predicate
+                compact = ''.join(clause.split())
+                if re.search(r'[:：?？]$|是否复发|并非(?:未|没有|无)(?:再次?)?复发', compact):
                     continue
-                # 主体在前时也要核对谓语结尾，不能把“复发存疑”当结论。倒装句的主体在后。
-                if subject_first and not _DIRECT_RECURRENCE_END.search(clause):
+                # 倒装句还可以带案例名称或注释，仅排除明确存疑的判断。
+                if subject_first and not _DIRECT_RECURRENCE_END.search(compact):
                     continue
-                negative = _is_negated_recurrence(clause) or bool(re.search(r'(?:并非|没有|未)(?:再次?)?复发', clause))
+                if not subject_first and _UNCERTAIN_INVERTED.search(compact):
+                    continue
+                negative = _is_negated_recurrence(compact) or bool(re.search(r'(?:并非|没有|未)(?:再次?)?复发', compact))
                 for mention in mentions:
+                    before = ''.join(clause[:mention.start()].split())
+                    after = ''.join(clause[mention.end():].split())
+                    between = ''.join(clause[mention.end():predicate].split())
+                    if (_EXCLUDED_SUBJECT_BEFORE.search(before)
+                            or _OTHER_SUBJECT_AFTER.match(after)
+                            or _OTHER_SUBJECT_BETWEEN.search(between)):
+                        continue
                     claims[mention[0]].add(not negative)
                 continue
             if pending:
