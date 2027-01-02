@@ -26,34 +26,49 @@ function CreateKb({ open, onOpenChange }: { open: boolean; onOpenChange: (v: boo
   const run = useRun()
   const [id, setId] = useState('')
   const [name, setName] = useState('')
+  const [busy, setBusy] = useState(false)
+
+  useEffect(() => {
+    if (open) {
+      setId('')
+      setName('')
+    }
+  }, [open])
+
   async function submit(event: SyntheticEvent) {
     event.preventDefault()
+    if (busy) return
+    setBusy(true)
     const ok = await run(() => api.createKb(id.trim(), name.trim()), '知识库已创建。接下来登记来源或上传资料。')
-    if (ok === undefined) return
+    if (ok === undefined) {
+      setBusy(false)
+      return
+    }
     await refresh()
     setKb(id.trim())
+    setBusy(false)
     onOpenChange(false)
     navigate('/sources')
   }
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
+    <Dialog open={open} onOpenChange={v => !busy && onOpenChange(v)}>
       <DialogContent className="max-w-md">
         <DialogTitle>新建知识库</DialogTitle>
         <form onSubmit={submit} className="contents">
           <DialogBody className="space-y-4">
             <Field label="标识" hint="英文、数字、下划线或短横线。用于 API、CLI 和引用，创建后不能修改。">
-              <Input mono required pattern="[a-zA-Z0-9_-]+" value={id} onChange={e => setId(e.target.value)} placeholder="my-notes" />
+              <Input mono required pattern="[a-zA-Z0-9_-]+" value={id} onChange={e => setId(e.target.value)} placeholder="my-notes" disabled={busy} />
             </Field>
             <Field label="显示名称">
-              <Input required value={name} onChange={e => setName(e.target.value)} placeholder="我的资料" />
+              <Input required value={name} onChange={e => setName(e.target.value)} placeholder="我的资料" disabled={busy} />
             </Field>
           </DialogBody>
           <DialogFooter>
-            <Button variant="ghost" onClick={() => onOpenChange(false)}>
+            <Button variant="ghost" disabled={busy} onClick={() => onOpenChange(false)}>
               取消
             </Button>
-            <Button type="submit" variant="primary">
-              创建知识库
+            <Button type="submit" variant="primary" disabled={busy}>
+              {busy ? '创建中…' : '创建知识库'}
             </Button>
           </DialogFooter>
         </form>
@@ -63,14 +78,21 @@ function CreateKb({ open, onOpenChange }: { open: boolean; onOpenChange: (v: boo
 }
 
 export default function OverviewPage() {
-  const { system, kbs, kb, setKb, may, profile } = useSession()
+  const { system, kbs, kb, setKb, may, profile, refresh } = useSession()
   const location = useLocation()
   const overview = useData(() => api.overview(), [])
   const [creating, setCreating] = useState(false)
+  const [refreshing, setRefreshing] = useState(false)
 
   useEffect(() => {
     if (location.search.get('create') === '1' && may('admin')) setCreating(true)
   }, [location.search, may])
+
+  async function reloadAll() {
+    setRefreshing(true)
+    await Promise.all([overview.reload(), refresh().catch(() => undefined)])
+    setRefreshing(false)
+  }
 
   const o = overview.data
   const c = o?.counts
@@ -94,9 +116,9 @@ export default function OverviewPage() {
         cli={`xrag overview --profile ${profile}`}
         actions={
           <>
-            <Button variant="ghost" onClick={() => void overview.reload()}>
+            <Button variant="ghost" disabled={refreshing || overview.loading} onClick={() => void reloadAll()}>
               <RefreshCw />
-              刷新
+              {refreshing ? '刷新中…' : '刷新'}
             </Button>
             {may('admin') && (
               <Button variant="primary" onClick={() => setCreating(true)}>
@@ -115,28 +137,31 @@ export default function OverviewPage() {
           {[
             { label: '已发布文件', value: c.files, to: '/sources', hue: 'var(--hue-sources)' },
             { label: '资料来源', value: c.sources, to: '/sources', hue: 'var(--hue-sources)' },
-            { label: '知识条目', value: c.knowledge, to: '/knowledge', hue: 'var(--hue-knowledge)' },
+            { label: '知识条目', value: c.knowledge, to: may('contributor') ? '/knowledge' : '/search', hue: 'var(--hue-knowledge)' },
             { label: '来源待处理', value: c.source_errors, to: '/sources', hue: 'var(--hue-sources)' }
           ].map(card => (
             <button
               key={card.label}
               type="button"
               onClick={() => navigate(card.to)}
-              className="overview-card rounded-[10px] border border-line bg-panel px-4 py-3 text-left transition-colors hover:border-line-strong"
+              className="overview-card group rounded-[10px] border border-line bg-panel px-4 py-3 text-left transition-colors hover:border-line-strong hover:bg-hover/40"
               style={{ '--card-hue': card.hue } as CSSProperties}
             >
-              <span className="block text-xs text-dim">{card.label}</span>
+              <span className="flex items-center justify-between text-xs text-dim">
+                <span>{card.label}</span>
+                <ArrowRight aria-hidden="true" className="h-3.5 w-3.5 text-faint opacity-0 transition-opacity group-hover:opacity-100 group-focus-visible:opacity-100" />
+              </span>
               <b className={`mt-1 block font-mono text-[22px] font-semibold tabular-nums ${card.label === '来源待处理' && Number(card.value) > 0 ? 'text-warn' : ''}`}>{card.value}</b>
             </button>
           ))}
         </div>
       )}
 
-      <div className="grid gap-3 lg:grid-cols-2">
-        <Panel>
-          <PanelHeader title="服务" />
-          <PanelBody>
-            {o && (
+      {o && (
+        <div className="grid gap-3 lg:grid-cols-2">
+          <Panel>
+            <PanelHeader title="服务" />
+            <PanelBody>
               <KeyValues
                 rows={[
                   ['版本', <code key="v">{o.version}</code>],
@@ -154,29 +179,29 @@ export default function OverviewPage() {
                   ['关系后端', system.graph_backend]
                 ]}
               />
-            )}
-          </PanelBody>
-        </Panel>
+            </PanelBody>
+          </Panel>
 
-        <Panel>
-          <PanelHeader title="常用操作" />
-          <ol className="divide-y divide-line">
-            {steps.map((step, index) => (
-              <li key={step.title} className="flex items-center gap-3 px-4 py-2.5">
-                <span className="grid h-5 w-5 shrink-0 place-items-center rounded-full bg-raised font-mono text-[11px] text-dim">{index + 1}</span>
-                <div className="min-w-0 flex-1">
-                  <p className="text-[13px] text-fg">{step.title}</p>
-                  <p className="text-xs text-dim">{step.desc}</p>
-                </div>
-                <Button size="sm" variant="ghost" onClick={() => navigate(step.to)}>
-                  {step.label}
-                  <ArrowRight />
-                </Button>
-              </li>
-            ))}
-          </ol>
-        </Panel>
-      </div>
+          <Panel>
+            <PanelHeader title="常用操作" />
+            <ol className="divide-y divide-line">
+              {steps.map((step, index) => (
+                <li key={step.title} className="flex items-center gap-3 px-4 py-2.5">
+                  <span className="grid h-5 w-5 shrink-0 place-items-center rounded-full bg-raised font-mono text-[11px] text-dim">{index + 1}</span>
+                  <div className="min-w-0 flex-1">
+                    <p className="text-[13px] text-fg">{step.title}</p>
+                    <p className="text-xs text-dim">{step.desc}</p>
+                  </div>
+                  <Button size="sm" variant="ghost" onClick={() => navigate(step.to)}>
+                    {step.label}
+                    <ArrowRight />
+                  </Button>
+                </li>
+              ))}
+            </ol>
+          </Panel>
+        </div>
+      )}
 
       <Panel>
         <PanelHeader title="知识库" meta={<span>{kbs.length} 个</span>} />
@@ -202,10 +227,10 @@ export default function OverviewPage() {
                     {item.id === kb && <span className="ml-2 font-sans text-xs text-dim">当前</span>}
                   </Td>
                   <Td>{item.name}</Td>
-                  <Td className="font-mono">{item.files ?? '—'}</Td>
+                  <Td className="font-mono tabular-nums">{item.files ?? '—'}</Td>
                   <Td className="text-right">
                     <Button size="sm" variant="ghost" disabled={item.id === kb} onClick={() => setKb(item.id)}>
-                      切换到这个知识库
+                      {item.id === kb ? '当前知识库' : '切换到这个知识库'}
                     </Button>
                   </Td>
                 </tr>

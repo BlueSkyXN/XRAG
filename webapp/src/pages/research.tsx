@@ -4,14 +4,14 @@ import { api, Job } from '../lib/api'
 import { useData, useFeedback, usePolling, useRun } from '../lib/feedback'
 import { useSession } from '../lib/session'
 import { cn, shortTime, tail, when } from '../lib/utils'
-import { Badge, StateBadge } from '../components/badge'
+import { Badge, jobStates, StateBadge } from '../components/badge'
 import { Button } from '../components/button'
 import { Segmented } from '../components/chip'
 import { JsonBlock } from '../components/code'
 import { Field, Input, Textarea } from '../components/input'
 import { Page, PageHeader } from '../components/page'
-import { Empty, ErrorLine, KeyValues, Note, Panel, PanelBody, PanelHeader } from '../components/panel'
-import { activeStates } from '../features/jobs'
+import { Empty, ErrorLine, KeyValues, Loading, Note, Panel, PanelBody, PanelHeader } from '../components/panel'
+import { activeStates, jobKinds } from '../features/jobs'
 import { ReaderSheet, ReadTarget } from '../features/reader'
 
 const defaultRecipe = {
@@ -31,12 +31,14 @@ function TaskDetail({ id, onChanged }: { id: string; onChanged: () => void }) {
   const { kb } = useSession()
   const job = useData(() => api.job(id), [id])
   const [live, setLive] = useState<{ job?: Job; status: string } | null>(null)
+  const [streaming, setStreaming] = useState(false)
   const [reading, setReading] = useState<ReadTarget | null>(null)
   const streamRef = useRef<EventSource | null>(null)
 
   const stop = (status = '已停止查看；任务继续执行') => {
     streamRef.current?.close()
     streamRef.current = null
+    setStreaming(false)
     setLive(l => (l ? { ...l, status } : null))
   }
 
@@ -44,6 +46,7 @@ function TaskDetail({ id, onChanged }: { id: string; onChanged: () => void }) {
   useEffect(() => {
     streamRef.current?.close()
     streamRef.current = null
+    setStreaming(false)
     setLive(null)
   }, [id])
   useEffect(() => {
@@ -52,17 +55,19 @@ function TaskDetail({ id, onChanged }: { id: string; onChanged: () => void }) {
     return () => document.removeEventListener('visibilitychange', onHide)
   }, [])
 
-  usePolling(() => void job.reload(), 2500, !streamRef.current && Boolean(job.data && activeStates.includes(job.data.state)))
+  usePolling(() => void job.reload(), 2500, !streaming && Boolean(job.data && activeStates.includes(job.data.state)))
 
   function watch() {
     stop()
     const stream = new EventSource(`/v1/tasks/events?id=${encodeURIComponent(id)}`)
     streamRef.current = stream
+    setStreaming(true)
     setLive({ status: '正在连接…' })
     stream.addEventListener('task', e => {
       try {
         const v = JSON.parse((e as MessageEvent).data)
-        if (v.job?.id === id) setLive({ job: v.job, status: `实时状态：${v.job.state}` })
+        const stateText = jobStates[v.job?.state]?.label ?? v.job?.state ?? ''
+        if (v.job?.id === id) setLive({ job: v.job, status: `实时状态：${stateText}` })
       } catch {
         stop('事件内容无效，请刷新任务')
       }
@@ -89,9 +94,13 @@ function TaskDetail({ id, onChanged }: { id: string; onChanged: () => void }) {
   }
 
   const j = live?.job ?? job.data
-  if (!j) return job.error ? <ErrorLine className="m-4">{job.error}</ErrorLine> : null
+  if (!j) {
+    if (job.error) return <ErrorLine>{job.error}</ErrorLine>
+    return <Loading label="正在读取任务详情…" />
+  }
   const r = (j.result ?? {}) as Record<string, any>
   const evidence: Evidence[] = r.evidence ?? []
+  const isActive = activeStates.includes(j.state)
 
   return (
     <div className="space-y-4">
@@ -99,18 +108,18 @@ function TaskDetail({ id, onChanged }: { id: string; onChanged: () => void }) {
         <StateBadge state={j.state} />
         {r.stop_reason && <Badge>停止原因 {r.stop_reason}</Badge>}
         <span className="ml-auto flex flex-wrap gap-1.5">
-          {streamRef.current ? (
+          {streaming ? (
             <Button size="sm" variant="ghost" onClick={() => stop()}>
               <EyeOff />
               停止查看
             </Button>
-          ) : (
+          ) : isActive ? (
             <Button size="sm" variant="ghost" onClick={watch}>
               <Radio />
               实时查看
             </Button>
-          )}
-          {activeStates.includes(j.state) && (
+          ) : null}
+          {isActive && (
             <Button
               size="sm"
               variant="danger"
@@ -150,7 +159,7 @@ function TaskDetail({ id, onChanged }: { id: string; onChanged: () => void }) {
       <KeyValues
         rows={[
           ['任务', <code key="i">{j.id}</code>],
-          ['类型', j.kind === 'research' ? '委托调查' : '固定配方'],
+          ['类型', jobKinds[j.kind] ?? j.kind],
           ['尝试', j.attempt],
           ['创建', when(j.created)],
           ['检查点', r.checkpoint ? `${r.checkpoint.revision} · ${r.checkpoint.phase}${r.checkpoint.phase === 'complete' ? ' · 已完成' : ` · 下一步 ${Number(r.checkpoint.next_step) + 1}`}${r.checkpoint.blocking_reason ? ` · ${r.checkpoint.blocking_reason}` : ''}` : '—'],
@@ -183,8 +192,9 @@ function TaskDetail({ id, onChanged }: { id: string; onChanged: () => void }) {
         <div className="space-y-2">
           <h3 className="text-[13px] font-semibold">类型化依据</h3>
           {evidence.map(e => (
-            <details key={e.id} className="rounded-lg border border-line bg-bg">
-              <summary className="flex cursor-pointer list-none flex-wrap items-center gap-2 px-3 py-2 text-[13px]">
+            <details key={e.id} className="group rounded-lg border border-line bg-bg">
+              <summary className="flex cursor-pointer list-none flex-wrap items-center gap-2 px-3 py-2 text-[13px] hover:bg-hover/60">
+                <span aria-hidden="true" className="font-mono text-faint transition-transform group-open:rotate-90">›</span>
                 <code className="text-fg">{e.id}</code>
                 <Badge>{e.kind}</Badge>
                 {e.metric && (
@@ -200,6 +210,7 @@ function TaskDetail({ id, onChanged }: { id: string; onChanged: () => void }) {
                     className="ml-auto"
                     onClick={ev => {
                       ev.preventDefault()
+                      ev.stopPropagation()
                       setReading({ ref: e.ref!, kb: j.kb || kb, title: `${e.id} · ${e.kind}` })
                     }}
                   >
@@ -227,10 +238,22 @@ export default function ResearchPage() {
   const [steps, setSteps] = useState(8)
   const [seconds, setSeconds] = useState(120)
   const [recipe, setRecipe] = useState(JSON.stringify(defaultRecipe, null, 2))
+  const [recipeError, setRecipeError] = useState('')
+  const [submitting, setSubmitting] = useState(false)
   const [selected, setSelected] = useState('')
   const tasks = useData(() => api.jobs({ kb, kind: 'research,recipe' }), [kb])
   usePolling(() => void tasks.reload(), 2500, Boolean(tasks.data?.items.some(t => activeStates.includes(t.state))))
   const items = tasks.data?.items ?? []
+
+  useEffect(() => {
+    setSelected('')
+    setRecipeError('')
+    setGoal(kb === 'demo' ? 'E203' : '')
+  }, [kb])
+
+  useEffect(() => {
+    if (!caps.wiki && mode === 'research') setMode('recipe')
+  }, [caps.wiki, mode])
 
   useEffect(() => {
     if (!selected && items[0]) setSelected(items[0].id)
@@ -238,11 +261,24 @@ export default function ResearchPage() {
 
   async function submit(event: SyntheticEvent) {
     event.preventDefault()
+    if (submitting) return
+    setRecipeError('')
+    let parsedRecipe: unknown
+    if (mode === 'recipe') {
+      try {
+        parsedRecipe = JSON.parse(recipe)
+      } catch (err) {
+        setRecipeError(`配方 JSON 格式有误：${err instanceof Error ? err.message : String(err)}`)
+        return
+      }
+    }
+    setSubmitting(true)
     const job = await run(async () => {
-      const payload: Record<string, unknown> = { kb, goal, path, max_steps: steps, max_seconds: seconds }
-      if (mode === 'recipe') payload.recipe = JSON.parse(recipe)
+      const payload: Record<string, unknown> = { kb, goal, path, max_steps: Math.max(1, steps || 1), max_seconds: Math.max(1, seconds || 1) }
+      if (mode === 'recipe') payload.recipe = parsedRecipe
       return mode === 'recipe' ? api.recipe(payload) : api.research(payload)
     }, '任务已入队，可稍后查看结果')
+    setSubmitting(false)
     if (job) {
       setSelected(job.id)
       void tasks.reload()
@@ -265,7 +301,10 @@ export default function ResearchPage() {
                 <Segmented
                   label="运行方式"
                   value={mode}
-                  onChange={setMode}
+                  onChange={v => {
+                    setMode(v)
+                    setRecipeError('')
+                  }}
                   options={[
                     { value: 'research', label: '委托调查 · 使用 Chat', disabled: !caps.wiki, title: caps.wiki ? undefined : '本库未配置 Chat 模型' },
                     { value: 'recipe', label: '固定配方' }
@@ -279,19 +318,29 @@ export default function ResearchPage() {
                 </Field>
                 <div className="grid grid-cols-2 gap-3">
                   <Field label="最多规划步骤">
-                    <Input type="number" min={1} max={16} value={steps} onChange={e => setSteps(Number(e.target.value))} />
+                    <Input type="number" min={1} max={16} value={steps} onChange={e => setSteps(Math.max(1, Number(e.target.value) || 1))} />
                   </Field>
                   <Field label="执行时长上限（秒）">
-                    <Input type="number" min={1} max={600} value={seconds} onChange={e => setSeconds(Number(e.target.value))} />
+                    <Input type="number" min={1} max={600} value={seconds} onChange={e => setSeconds(Math.max(1, Number(e.target.value) || 1))} />
                   </Field>
                 </div>
                 {mode === 'recipe' && (
                   <Field label="配方 JSON">
-                    <Textarea mono rows={10} value={recipe} onChange={e => setRecipe(e.target.value)} spellCheck={false} />
+                    <Textarea
+                      mono
+                      rows={10}
+                      value={recipe}
+                      onChange={e => {
+                        setRecipe(e.target.value)
+                        if (recipeError) setRecipeError('')
+                      }}
+                      spellCheck={false}
+                    />
                   </Field>
                 )}
-                <Button type="submit" variant="primary">
-                  提交任务
+                <ErrorLine>{recipeError}</ErrorLine>
+                <Button type="submit" variant="primary" disabled={submitting}>
+                  {submitting ? '提交中…' : '提交任务'}
                 </Button>
                 <Note>模型调用计入本库预算。</Note>
                 {!system.workers && <Note>本进程未启用执行器，任务需由独立 Worker 执行。</Note>}
@@ -300,27 +349,35 @@ export default function ResearchPage() {
           </Panel>
           <Panel>
             <PanelHeader title="本知识库的调查与配方" meta={<span>{items.length} 个</span>} />
+            {tasks.loading && !tasks.data && <Loading />}
+            <ErrorLine className="m-4">{tasks.error}</ErrorLine>
             {tasks.data && items.length === 0 && <Empty mark title="还没有提交过调查">可以先用固定配方，在现有资料上试一次。</Empty>}
-            <ul>
-              {items.map(t => (
-                <li key={t.id}>
-                  <button
-                    type="button"
-                    data-job-id={t.id}
-                    onClick={() => setSelected(t.id)}
-                    className={cn('flex w-full items-center gap-2 border-b px-4 py-2.5 text-left hover:bg-hover', selected === t.id && 'bg-raised shadow-[inset_2px_0_0_var(--color-fg)]')}
-                  >
-                    <span className="min-w-0 flex-1">
-                      <span className="block truncate text-[13px] text-fg">{String(t.payload?.goal ?? t.id)}</span>
-                      <span className="font-mono text-xs text-dim">
-                        {t.kind === 'research' ? '委托调查' : '固定配方'} · {tail(t.id, 10)} · {shortTime(t.created)}
+            {items.length > 0 && (
+              <ul>
+                {items.map(t => (
+                  <li key={t.id}>
+                    <button
+                      type="button"
+                      data-job-id={t.id}
+                      aria-current={selected === t.id ? 'true' : undefined}
+                      onClick={() => setSelected(t.id)}
+                      className={cn(
+                        'flex w-full items-center gap-2 border-b px-4 py-2.5 text-left transition-colors hover:bg-hover [li:last-child_&]:border-b-0',
+                        selected === t.id && 'bg-raised shadow-[inset_2px_0_0_var(--color-fg)] hover:bg-raised'
+                      )}
+                    >
+                      <span className="min-w-0 flex-1">
+                        <span className="block truncate text-[13px] text-fg">{String(t.payload?.goal ?? t.id)}</span>
+                        <span className="font-mono text-xs text-dim">
+                          {jobKinds[t.kind] ?? t.kind} · {tail(t.id, 10)} · {shortTime(t.created)}
+                        </span>
                       </span>
-                    </span>
-                    <StateBadge state={t.state} />
-                  </button>
-                </li>
-              ))}
-            </ul>
+                      <StateBadge state={t.state} />
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            )}
           </Panel>
         </div>
         <Panel aria-label="过程与依据">

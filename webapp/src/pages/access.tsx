@@ -1,4 +1,4 @@
-import { SyntheticEvent, useState } from 'react'
+import { SyntheticEvent, useEffect, useState } from 'react'
 import { EyeOff, KeyRound, MoreHorizontal } from 'lucide-react'
 import { api, ApiKey, Role } from '../lib/api'
 import { useData, useFeedback, useRun } from '../lib/feedback'
@@ -11,8 +11,10 @@ import { Dialog, DialogBody, DialogContent, DialogFooter, DialogTitle } from '..
 import { Field, Input, Select, Textarea } from '../components/input'
 import { Menu, MenuContent, MenuItem, MenuTrigger } from '../components/menu'
 import { Page, PageHeader } from '../components/page'
-import { Empty, KeyValues, Loading, Note, Panel, PanelBody, PanelHeader } from '../components/panel'
+import { Empty, ErrorLine, KeyValues, Loading, Note, Panel, PanelBody, PanelHeader } from '../components/panel'
 import { Table, Td, Th } from '../components/table'
+
+const keyStates: Record<string, string> = { active: '可用', expired: '已过期', disabled: '已停用' }
 
 function Keys() {
   const { kb, logout } = useSession()
@@ -20,12 +22,15 @@ function Keys() {
   const { confirm } = useFeedback()
   const keys = useData(() => api.keys(), [])
   const [form, setForm] = useState({ name: '', role: 'reader' as Role, kbs: kb, expires: '' })
+  const [creating, setCreating] = useState(false)
   const [fresh, setFresh] = useState('')
   const [renaming, setRenaming] = useState<ApiKey | null>(null)
   const [newName, setNewName] = useState('')
 
   async function create(event: SyntheticEvent) {
     event.preventDefault()
+    if (creating) return
+    setCreating(true)
     const r = await run(
       () =>
         api.createKey({
@@ -36,6 +41,7 @@ function Keys() {
         }),
       '已创建。新 Key 只显示这一次，请先保存。'
     )
+    setCreating(false)
     if (r) {
       setFresh(r.key)
       setForm({ ...form, name: '' })
@@ -94,9 +100,9 @@ function Keys() {
                 <Input mono required={form.role !== 'admin'} disabled={form.role === 'admin'} value={form.role === 'admin' ? '' : form.kbs} onChange={e => setForm({ ...form, kbs: e.target.value })} />
               </Field>
               <div className="sm:col-span-2">
-                <Button type="submit" variant="primary">
+                <Button type="submit" variant="primary" disabled={creating}>
                   <KeyRound />
-                  创建并显示一次
+                  {creating ? '创建中…' : '创建并显示一次'}
                 </Button>
               </div>
             </form>
@@ -107,7 +113,7 @@ function Keys() {
           <PanelBody className="space-y-3">
             {fresh ? (
               <>
-                <Textarea mono readOnly rows={3} value={fresh} onFocus={e => e.currentTarget.select()} />
+                <Textarea aria-label="新创建的 API Key" mono readOnly rows={3} value={fresh} onFocus={e => e.currentTarget.select()} />
                 <div className="flex gap-2">
                   <CopyButton text={fresh} label="复制新 Key" className={buttonVariants()} />
                   <Button variant="ghost" onClick={() => setFresh('')}>
@@ -125,7 +131,9 @@ function Keys() {
       <Panel>
         <PanelHeader title="访问 Key" meta={<span>{keys.data?.items.length ?? 0} 把</span>} />
         {keys.loading && !keys.data && <Loading />}
-        {keys.data && (
+        <ErrorLine className="m-4">{keys.error}</ErrorLine>
+        {keys.data && keys.data.items.length === 0 && <Empty title="还没有访问 Key" />}
+        {keys.data && keys.data.items.length > 0 && (
           <Table>
             <thead>
               <tr>
@@ -155,7 +163,7 @@ function Keys() {
                   <Td className="whitespace-nowrap text-xs">{when(k.expires_at, '不过期')}</Td>
                   <Td>
                     <Badge tone={k.disabled ? 'off' : k.state === 'active' ? 'ok' : 'warn'} dot>
-                      {k.disabled ? '已停用' : k.state === 'active' ? '可用' : k.state}
+                      {k.disabled ? '已停用' : keyStates[k.state] ?? k.state}
                     </Badge>
                   </Td>
                   <Td className="text-right">
@@ -212,9 +220,12 @@ function Keys() {
 
 export default function AccessPage() {
   const { system, kb, profile, setProfile, may } = useSession()
+  const { toast } = useFeedback()
   const [draft, setDraft] = useState(profile)
+  useEffect(() => setDraft(profile), [profile])
   const origin = window.location.origin
   const mcp = system.mcp
+  const transports = (mcp?.http_post ?? []).map(t => t.toUpperCase()).join(' / ')
   return (
     <Page>
       <PageHeader title="接入" desc="配置 CLI、MCP 和 API 访问。" cli={`xrag keys list --profile ${profile}`} />
@@ -227,7 +238,11 @@ export default function AccessPage() {
                 className="flex items-end gap-2"
                 onSubmit={e => {
                   e.preventDefault()
-                  if (draft.trim()) setProfile(draft.trim())
+                  const next = draft.trim()
+                  if (next) {
+                    setProfile(next)
+                    toast(`已将 CLI profile 切换为 ${next}`, 'ok')
+                  }
                 }}
               >
                 <Field label="CLI profile 名称" className="flex-1">
@@ -254,7 +269,7 @@ export default function AccessPage() {
             <KeyValues
               rows={[
                 ['HTTP 端点', <code key="e">{origin}/mcp</code>],
-                ['传输', `POST ${(mcp?.http_post ?? []).map(t => t.toUpperCase()).join(' / ')}；CLI 另支持 stdio`],
+                ['传输', transports ? `POST ${transports}；CLI 另支持 stdio` : 'CLI 支持 stdio'],
                 ['协议版本', (mcp?.versions ?? []).join('、') || '—'],
                 ['资源与提示', mcp?.resources ? '检索指南、可见目录、固定引用；提示教 Agent 组合查法' : '—'],
                 ['外部 OAuth', mcp?.oauth_resource_server ? '已启用资源服务（令牌检查）' : '未启用；默认使用 API Key']

@@ -2,6 +2,7 @@ import { SyntheticEvent, useEffect, useMemo, useState } from 'react'
 import { Download, FlaskConical, Play, Plus, RefreshCw, Upload, X } from 'lucide-react'
 import { api, downloadJSON, EvalDraft, EvalReport, QueryRecord } from '../lib/api'
 import { useData, usePolling, useRun } from '../lib/feedback'
+import { navigate, useLocation } from '../lib/router'
 import { useSession } from '../lib/session'
 import { pct, shortTime, tail } from '../lib/utils'
 import { Badge, StateBadge } from '../components/badge'
@@ -56,14 +57,14 @@ function Report({ report }: { report: EvalReport }) {
           {report.summaries.map(s => (
             <tr key={s.strategy}>
               <Td className="text-fg">{strategyLabel(s.strategy)}</Td>
-              <Td className="font-mono">{pct(s.hit_at_k)}</Td>
-              <Td className="font-mono">{pct(s.recall_at_k)}</Td>
-              <Td className="font-mono">{s.mrr.toFixed(3)}</Td>
-              <Td className="font-mono">{s.negative_accuracy == null ? <span className="font-sans text-faint">无此类题</span> : pct(s.negative_accuracy)}</Td>
-              <Td className={`font-mono ${s.errors ? 'text-err' : ''}`}>
+              <Td className="font-mono tabular-nums">{pct(s.hit_at_k)}</Td>
+              <Td className="font-mono tabular-nums">{pct(s.recall_at_k)}</Td>
+              <Td className="font-mono tabular-nums">{s.mrr.toFixed(3)}</Td>
+              <Td className="font-mono tabular-nums">{s.negative_accuracy == null ? <span className="font-sans text-faint">无此类题</span> : pct(s.negative_accuracy)}</Td>
+              <Td className={`font-mono tabular-nums ${s.errors ? 'text-err' : ''}`}>
                 {s.errors} / {s.cases}
               </Td>
-              <Td className="font-mono">{s.p95_ms} ms</Td>
+              <Td className="font-mono tabular-nums">{s.p95_ms} ms</Td>
             </tr>
           ))}
         </tbody>
@@ -88,8 +89,9 @@ function Report({ report }: { report: EvalReport }) {
           const verdict = row.error ? '执行失败' : row.expected_empty ? (row.score.empty_correct ? '无结果，符合预期' : '出现非预期结果') : row.score.hit ? '命中' : '未命中'
           const tone = row.error ? 'err' : (row.expected_empty ? row.score.empty_correct : row.score.hit) ? 'ok' : 'warn'
           return (
-            <details key={i} className="rounded-lg border border-line bg-bg">
-              <summary className="flex cursor-pointer list-none flex-wrap items-center gap-2 px-3 py-2 text-[13px]">
+            <details key={i} className="group rounded-lg border border-line bg-bg">
+              <summary className="flex cursor-pointer list-none flex-wrap items-center gap-2 px-3 py-2 text-[13px] hover:bg-hover/60">
+                <span aria-hidden="true" className="font-mono text-faint transition-transform group-open:rotate-90">›</span>
                 <code className="text-fg">{row.case_id}</code>
                 <span className="text-dim">{strategyLabel(row.strategy)}</span>
                 <Badge tone={tone} dot>
@@ -122,6 +124,10 @@ function Compare() {
   const [k, setK] = useState(5)
   const [file, setFile] = useState<File | null>(null)
   const [report, setReport] = useState<{ id: string; report: EvalReport } | null>(null)
+
+  useEffect(() => {
+    setReport(null)
+  }, [kb])
 
   useEffect(() => {
     if (!kbSets.some(s => s.id === setId)) setSetId(kbSets[0]?.id ?? '')
@@ -184,6 +190,7 @@ function Compare() {
         <Panel>
           <PanelHeader title="题集" meta={<span>{kbSets.length} 个版本</span>} />
           <PanelBody className="space-y-3">
+            <ErrorLine>{sets.error}</ErrorLine>
             <Field label="选择题集">
               <Select value={setId} onChange={e => setSetId(e.target.value)}>
                 {kbSets.length === 0 && <option value="">还没有题集</option>}
@@ -205,7 +212,16 @@ function Compare() {
                   <FlaskConical />
                   载入合成样例
                 </Button>
-                <Button size="sm" variant="ghost" disabled={!selectedSet} onClick={async () => selectedSet && downloadJSON(await api.evalSet(selectedSet.id), `xrag-eval-set-${selectedSet.id}.json`)}>
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  disabled={!selectedSet}
+                  onClick={async () => {
+                    if (!selectedSet) return
+                    const data = await run(() => api.evalSet(selectedSet.id))
+                    if (data) downloadJSON(data, `xrag-eval-set-${selectedSet.id}.json`)
+                  }}
+                >
                   <Download />
                   导出
                 </Button>
@@ -236,7 +252,7 @@ function Compare() {
                 })}
               </div>
               <Field label="比较前 K 项">
-                <Input type="number" min={1} max={50} value={k} onChange={e => setK(Number(e.target.value))} className="w-24" />
+                <Input type="number" min={1} max={50} value={k} onChange={e => setK(Math.max(1, Number(e.target.value) || 1))} className="w-24" />
               </Field>
               <Button type="submit" variant="primary">
                 <Play />
@@ -250,6 +266,8 @@ function Compare() {
 
       <Panel>
         <PanelHeader title="对比任务" meta={<span>{runs.data?.items.length ?? 0} 个</span>} />
+        {runs.loading && !runs.data && <Loading />}
+        <ErrorLine className="m-4">{runs.error}</ErrorLine>
         {runs.data && runs.data.items.length === 0 && <Empty mark title="还没有对比任务">先导入题集，再选择策略运行。</Empty>}
         {runs.data && runs.data.items.length > 0 && (
           <Table>
@@ -265,13 +283,15 @@ function Compare() {
             <tbody>
               {runs.data.items.map(j => (
                 <tr key={j.id} className={report?.id === j.id ? 'bg-raised' : undefined}>
-                  <Td className="font-mono text-xs text-fg">{tail(j.id, 12)}</Td>
+                  <Td className="font-mono text-xs text-fg" title={j.id}>
+                    {tail(j.id, 12)}
+                  </Td>
                   <Td>{j.payload?.set?.name ?? '—'}</Td>
                   <Td>
                     <StateBadge state={j.state} />
                     {j.error && <p className="mt-1 text-xs text-err">{j.error}</p>}
                   </Td>
-                  <Td className="font-mono text-xs">{shortTime(j.created)}</Td>
+                  <Td className="whitespace-nowrap font-mono text-xs tabular-nums">{shortTime(j.created)}</Td>
                   <Td className="text-right">
                     <Button size="sm" variant="ghost" disabled={!['succeeded', 'partial'].includes(j.state)} onClick={() => void openReport(j.id)}>
                       查看报告
@@ -286,7 +306,14 @@ function Compare() {
 
       {report && (
         <Panel>
-          <PanelHeader title={`同题比较 · ${tail(report.id, 12)}`} />
+          <PanelHeader
+            title={`同题比较 · ${tail(report.id, 12)}`}
+            actions={
+              <Button size="sm" variant="ghost" onClick={() => setReport(null)}>
+                收起报告
+              </Button>
+            }
+          />
           <PanelBody>
             <Report report={report.report} />
           </PanelBody>
@@ -308,9 +335,14 @@ function Drafts() {
   const paths = (files.data?.items ?? []).map(i => i.path ?? '').filter(Boolean)
   const [pub, setPub] = useState({ name: '', family: 'default', purpose: 'development' })
 
+  useEffect(() => {
+    setSelected([])
+  }, [kb])
+
   function startApprove(d: EvalDraft) {
     setForm({ question: d.case.question, expected_empty: Boolean(d.case.expected_empty), note: '' })
-    setTargets((d.case.expected ?? []).map(t => ({ path: t.path, anchor: t.anchor ?? '' })))
+    const existing = (d.case.expected ?? []).map(t => ({ path: t.path, anchor: t.anchor ?? '' }))
+    setTargets(existing.length ? existing : [{ path: '', anchor: '' }])
     setApproving(d)
   }
 
@@ -347,7 +379,10 @@ function Drafts() {
       if (!selected.length) throw new Error('至少选择一个已确认的问题')
       return api.setFromDrafts({ kb, ...pub, draft_ids: selected })
     }, '独立题集已保存')
-    if (set) setSelected([])
+    if (set) {
+      setSelected([])
+      setPub(p => ({ ...p, name: '' }))
+    }
   }
 
   const items = drafts.data?.items ?? []
@@ -356,33 +391,37 @@ function Drafts() {
       <Panel>
         <PanelHeader title="从反馈整理的测试问题" meta={<span>先确认期望资料，再发布为独立题集</span>} />
         {drafts.loading && !drafts.data && <Loading />}
+        <ErrorLine className="m-4">{drafts.error}</ErrorLine>
         {drafts.data && items.length === 0 && <Empty title="还没有待确认的问题">在“反馈”页对一条反馈点“整理成测试问题”。</Empty>}
-        <ul>
-          {items.map(d => (
-            <li key={d.id} className="flex items-start gap-3 border-b px-4 py-3">
-              <input
-                type="checkbox"
-                className="mt-1 h-3.5 w-3.5"
-                aria-label="选入题集"
-                disabled={d.status !== 'approved'}
-                checked={selected.includes(d.id)}
-                onChange={e => setSelected(s => (e.target.checked ? [...s, d.id] : s.filter(x => x !== d.id)))}
-              />
-              <div className="min-w-0 flex-1">
-                <p className="text-[13px] text-fg">{d.case.question || '原资料不可用'}</p>
-                <p className="mt-0.5 font-mono text-xs text-dim">
-                  {d.id} · 修订 {d.revision} · 反馈 {d.feedback_id}
-                </p>
-              </div>
-              <Badge tone={d.status === 'approved' ? 'ok' : d.status === 'unavailable' ? 'off' : 'warn'}>{d.status === 'approved' ? '已确认' : d.status === 'unavailable' ? '不可用' : '待确认'}</Badge>
-              {d.status !== 'unavailable' && (
-                <Button size="sm" variant="ghost" onClick={() => startApprove(d)}>
-                  确认问题与期望
-                </Button>
-              )}
-            </li>
-          ))}
-        </ul>
+        {items.length > 0 && (
+          <ul>
+            {items.map(d => (
+              <li key={d.id} className="flex items-start gap-3 border-b px-4 py-3 last:border-b-0">
+                <input
+                  type="checkbox"
+                  className="mt-1 h-3.5 w-3.5"
+                  aria-label={`选入题集：${d.case.question || d.id}`}
+                  title={d.status !== 'approved' ? '请先点右侧“确认问题与期望”后再选入题集' : undefined}
+                  disabled={d.status !== 'approved'}
+                  checked={selected.includes(d.id)}
+                  onChange={e => setSelected(s => (e.target.checked ? [...s, d.id] : s.filter(x => x !== d.id)))}
+                />
+                <div className="min-w-0 flex-1">
+                  <p className="text-[13px] text-fg">{d.case.question || '原资料不可用'}</p>
+                  <p className="mt-0.5 font-mono text-xs text-dim">
+                    {d.id} · 修订 {d.revision} · 反馈 {d.feedback_id}
+                  </p>
+                </div>
+                <Badge tone={d.status === 'approved' ? 'ok' : d.status === 'unavailable' ? 'off' : 'warn'}>{d.status === 'approved' ? '已确认' : d.status === 'unavailable' ? '不可用' : '待确认'}</Badge>
+                {d.status !== 'unavailable' && (
+                  <Button size="sm" variant="ghost" onClick={() => startApprove(d)}>
+                    确认问题与期望
+                  </Button>
+                )}
+              </li>
+            ))}
+          </ul>
+        )}
       </Panel>
       <Panel>
         <PanelHeader title="发布为题集" meta={<span>已选 {selected.length} 题</span>} />
@@ -420,7 +459,7 @@ function Drafts() {
                 <div className="space-y-2">
                   <span className="block text-xs text-dim">期望找到的资料</span>
                   {targets.map((t, i) => (
-                    <div key={i} className="grid grid-cols-[minmax(0,1fr)_minmax(0,1fr)_auto] gap-2">
+                    <div key={i} className="grid gap-2 sm:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_auto]">
                       <Select aria-label="期望文件" value={t.path} onChange={e => setTargets(ts => ts.map((x, j) => (j === i ? { ...x, path: e.target.value } : x)))}>
                         <option value="">选择已发布文件</option>
                         {paths.map(p => (
@@ -465,7 +504,8 @@ function Queries() {
   const { kb } = useSession()
   const run = useRun()
   const records = useData(() => api.queries(), [kb])
-  const items = (records.data?.items ?? []).filter(q => q.kbs.includes(kb)).slice(0, 30)
+  const all = (records.data?.items ?? []).filter(q => q.kbs.includes(kb))
+  const items = all.slice(0, 30)
   const [detail, setDetail] = useState<QueryRecord | null>(null)
   const [diagnoseFor, setDiagnoseFor] = useState<QueryRecord | null>(null)
   const [form, setForm] = useState({ path: '', anchor: '' })
@@ -480,7 +520,18 @@ function Queries() {
 
   return (
     <Panel>
-      <PanelHeader title="查询记录" meta={<span>保存的候选与执行阶段 · 最多保留 2,000 条普通查询摘要</span>} actions={<Button size="sm" variant="ghost" onClick={() => void records.reload()}><RefreshCw />刷新</Button>} />
+      <PanelHeader
+        title="查询记录"
+        meta={<span>{all.length > 30 ? `显示最近 30 / 共 ${all.length} 条 · ` : ''}最多保留 2,000 条普通查询摘要</span>}
+        actions={
+          <Button size="sm" variant="ghost" onClick={() => void records.reload()}>
+            <RefreshCw />
+            刷新
+          </Button>
+        }
+      />
+      {records.loading && !records.data && <Loading />}
+      <ErrorLine className="m-4">{records.error}</ErrorLine>
       {records.data && items.length === 0 && <Empty title="还没有查询记录">先在“检索”页执行一次查询。</Empty>}
       {items.length > 0 && (
         <Table>
@@ -494,30 +545,37 @@ function Queries() {
             </tr>
           </thead>
           <tbody>
-            {items.map(q => (
-              <tr key={q.id}>
-                <Td className="max-w-[320px] truncate text-fg">{q.request.q || q.request.name || q.request.pattern || <span className="font-mono text-xs text-dim">{tail(q.id, 12)}</span>}</Td>
-                <Td className="font-mono text-xs">{q.response.action}</Td>
-                <Td className="font-mono text-xs">{q.response.returned}</Td>
-                <Td className="whitespace-nowrap font-mono text-xs">{shortTime(q.created)}</Td>
-                <Td className="whitespace-nowrap text-right">
-                  <Button size="sm" variant="ghost" onClick={async () => setDetail((await run(() => api.queryRecord(q.id)))?.items[0] ?? null)}>
-                    保存的过程
-                  </Button>
-                  <Button
-                    size="sm"
-                    variant="ghost"
-                    onClick={() => {
-                      setForm({ path: '', anchor: '' })
-                      setResult(null)
-                      setDiagnoseFor(q)
-                    }}
-                  >
-                    为什么没找到？
-                  </Button>
-                </Td>
-              </tr>
-            ))}
+            {items.map(q => {
+              const label = q.request.q || q.request.name || q.request.pattern
+              return (
+                <tr key={q.id}>
+                  <Td className="max-w-[320px] truncate text-fg" title={label || q.id}>
+                    {label || <span className="font-mono text-xs text-dim">{tail(q.id, 12)}</span>}
+                  </Td>
+                  <Td className="font-mono text-xs">{q.response.action}</Td>
+                  <Td className="font-mono text-xs tabular-nums">{q.response.returned}</Td>
+                  <Td className="whitespace-nowrap font-mono text-xs tabular-nums">{shortTime(q.created)}</Td>
+                  <Td className="whitespace-nowrap text-right">
+                    <div className="flex justify-end gap-1">
+                      <Button size="sm" variant="ghost" onClick={async () => setDetail((await run(() => api.queryRecord(q.id)))?.items[0] ?? null)}>
+                        保存的过程
+                      </Button>
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        onClick={() => {
+                          setForm({ path: '', anchor: '' })
+                          setResult(null)
+                          setDiagnoseFor(q)
+                        }}
+                      >
+                        为什么没找到？
+                      </Button>
+                    </div>
+                  </Td>
+                </tr>
+              )
+            })}
           </tbody>
         </Table>
       )}
@@ -553,8 +611,14 @@ function Queries() {
   )
 }
 
+const evalTabs = ['compare', 'drafts', 'queries'] as const
+type EvalTab = (typeof evalTabs)[number]
+
 export default function EvalPage() {
   const { profile } = useSession()
+  const location = useLocation()
+  const param = location.search.get('tab') as EvalTab | null
+  const current: EvalTab = param && evalTabs.includes(param) ? param : 'compare'
   return (
     <Page>
       <PageHeader
@@ -562,7 +626,7 @@ export default function EvalPage() {
         desc="用同一组问题比较检索策略，查看命中结果和遗漏资料。"
         cli={`xrag eval run SET_ID --wait --profile ${profile}`}
       />
-      <Tabs defaultValue="compare">
+      <Tabs value={current} onValueChange={v => navigate(v === 'compare' ? '/eval' : `/eval?tab=${v}`, true)}>
         <TabsList className="-mx-1 px-1">
           <TabsTrigger value="compare">对比</TabsTrigger>
           <TabsTrigger value="drafts">待确认问题</TabsTrigger>

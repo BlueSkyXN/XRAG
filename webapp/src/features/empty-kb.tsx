@@ -11,6 +11,7 @@ export function EmptyKb({ kb, external, onSelectExternal }: { kb: string; extern
   if (external) {
     return (
       <Empty
+        mark
         title={onSelectExternal ? '本库暂无已发布文件，可以查询外部服务' : '可以直接查询外部服务'}
         action={onSelectExternal && <Button variant="outline" size="sm" onClick={onSelectExternal}>查询外部服务<ArrowRight /></Button>}
       >
@@ -20,7 +21,8 @@ export function EmptyKb({ kb, external, onSelectExternal }: { kb: string; extern
   }
   return (
     <Empty
-      title={`知识库 ${kb} 还没有可检索的文件`}
+      mark
+      title={kb ? `知识库 ${kb} 还没有可检索的文件` : '当前知识库还没有可检索的文件'}
       action={canManage && (
         <Button variant="outline" size="sm" onClick={() => navigate('/sources')}>
           去资料与来源

@@ -15,6 +15,7 @@ export function Login({ onDone }: { onDone: () => Promise<void> }) {
   const [busy, setBusy] = useState(false)
 
   useEffect(() => {
+    document.title = '登录 · XRAG'
     api.loginMode().then(m => setMode(m.mode), () => setMode('password'))
     fetch('/healthz')
       .then(r => r.json())
@@ -24,6 +25,7 @@ export function Login({ onDone }: { onDone: () => Promise<void> }) {
 
   async function submit(event: SyntheticEvent) {
     event.preventDefault()
+    if (!mode) return
     setError('')
     setBusy(true)
     try {
@@ -50,27 +52,33 @@ export function Login({ onDone }: { onDone: () => Promise<void> }) {
         <h1 className="text-[20px] font-semibold leading-snug tracking-tight">可组合的多路知识检索</h1>
         <p className="mt-1.5 text-[13px] leading-relaxed text-dim">检索资料，查看原文、行号和版本。</p>
 
-        <form id={mode === 'key' ? 'key-form' : 'password-form'} onSubmit={submit} className="mt-7 space-y-3.5 rounded-xl border border-line bg-panel p-5">
-          {mode === 'key' ? (
-            <Field label="API Key">
-              <Input type="password" mono value={secret} onChange={e => setSecret(e.target.value)} placeholder="xrag_…" autoComplete="off" required autoFocus />
-            </Field>
-          ) : (
-            <>
-              <Field label="用户名">
-                <Input value={username} onChange={e => setUsername(e.target.value)} autoComplete="username" required autoFocus disabled={!mode} />
+        {!mode ? (
+          <div className="mt-7 rounded-xl border border-line bg-panel p-5 text-[13px] text-dim" role="status">
+            正在检查登录方式…
+          </div>
+        ) : (
+          <form id={mode === 'key' ? 'key-form' : 'password-form'} onSubmit={submit} className="mt-7 space-y-3.5 rounded-xl border border-line bg-panel p-5">
+            {mode === 'key' ? (
+              <Field label="API Key">
+                <Input type="password" mono value={secret} onChange={e => setSecret(e.target.value)} placeholder="xrag_…" autoComplete="off" required autoFocus />
               </Field>
-              <Field label="密码">
-                <Input type="password" value={secret} onChange={e => setSecret(e.target.value)} autoComplete="current-password" required disabled={!mode} />
-              </Field>
-            </>
-          )}
-          <ErrorLine>{error}</ErrorLine>
-          <Button type="submit" variant="primary" size="lg" className="w-full" disabled={busy || !mode}>
-            {busy ? '正在登录…' : '进入工作台'}
-            {!busy && <ArrowRight />}
-          </Button>
-        </form>
+            ) : (
+              <>
+                <Field label="用户名">
+                  <Input value={username} onChange={e => setUsername(e.target.value)} autoComplete="username" required autoFocus />
+                </Field>
+                <Field label="密码">
+                  <Input type="password" value={secret} onChange={e => setSecret(e.target.value)} autoComplete="current-password" required />
+                </Field>
+              </>
+            )}
+            <ErrorLine>{error}</ErrorLine>
+            <Button type="submit" variant="primary" size="lg" className="w-full" disabled={busy}>
+              {busy ? '正在登录…' : '进入工作台'}
+              {!busy && <ArrowRight />}
+            </Button>
+          </form>
+        )}
       </div>
     </main>
   )

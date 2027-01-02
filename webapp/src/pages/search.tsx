@@ -1,7 +1,7 @@
 import { KeyboardEvent, SyntheticEvent, useEffect, useMemo, useRef, useState } from 'react'
-import { BookmarkPlus, ChevronDown, ChevronLeft, ChevronRight, Filter, X } from 'lucide-react'
+import { BookmarkPlus, ChevronDown, ChevronLeft, ChevronRight, Code2, Filter, X } from 'lucide-react'
 import { api, ApiError, Item, KBDiscovery, QueryResponse } from '../lib/api'
-import { errorText, useData, useRun } from '../lib/feedback'
+import { errorText, useData, useFeedback, useRun } from '../lib/feedback'
 import { invocation } from '../lib/invocation'
 import { useMediaQuery } from '../lib/media'
 import { navigate, useLocation } from '../lib/router'
@@ -11,13 +11,14 @@ import { Badge, Kbd, RouteTag } from '../components/badge'
 import { Button } from '../components/button'
 import { Chip, Segmented } from '../components/chip'
 import { CodeBlock, JsonBlock } from '../components/code'
+import { Dialog, DialogContent, DialogTitle } from '../components/dialog'
 import { Condition, describeFilter, FilterDialog, GroupOptions, rangeFilter, toFilter } from '../features/search-options'
 import { AggregateSummary, GroupRow } from '../features/group-results'
 import { Field, Input, Select } from '../components/input'
 import { Marked, queryTerms } from '../components/marked'
 import { Menu, MenuContent, MenuItem, MenuLabel, MenuTrigger } from '../components/menu'
 import { Page } from '../components/page'
-import { Empty, ErrorLine, Panel, PanelHeader } from '../components/panel'
+import { Empty, ErrorLine, Loading, Panel, PanelHeader } from '../components/panel'
 import { Pipeline } from '../components/pipeline'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '../components/tabs'
 import { FeedbackDialog } from '../features/feedback-dialog'
@@ -49,6 +50,7 @@ function ResultRow({
   terms,
   active,
   onSelect,
+  onFocus,
   onFeedback,
   onCite,
   cited,
@@ -60,6 +62,7 @@ function ResultRow({
   terms: string[]
   active: boolean
   onSelect: () => void
+  onFocus: () => void
   onFeedback: () => void
   onCite: () => void
   cited: boolean
@@ -69,20 +72,17 @@ function ResultRow({
   const routes = itemRoutes(item, action)
   const lines = lineRange(item.line_start, item.line_end)
   return (
-    <li>
-      <div
-        role="button"
+    <li className={cn('border-b transition-colors hover:bg-hover', active && 'bg-raised shadow-[inset_2px_0_0_var(--color-fg)] hover:bg-raised')}>
+      <button
+        type="button"
         tabIndex={active ? 0 : -1}
         data-row={index}
         aria-current={active ? 'true' : undefined}
         onClick={onSelect}
-        onFocus={onSelect}
-        className={cn(
-          'grid cursor-pointer grid-cols-[1.75rem_minmax(0,1fr)_auto] gap-x-2.5 gap-y-1 border-b px-3.5 py-3 outline-none transition-colors hover:bg-hover focus-visible:bg-hover',
-          active && 'bg-raised shadow-[inset_2px_0_0_var(--color-fg)] hover:bg-raised'
-        )}
+        onFocus={onFocus}
+        className="grid w-full cursor-pointer grid-cols-[1.75rem_minmax(0,1fr)_auto] gap-x-2.5 gap-y-1 px-3.5 py-3 text-left focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-focus"
       >
-        <span className="row-span-3 pt-px text-right font-mono text-xs leading-6 text-faint">{index + 1}</span>
+        <span className="row-span-3 pt-px text-right font-mono text-xs leading-6 text-faint tabular-nums">{index + 1}</span>
         <span className="min-w-0 truncate leading-6">
           <b className="font-semibold">{view.title}</b>
           {view.section && (
@@ -92,7 +92,7 @@ function ResultRow({
             </>
           )}
         </span>
-        <span className="text-right font-mono text-xs leading-6 text-faint">
+        <span className="text-right font-mono text-xs leading-6 text-faint tabular-nums">
           {action !== 'search.notes' && item.score !== undefined && item.score !== 0 && `${rankingLabels[item.ranking ?? ''] ?? item.ranking ?? ''} ${item.score.toFixed(4)}`}
         </span>
         <span className="col-span-2 flex min-w-0 flex-wrap items-center gap-x-2.5 gap-y-1 font-mono text-xs text-dim">
@@ -116,19 +116,19 @@ function ResultRow({
             <Marked text={view.snippet} terms={terms} />
           </p>
         )}
-        {active && canWrite && (
-          <div className="col-span-2 flex flex-wrap gap-1.5 pt-1">
-            <Button size="sm" variant="outline" onClick={e => (e.stopPropagation(), onFeedback())}>
-              <Kbd>F</Kbd>
-              反馈这条结果
-            </Button>
-            <Button size="sm" variant="outline" disabled={cited} onClick={e => (e.stopPropagation(), onCite())}>
-              <Kbd>D</Kbd>
-              {cited ? '已加入草稿依据' : '用作草稿依据'}
-            </Button>
-          </div>
-        )}
-      </div>
+      </button>
+      {active && canWrite && (
+        <div className="flex flex-wrap gap-1.5 pb-3 pl-[3.25rem] pr-3.5">
+          <Button size="sm" variant="outline" onClick={onFeedback}>
+            <Kbd>F</Kbd>
+            反馈这条结果
+          </Button>
+          <Button size="sm" variant="outline" disabled={cited} onClick={onCite}>
+            <Kbd>D</Kbd>
+            {cited ? '已加入草稿依据' : '用作草稿依据'}
+          </Button>
+        </div>
+      )}
     </li>
   )
 }
@@ -145,6 +145,7 @@ function SearchWorkspace({ text, setText }: { text: string; setText: (value: str
   const { kb, caps, actions, scope, setScope, may, profile, addCite, cites } = session
   const location = useLocation()
   const run = useRun()
+  const { toast } = useFeedback()
   const desktop = useMediaQuery('(min-width: 1024px)')
 
   const initialAction = (location.search.get('action') as SearchAction) || '+ask'
@@ -173,6 +174,7 @@ function SearchWorkspace({ text, setText }: { text: string; setText: (value: str
   const [support, setSupport] = useState(0)
   const [tab, setTab] = useState('read')
   const [sheetOpen, setSheetOpen] = useState(false)
+  const [inspectOpen, setInspectOpen] = useState(false)
   const [feedbackItem, setFeedbackItem] = useState<Item | null>(null)
   const inputRef = useRef<HTMLInputElement>(null)
   const listRef = useRef<HTMLOListElement>(null)
@@ -302,6 +304,11 @@ function SearchWorkspace({ text, setText }: { text: string; setText: (value: str
     }
   }
 
+  function focusRow(index: number) {
+    setSelected(index)
+    setSupport(0)
+  }
+
   function select(index: number, refIndex = 0) {
     setSelected(index)
     setSupport(refIndex)
@@ -309,14 +316,19 @@ function SearchWorkspace({ text, setText }: { text: string; setText: (value: str
     if (!desktop) setSheetOpen(true)
   }
 
+  function citeRefFor(item: Item) {
+    return submitted?.action === 'search.notes' ? item.support_refs?.[0] ?? item.ref : item.ref
+  }
+
   function cite(item: Item) {
-    if (!item.ref || item.kind === 'external' || item.kind === 'group') return
+    const ref = citeRefFor(item)
+    if (!ref || item.kind === 'external' || item.kind === 'group') return
     const v = itemView(item)
-    const ref = submitted?.action === 'search.notes' ? item.support_refs?.[0] ?? item.ref : item.ref
     addCite({ ref, kb, label: `${item.path ?? v.title}${item.line_start ? `:${lineRange(item.line_start, item.line_end)}` : ''}` })
   }
 
   function onListKey(event: KeyboardEvent<HTMLOListElement>) {
+    if (event.metaKey || event.ctrlKey || event.altKey) return
     const move = event.key === 'ArrowDown' ? 1 : event.key === 'ArrowUp' ? -1 : 0
     if (move) {
       event.preventDefault()
@@ -326,8 +338,6 @@ function SearchWorkspace({ text, setText }: { text: string; setText: (value: str
       listRef.current?.querySelector<HTMLElement>(`[data-row="${offset + next}"]`)?.focus()
     } else if (current?.kind === 'group') {
       return
-    } else if (event.key === 'Enter' && !desktop) {
-      setSheetOpen(true)
     } else if ((event.key === 'f' || event.key === 'F') && current?.ref && current.kind !== 'external' && may('contributor')) {
       setFeedbackItem(current)
     } else if ((event.key === 'd' || event.key === 'D') && current?.ref && may('contributor')) {
@@ -371,10 +381,13 @@ function SearchWorkspace({ text, setText }: { text: string; setText: (value: str
   const candidateHandle = response ? isCandidateHandle(response) : false
   const cachedMembers = typeof response?.strategy?.cached_members === 'number' ? response.strategy.cached_members : null
 
+  const summaryCited = Boolean(response?.summary_ref && cites.some(c => c.ref === response.summary_ref))
+
   return (
     <Page>
+      <h1 className="sr-only">检索</h1>
       {/* 命令卡 */}
-      <form onSubmit={submit} className="rounded-[10px] border border-line-strong bg-panel" aria-label="检索">
+      <form onSubmit={submit} className="rounded-[10px] border border-line-strong bg-panel transition-shadow focus-within:border-focus focus-within:ring-2 focus-within:ring-focus/20" aria-label="检索">
         <div className="flex min-h-[52px] items-center gap-2.5 px-3.5 font-mono text-[15px]">
           <span aria-hidden="true" className="text-faint">
             ❯
@@ -470,7 +483,11 @@ function SearchWorkspace({ text, setText }: { text: string; setText: (value: str
           <Chip pressed={trace} onClick={() => setTrace(v => !v)}>
             <code>--trace</code> 执行过程
           </Chip>
-          <Chip onClick={() => setLimit(l => (l === 10 ? 20 : l === 20 ? 5 : 10))} title="每页条数，点击切换 5 / 10 / 20">
+          <Chip
+            onClick={() => setLimit(l => (l === 10 ? 20 : l === 20 ? 5 : 10))}
+            aria-label={`每页 ${limit} 条，点击切换 5、10、20`}
+            title="每页条数，点击切换 5 / 10 / 20"
+          >
             <code>--limit</code> {limit}
           </Chip>
           {action === '+ask' && (externalConfigured || includeExternal) && (
@@ -572,18 +589,32 @@ function SearchWorkspace({ text, setText }: { text: string; setText: (value: str
             actions={
               response && (
                 <>
+                  <Button size="sm" variant="ghost" className="lg:hidden" onClick={() => setInspectOpen(true)}>
+                    <Code2 />
+                    调用 / JSON
+                  </Button>
                   {canCiteSummary(response) && may('contributor') && (
-                    <Button size="sm" variant="ghost" onClick={() => addCite({ ref: response.summary_ref!, kb, label: summaryCiteLabel(response, submitted?.text ?? '') })}>
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      disabled={summaryCited}
+                      onClick={() => {
+                        addCite({ ref: response.summary_ref!, kb, label: summaryCiteLabel(response, submitted?.text ?? '') })
+                        toast('已将统计摘要加入草稿依据', 'ok')
+                      }}
+                    >
                       <BookmarkPlus />
-                      统计作依据
+                      {summaryCited ? '已作依据' : '统计作依据'}
                     </Button>
                   )}
                   {response.handle && submitted?.action !== 'data.aggregate' && (
                     <span
-                      className="inline-flex h-7 items-center gap-2 rounded-md border border-line-strong pl-2.5 pr-1 text-xs"
+                      className="inline-flex min-h-7 max-w-full flex-wrap items-center gap-x-2 gap-y-1 rounded-md border border-line-strong px-2 py-0.5 text-xs"
                       title={candidateHandle ? '仅保存本次候选集合（有效期 24 小时），后续筛选将限定在这些候选中。' : '保存本次检索范围（有效期 24 小时），可在其中继续筛选。'}
                     >
-                      {savedScopeLabel(response)} <code className="text-fg">{tail(response.handle, 10)}</code>
+                      <span>
+                        {savedScopeLabel(response)} <code className="text-fg">{tail(response.handle, 10)}</code>
+                      </span>
                       <Button
                         size="sm"
                         variant="subtle"
@@ -605,6 +636,7 @@ function SearchWorkspace({ text, setText }: { text: string; setText: (value: str
             }
           />
           {submitted?.action === 'data.aggregate' && response && <AggregateSummary response={pages[0]} />}
+          {!response && busy && <Loading label={aggregate ? '正在统计…' : '正在检索…'} />}
           {!response && !busy && !error && emptyKb && emptyLibrary}
           {!response && !busy && !emptyKb && (aggregate ? (
             <Empty mark title="按文件统计">
@@ -656,9 +688,10 @@ function SearchWorkspace({ text, setText }: { text: string; setText: (value: str
                   terms={terms}
                   active={index === selected}
                   onSelect={() => select(index)}
+                  onFocus={() => focusRow(index)}
                   onFeedback={() => setFeedbackItem(item)}
                   onCite={() => cite(item)}
-                  cited={cites.some(c => c.ref === item.ref)}
+                  cited={Boolean(citeRefFor(item) && cites.some(c => c.ref === citeRefFor(item)))}
                   canWrite={may('contributor') && Boolean(item.ref) && item.kind !== 'external'}
                 />
               ))}
@@ -671,7 +704,7 @@ function SearchWorkspace({ text, setText }: { text: string; setText: (value: str
                 上一页
               </Button>
               <Button size="sm" variant="ghost" disabled={!response.next_cursor || busy || paging} onClick={() => void nextPage()}>
-                下一页
+                {paging ? '加载中…' : '下一页'}
                 <ChevronRight />
               </Button>
               {items.length > 0 && (
@@ -728,6 +761,32 @@ function SearchWorkspace({ text, setText }: { text: string; setText: (value: str
       </div>
 
       {!desktop && <ReaderSheet target={sheetOpen ? readTarget : null} onClose={() => setSheetOpen(false)} terms={terms} />}
+      {!desktop && (
+        <Dialog open={inspectOpen && Boolean(response)} onOpenChange={setInspectOpen}>
+          <DialogContent side="sheet">
+            <DialogTitle>调用与响应</DialogTitle>
+            <Tabs defaultValue="call" className="flex min-h-0 flex-1 flex-col">
+              <TabsList>
+                <TabsTrigger value="call">调用</TabsTrigger>
+                <TabsTrigger value="json">响应 JSON</TabsTrigger>
+                {response && <span className="ml-auto self-center pr-2 font-mono text-xs text-faint">{tail(response.query_id, 12)}</span>}
+              </TabsList>
+              <TabsContent value="call" className="min-h-0 flex-1 space-y-2.5 overflow-y-auto p-3">
+                {calls && (
+                  <>
+                    <CodeBlock label="CLI" meta={`xrag Client · profile ${profile}`} code={calls.cli} />
+                    <CodeBlock label="HTTP" meta={submittedSpec?.path} code={calls.http} />
+                    <CodeBlock label="MCP" meta={`tools/call · ${submittedSpec?.tool} · ${submittedSpec?.group} 工具组`} code={calls.mcp} />
+                  </>
+                )}
+              </TabsContent>
+              <TabsContent value="json" className="min-h-0 flex-1 overflow-y-auto p-3">
+                {response && <JsonBlock value={response} open summary="完整响应" />}
+              </TabsContent>
+            </Tabs>
+          </DialogContent>
+        </Dialog>
+      )}
       <FeedbackDialog
         open={Boolean(feedbackItem)}
         onOpenChange={open => !open && setFeedbackItem(null)}

@@ -5,7 +5,7 @@ import { useData, useFeedback, useRun } from '../lib/feedback'
 import { navigate, useLocation } from '../lib/router'
 import { useSession } from '../lib/session'
 import { commaList, lines as splitLines, size, tail, when } from '../lib/utils'
-import { Badge, Dot } from '../components/badge'
+import { Badge, Dot, StateBadge } from '../components/badge'
 import { Button } from '../components/button'
 import { CodeBlock, JsonBlock } from '../components/code'
 import { Check, Field, Input, Select, Textarea } from '../components/input'
@@ -118,9 +118,11 @@ function ExternalServices({ services, editable, onChange }: {
     onChange(services.map((service, i) => i === index ? { ...service, ...change } : service))
   return (
     <Panel>
-      <PanelHeader title="外部检索服务" meta={
-        editable && <Button size="sm" onClick={() => onChange([...services, { id: '', url: '', kbs: [] }])}>添加服务</Button>
-      } />
+      <PanelHeader
+        title="外部检索服务"
+        meta={<span>{services.length} 个</span>}
+        actions={editable && <Button size="sm" onClick={() => onChange([...services, { id: '', url: '', kbs: [] }])}>添加服务</Button>}
+      />
       <PanelBody className="space-y-3">
         <p className="text-xs leading-relaxed text-dim">继承默认配置的知识库都可使用这些服务。只想开放给某个库时，请在该库的设置中配置。读者提交外部检索后，Server 将使用这里的身份向所选服务提问。</p>
         {services.map((service, index) => (
@@ -192,7 +194,7 @@ function Providers() {
     const out: ProviderConfig = {}
     for (const [id, ep] of Object.entries(cfg)) {
       if (id === 'external' && cfg.external) {
-        out.external = cfg.external.map(p => ({ ...p, kbs: p.kbs.map(k => k.trim()) }))
+        out.external = cfg.external.map(p => ({ ...p, kbs: p.kbs.map(k => k.trim()).filter(Boolean) }))
         continue
       }
       if (!ep || typeof ep !== 'object' || Array.isArray(ep)) {
@@ -230,7 +232,19 @@ function Providers() {
           const ep = (cfg[p.id] as Record<string, unknown>) ?? {}
           return (
             <Panel key={p.id}>
-              <PanelHeader title={<Check label={p.name} checked={on} disabled={!s.editable} onChange={e => toggle(p.id, e.target.checked)} className="text-fg" />} />
+              <PanelHeader
+                title={p.name}
+                actions={
+                  <Check
+                    label="启用"
+                    aria-label={`启用 ${p.name}`}
+                    checked={on}
+                    disabled={!s.editable}
+                    onChange={e => toggle(p.id, e.target.checked)}
+                    className="text-xs text-dim"
+                  />
+                }
+              />
               {on && (
                 <PanelBody className="grid gap-3 sm:grid-cols-2">
                   {p.fields.map(f => (
@@ -277,7 +291,7 @@ function Providers() {
 /* ---------- 知识库配置 ---------- */
 
 function KbConfig() {
-  const { kb, kbName, system, may, refresh, setKb, kbs } = useSession()
+  const { kb, kbName, caps, system, may, refresh, setKb, kbs } = useSession()
   const run = useRun()
   const { confirm } = useFeedback()
   const settings = useData(() => api.kbSettings(kb), [kb])
@@ -295,47 +309,67 @@ function KbConfig() {
     include: '',
     exclude: '',
     optional: false,
-    providers: 'null',
-    max_calls: 200,
-    max_tokens: 0,
-    day_tokens: 0
+    providers: 'null'
   })
+  const [budget, setBudget] = useState({ max_calls: 200, max_tokens: 0, day_tokens: 0 })
+  const [procDirty, setProcDirty] = useState(false)
+  const [budgetDirty, setBudgetDirty] = useState(false)
   const [name, setName] = useState(kbName)
   const k = settings.data
+
+  useEffect(() => {
+    setProcDirty(false)
+    setBudgetDirty(false)
+  }, [kb])
 
   useEffect(() => {
     if (!k) return
     const g = k.graph ?? {}
     const b = k.budget ?? {}
-    setF({
-      parser: k.parser_plugin ? 'commonmark' : (k.parser ?? 'builtin'),
-      parser_plugin: k.parser_plugin ?? '',
-      chunk_max_chars: k.chunk_max_chars ?? 1200,
-      dictionary: (k.dictionary ?? []).join('\n'),
-      fields: JSON.stringify(k.fields ?? {}, null, 2),
-      mode: g.mode ?? 'explicit',
-      plugin: g.plugin ?? '',
-      entity_types: (g.entity_types ?? []).join(','),
-      relation_types: (g.relation_types ?? []).join(','),
-      include: (g.include ?? []).join('\n'),
-      exclude: (g.exclude ?? []).join('\n'),
-      optional: Boolean(g.optional),
-      providers: JSON.stringify(k.providers ?? null, null, 2),
-      max_calls: b.max_calls_per_run ?? 200,
-      max_tokens: b.max_tokens_per_run ?? 0,
-      day_tokens: b.max_tokens_per_day ?? 0
-    })
+    if (!procDirty) {
+      setF({
+        parser: k.parser_plugin ? 'commonmark' : (k.parser ?? 'builtin'),
+        parser_plugin: k.parser_plugin ?? '',
+        chunk_max_chars: k.chunk_max_chars ?? 1200,
+        dictionary: (k.dictionary ?? []).join('\n'),
+        fields: JSON.stringify(k.fields ?? {}, null, 2),
+        mode: g.mode ?? 'explicit',
+        plugin: g.plugin ?? '',
+        entity_types: (g.entity_types ?? []).join(','),
+        relation_types: (g.relation_types ?? []).join(','),
+        include: (g.include ?? []).join('\n'),
+        exclude: (g.exclude ?? []).join('\n'),
+        optional: Boolean(g.optional),
+        providers: JSON.stringify(k.providers ?? null, null, 2)
+      })
+    }
+    if (!budgetDirty) {
+      setBudget({
+        max_calls: b.max_calls_per_run ?? 200,
+        max_tokens: b.max_tokens_per_run ?? 0,
+        day_tokens: b.max_tokens_per_day ?? 0
+      })
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [k])
   useEffect(() => setName(kbName), [kbName])
 
   if (!k) return settings.error ? <ErrorLine>{settings.error}</ErrorLine> : <Loading />
   const plugins = Object.entries(system.plugins ?? {})
-  const set = (key: keyof typeof f) => (e: React.ChangeEvent<HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement>) =>
+  const set = (key: keyof typeof f) => (e: React.ChangeEvent<HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement>) => {
+    setProcDirty(true)
     setF({ ...f, [key]: e.target.type === 'number' ? Number(e.target.value) : e.target.value })
+  }
+  const setB = (key: keyof typeof budget) => (e: React.ChangeEvent<HTMLInputElement>) => {
+    setBudgetDirty(true)
+    setBudget({ ...budget, [key]: Number(e.target.value) })
+  }
 
-  async function save(next: KbSettings, message: string) {
+  async function save(next: KbSettings, message: string, which: 'proc' | 'budget') {
     const ok = await run(() => api.saveKbSettings(kb, k!.revision, next), message)
     if (ok !== undefined) {
+      if (which === 'proc') setProcDirty(false)
+      else setBudgetDirty(false)
       await refresh()
       void settings.reload()
     }
@@ -363,7 +397,7 @@ function KbConfig() {
         }
       }
       if (may('admin')) next.providers = JSON.parse(f.providers)
-      await save(next, '配置已保存；现有资料没有重建')
+      await save(next, '配置已保存；现有资料没有重建', 'proc')
     } catch (err) {
       await run(() => Promise.reject(err))
     }
@@ -457,7 +491,15 @@ function KbConfig() {
               <Field label="建图 exclude">
                 <Textarea mono rows={2} value={f.exclude} onChange={set('exclude')} />
               </Field>
-              <Check label="抽取失败时仍发布基础文本，并标明图不完整" checked={f.optional} onChange={e => setF({ ...f, optional: e.target.checked })} className="sm:col-span-2" />
+              <Check
+                label="抽取失败时仍发布基础文本，并标明图不完整"
+                checked={f.optional}
+                onChange={e => {
+                  setProcDirty(true)
+                  setF({ ...f, optional: e.target.checked })
+                }}
+                className="sm:col-span-2"
+              />
               {may('admin') && (
                 <Field label="本库独立模型与外部检索（JSON）" hint="null 表示继承 Server 默认；只填 env:/file: 凭据引用。" className="sm:col-span-2">
                   <Textarea mono rows={6} value={f.providers} onChange={set('providers')} spellCheck={false} />
@@ -479,19 +521,19 @@ function KbConfig() {
               <form
                 onSubmit={e => {
                   e.preventDefault()
-                  void save({ ...k, budget: { ...(k.budget ?? {}), max_calls_per_run: f.max_calls, max_tokens_per_run: f.max_tokens, max_tokens_per_day: f.day_tokens } }, '预算已保存')
+                  void save({ ...k, budget: { ...(k.budget ?? {}), max_calls_per_run: budget.max_calls, max_tokens_per_run: budget.max_tokens, max_tokens_per_day: budget.day_tokens } }, '预算已保存', 'budget')
                 }}
                 className="space-y-3"
               >
-                <div className="grid grid-cols-3 gap-3">
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
                   <Field label="每次最多模型调用">
-                    <Input type="number" min={0} value={f.max_calls} onChange={set('max_calls')} />
+                    <Input type="number" min={0} value={budget.max_calls} onChange={setB('max_calls')} />
                   </Field>
                   <Field label="单次 Token（0 不设）">
-                    <Input type="number" min={0} value={f.max_tokens} onChange={set('max_tokens')} />
+                    <Input type="number" min={0} value={budget.max_tokens} onChange={setB('max_tokens')} />
                   </Field>
                   <Field label="每日 Token（UTC）">
-                    <Input type="number" min={0} value={f.day_tokens} onChange={set('day_tokens')} />
+                    <Input type="number" min={0} value={budget.day_tokens} onChange={setB('day_tokens')} />
                   </Field>
                 </div>
                 <Note>发送前按请求字节和输出上限保守预留，收到 usage 后结算；响应未知时保留预留额。</Note>
@@ -506,7 +548,9 @@ function KbConfig() {
             <PanelHeader title="专项重建" />
             <PanelBody className="space-y-2">
               <div className="flex flex-wrap gap-2">
-                <Button onClick={() => void rebuild('vectors_only')}>仅重建向量</Button>
+                <Button disabled={!caps.embedding} title={caps.embedding ? undefined : '未配置向量模型'} onClick={() => void rebuild('vectors_only')}>
+                  仅重建向量
+                </Button>
                 <Button onClick={() => void rebuild('graph_only')}>仅重建图</Button>
                 <Button onClick={() => void rebuild('full')}>完整重建</Button>
               </div>
@@ -515,6 +559,8 @@ function KbConfig() {
           </Panel>
           <Panel>
             <PanelHeader title="模型调用与用量" actions={<Button size="sm" variant="ghost" onClick={() => void usage.reload()}><RefreshCw />刷新</Button>} />
+            {usage.loading && !usage.data && <Loading />}
+            <ErrorLine className="m-4">{usage.error}</ErrorLine>
             {usage.data && usage.data.totals.length === 0 && <Empty title="还没有模型调用记录" />}
             {usage.data && usage.data.totals.length > 0 && (
               <Table>
@@ -529,10 +575,13 @@ function KbConfig() {
                   {usage.data.totals.map((x, i) => (
                     <tr key={i}>
                       <Td>
-                        {x.operation} · {x.state}
+                        <span className="inline-flex items-center gap-2">
+                          <span>{x.operation}</span>
+                          <StateBadge state={x.state} />
+                        </span>
                       </Td>
-                      <Td className="font-mono">{x.calls}</Td>
-                      <Td className="font-mono">{x.tokens}</Td>
+                      <Td className="font-mono tabular-nums">{x.calls}</Td>
+                      <Td className="font-mono tabular-nums">{x.tokens}</Td>
                     </tr>
                   ))}
                 </tbody>
@@ -596,7 +645,7 @@ function DataPane() {
   const { confirm } = useFeedback()
   const admin = may('admin')
   const backups = useData(admin ? () => api.backups() : null, [admin])
-  const [cache, setCache] = useState<unknown>(null)
+  const [cache, setCache] = useState<{ label: string; value: unknown } | null>(null)
   const [busy, setBusy] = useState(false)
 
   async function createBackup() {
@@ -617,8 +666,10 @@ function DataPane() {
     <div className="space-y-3">
       {admin && (
         <div className="grid gap-3 lg:grid-cols-2">
-          <Panel>
+          <Panel className="lg:col-span-2">
             <PanelHeader title="数据库快照" meta={backups.data && <span>最多保留 {backups.data.max_snapshots} 个</span>} actions={<Button size="sm" variant="outline" disabled={busy} onClick={() => void createBackup()}>{busy ? '创建中…' : <><DatabaseBackup />创建快照</>}</Button>} />
+            {backups.loading && !backups.data && <Loading />}
+            <ErrorLine className="m-4">{backups.error}</ErrorLine>
             {backups.data && backups.data.items.length === 0 && <Empty title="还没有快照" />}
             {backups.data && backups.data.items.length > 0 && (
               <Table>
@@ -639,18 +690,20 @@ function DataPane() {
                           sha256 {b.sha256.slice(0, 16)}…
                         </span>
                       </Td>
-                      <Td className="font-mono text-xs">{size(b.size)}</Td>
+                      <Td className="font-mono text-xs tabular-nums">{size(b.size)}</Td>
                       <Td className="whitespace-nowrap text-xs">
                         {when(b.created)}
                         {!b.available && <Badge tone="warn" className="ml-2">文件不在原位置</Badge>}
                       </Td>
                       <Td className="whitespace-nowrap text-right">
-                        <Button size="sm" variant="ghost" disabled={!b.available} onClick={() => void run(() => download(api.backupPath(b.id), `${b.id}.sqlite`), '文件已交给浏览器保存')}>
-                          下载
-                        </Button>
-                        <Button size="sm" variant="ghost" className="text-err" onClick={() => void removeBackup(b.id)}>
-                          删除
-                        </Button>
+                        <div className="flex justify-end gap-1">
+                          <Button size="sm" variant="ghost" disabled={!b.available} onClick={() => void run(() => download(api.backupPath(b.id), `${b.id}.sqlite`), '文件已交给浏览器保存')}>
+                            下载
+                          </Button>
+                          <Button size="sm" variant="ghost" className="text-err" onClick={() => void removeBackup(b.id)}>
+                            删除
+                          </Button>
+                        </div>
                       </Td>
                     </tr>
                   ))}
@@ -671,7 +724,13 @@ function DataPane() {
             <PanelBody className="space-y-3">
               <p className="text-[13px] text-fg-soft">只清理已过期的结果页、范围句柄和查询摘要；不删除知识、历史文件、模型缓存或任务。</p>
               <div className="flex gap-2">
-                <Button variant="ghost" onClick={async () => setCache((await run(() => api.cachePreview())) ?? null)}>
+                <Button
+                  variant="ghost"
+                  onClick={async () => {
+                    const res = await run(() => api.cachePreview())
+                    if (res !== undefined) setCache({ label: '可清理数量预览', value: res })
+                  }}
+                >
                   <Eye />
                   查看可清理数量
                 </Button>
@@ -679,14 +738,15 @@ function DataPane() {
                   variant="danger"
                   onClick={async () => {
                     if (!(await confirm({ title: '清理过期临时数据？', body: '不会清理正文或历史版本。', confirm: '确认清理', danger: true }))) return
-                    setCache((await run(() => api.cacheClean(), '已清理')) ?? null)
+                    const res = await run(() => api.cacheClean(), '已清理')
+                    if (res !== undefined) setCache({ label: '清理结果', value: res })
                   }}
                 >
                   <Eraser />
                   清理
                 </Button>
               </div>
-              {cache != null && <JsonBlock value={cache} open summary="结果" />}
+              {cache != null && <JsonBlock value={cache.value} open summary={cache.label} />}
               <CodeBlock label="退休向量集合回收（离线）" code={'./bin/xrag-server vector-gc --data /资料目录 --keep-days 30\n# 确认后才加 --confirm'} />
             </PanelBody>
           </Panel>
@@ -704,7 +764,7 @@ function Maintenance() {
   const policy = useData(() => api.maintenancePolicy(), [])
   const runs = useData(() => api.maintenanceRuns(), [])
   const [p, setP] = useState<MaintenancePolicy | null>(null)
-  const [preview, setPreview] = useState<unknown>(null)
+  const [preview, setPreview] = useState<{ label: string; value: unknown } | null>(null)
   useEffect(() => {
     if (policy.data) setP(policy.data.policy)
   }, [policy.data])
@@ -729,34 +789,36 @@ function Maintenance() {
         <Panel>
           <PanelHeader title="维护计划" meta={<span className="font-mono">修订 {policy.data.revision}</span>} />
           <PanelBody>
-            <form onSubmit={save} className="grid gap-3 sm:grid-cols-2">
-              <Check label="启用计划" checked={p.enabled} onChange={e => setP({ ...p, enabled: e.target.checked })} className="sm:col-span-2" />
-              <Field label="备份间隔（秒，0 关闭）">
-                <Input type="number" min={0} max={604800} value={p.backup_every_seconds} onChange={num('backup_every_seconds')} />
-              </Field>
-              <Field label="保留计划快照数">
-                <Input type="number" min={1} max={15} value={p.backup_keep} onChange={num('backup_keep')} />
-              </Field>
-              <Field label="记录整理间隔（秒，0 关闭）">
-                <Input type="number" min={0} max={604800} value={p.records_every_seconds} onChange={num('records_every_seconds')} />
-              </Field>
-              <Field label="操作记录保留天数">
-                <Input type="number" min={1} max={36500} value={p.records_keep_days} onChange={num('records_keep_days')} />
-              </Field>
-              <Field label="内容整理间隔（秒，0 关闭）">
-                <Input type="number" min={0} max={604800} value={p.content_every_seconds} onChange={num('content_every_seconds')} />
-              </Field>
-              <Field label="历史内容最低保留天数">
-                <Input type="number" min={1} max={36500} value={p.content_keep_days} onChange={num('content_keep_days')} />
-              </Field>
-              <Field label="每批最多处理记录">
-                <Input type="number" min={1} max={1000} value={p.batch_size} onChange={num('batch_size')} />
-              </Field>
-              <div className="flex items-end pb-1.5">
-                <Check label="允许按原绑定清理外部文件版" checked={p.content_external} onChange={e => setP({ ...p, content_external: e.target.checked })} />
+            <form onSubmit={save} className="space-y-3">
+              <Check label="启用计划" checked={p.enabled} onChange={e => setP({ ...p, enabled: e.target.checked })} />
+              <div className={p.enabled ? 'grid gap-3 sm:grid-cols-2' : 'grid gap-3 opacity-60 sm:grid-cols-2'}>
+                <Field label="备份间隔（秒，0 关闭）">
+                  <Input type="number" min={0} max={604800} value={p.backup_every_seconds} onChange={num('backup_every_seconds')} />
+                </Field>
+                <Field label="保留计划快照数">
+                  <Input type="number" min={1} max={15} value={p.backup_keep} onChange={num('backup_keep')} />
+                </Field>
+                <Field label="记录整理间隔（秒，0 关闭）">
+                  <Input type="number" min={0} max={604800} value={p.records_every_seconds} onChange={num('records_every_seconds')} />
+                </Field>
+                <Field label="操作记录保留天数">
+                  <Input type="number" min={1} max={36500} value={p.records_keep_days} onChange={num('records_keep_days')} />
+                </Field>
+                <Field label="内容整理间隔（秒，0 关闭）">
+                  <Input type="number" min={0} max={604800} value={p.content_every_seconds} onChange={num('content_every_seconds')} />
+                </Field>
+                <Field label="历史内容最低保留天数">
+                  <Input type="number" min={1} max={36500} value={p.content_keep_days} onChange={num('content_keep_days')} />
+                </Field>
+                <Field label="每批最多处理记录">
+                  <Input type="number" min={1} max={1000} value={p.batch_size} onChange={num('batch_size')} />
+                </Field>
+                <div className="flex items-end pb-1.5">
+                  <Check label="允许按原绑定清理外部文件版" checked={p.content_external} onChange={e => setP({ ...p, content_external: e.target.checked })} />
+                </div>
               </div>
-              <Note className="sm:col-span-2">清理前汇总已结算用量；保留结果未知的调用、知识依据、人工题集和手动快照。关闭计划后，正在执行的任务继续运行。</Note>
-              <div className="sm:col-span-2">
+              <Note>清理前汇总已结算用量；保留结果未知的调用、知识依据、人工题集和手动快照。关闭计划后，正在执行的任务继续运行。</Note>
+              <div>
                 <Button type="submit" variant="primary">
                   <Save />
                   保存计划
@@ -771,11 +833,23 @@ function Maintenance() {
             <div className="space-y-2">
               <p className="text-xs text-dim">预览</p>
               <div className="flex flex-wrap gap-2">
-                <Button variant="ghost" onClick={async () => setPreview((await run(() => api.maintenanceRecords())) ?? null)}>
+                <Button
+                  variant="ghost"
+                  onClick={async () => {
+                    const res = await run(() => api.maintenanceRecords())
+                    if (res !== undefined) setPreview({ label: '旧记录预览', value: res })
+                  }}
+                >
                   <Eye />
                   预览旧记录
                 </Button>
-                <Button variant="ghost" onClick={async () => setPreview((await run(() => api.maintenanceContent())) ?? null)}>
+                <Button
+                  variant="ghost"
+                  onClick={async () => {
+                    const res = await run(() => api.maintenanceContent())
+                    if (res !== undefined) setPreview({ label: '历史内容预览', value: res })
+                  }}
+                >
                   <Eye />
                   预览历史内容
                 </Button>
@@ -805,12 +879,14 @@ function Maintenance() {
                 ['下次内容整理', when(policy.data.next_content_at)]
               ]}
             />
-            {preview != null && <JsonBlock value={preview} open summary="预览" />}
+            {preview != null && <JsonBlock value={preview.value} open summary={preview.label} />}
           </PanelBody>
         </Panel>
       </div>
       <Panel>
         <PanelHeader title="最近维护任务" actions={<Button size="sm" variant="ghost" onClick={() => void runs.reload()}><RefreshCw />刷新</Button>} />
+        {runs.loading && !runs.data && <Loading />}
+        <ErrorLine className="m-4">{runs.error}</ErrorLine>
         {runs.data && runs.data.items.length === 0 && <Empty title="还没有维护任务" />}
         {runs.data && runs.data.items.length > 0 && (
           <Table>
@@ -825,13 +901,17 @@ function Maintenance() {
             <tbody>
               {runs.data.items.map(x => (
                 <tr key={x.id}>
-                  <Td className="font-mono text-xs text-fg">{tail(x.id, 12)}</Td>
+                  <Td className="font-mono text-xs text-fg" title={x.id}>
+                    {tail(x.id, 12)}
+                  </Td>
                   <Td>
                     {[x.backup && '数据库快照', x.records && '记录整理', x.content && '内容整理'].filter(Boolean).join(' · ')} · {x.automatic ? '计划' : '显式提交'}
                     {x.error && <p className="text-xs text-err">{x.error}</p>}
                   </Td>
-                  <Td>{x.state}</Td>
-                  <Td className="whitespace-nowrap font-mono text-xs">{when(x.created)}</Td>
+                  <Td>
+                    <StateBadge state={x.state} />
+                  </Td>
+                  <Td className="whitespace-nowrap font-mono text-xs tabular-nums">{when(x.created)}</Td>
                 </tr>
               ))}
             </tbody>
@@ -875,9 +955,13 @@ export default function SettingsPage() {
               {i > 0 && t.kb && <span aria-hidden className="mx-1 h-4 w-px self-center bg-line" />}
               <TabsTrigger value={t.id}>
                 {t.kb ? (
-                  <>
-                    知识库 · <span className="font-mono">{kb}</span>
-                  </>
+                  kb ? (
+                    <>
+                      知识库 · <span className="font-mono">{kb}</span>
+                    </>
+                  ) : (
+                    '知识库'
+                  )
                 ) : (
                   t.label
                 )}

@@ -1,15 +1,15 @@
-import { ReactNode, useCallback, useEffect, useState, type CSSProperties } from 'react'
+import { ReactNode, useCallback, useEffect, useRef, useState, type CSSProperties } from 'react'
 import { Check, ChevronDown, Command, LogOut, Menu as MenuIcon, Monitor, Moon, Palette as PaletteIcon, PanelLeftClose, PanelLeftOpen, Plus, RefreshCw, Sun } from 'lucide-react'
 import { Button } from '../components/button'
 import { Dot, Kbd } from '../components/badge'
 import { Dialog, DialogContent, DialogTitle } from '../components/dialog'
 import { Menu, MenuContent, MenuItem, MenuLabel, MenuSeparator, MenuTrigger } from '../components/menu'
-import { linkHandler, navigate } from '../lib/router'
+import { linkHandler, navigate, useLocation } from '../lib/router'
 import { roleLabels, useSession } from '../lib/session'
 import { useRun } from '../lib/feedback'
 import { useTheme, type ThemePreference } from '../lib/theme'
 import { cn } from '../lib/utils'
-import { CurrentPageContext, PageDef, PageId, pages } from './nav'
+import { CurrentPageContext, pageById, PageDef, PageId, pages } from './nav'
 import { Palette } from './palette'
 
 function useVisiblePages() {
@@ -35,52 +35,54 @@ function Rail({ current, expanded, onToggle }: { current: PageId; expanded: bool
   const visible = useVisiblePages()
   const groups = [...new Set(visible.map(p => p.group))]
   return (
-    <nav aria-label="工作台" className={cn('hidden shrink-0 flex-col border-r py-2.5 transition-[width] md:flex', expanded ? 'w-[208px]' : 'w-[60px] items-center gap-0.5')}>
-      {groups.map((group, groupIndex) => (
-        <div key={group} className={expanded ? cn('w-full', group === '系统' && 'mt-auto') : 'contents'}>
-          {expanded ? (
-            <p className="px-3 pb-1 pt-2 text-[11.5px] text-faint">{group}</p>
-          ) : (
-            <>
-              {groupIndex > 0 && group !== '系统' && <hr className="my-1.5 w-6 border-line" />}
-              {group === '系统' && <span className="flex-1" />}
-            </>
-          )}
-          <div className={expanded ? 'flex w-full flex-col gap-0.5 px-2' : 'contents'}>
-            {visible
-              .filter(p => p.group === group)
-              .map((page: PageDef) => (
-                <a
-                  key={page.id}
-                  href={`/${page.id}`}
-                  onClick={linkHandler(`/${page.id}`)}
-                  aria-label={page.label}
-                  aria-current={current === page.id ? 'page' : undefined}
-                  style={{ '--hue': `var(--hue-${page.id})` } as CSSProperties}
-                  className={cn(
-                    'nav-link text-faint transition-colors hover:bg-raised hover:text-fg',
-                    expanded ? 'flex h-8 items-center gap-2.5 overflow-hidden rounded-md px-1.5 text-[13px] text-fg-soft' : 'group relative grid h-10 w-11 place-items-center rounded-lg',
-                    current === page.id && 'bg-nav-active text-fg shadow-[inset_0_0_0_1px_var(--color-line-strong)]'
-                  )}
-                >
-                  <NavIcon page={page} />
-                  <span className={expanded ? 'truncate' : 'sr-only'}>{page.label}</span>
-                  {!expanded && (
-                    <span className="pointer-events-none absolute left-[52px] z-30 hidden whitespace-nowrap rounded-md border border-line-strong bg-raised px-2 py-1 text-xs text-fg shadow-lg group-hover:block group-focus-visible:block">
-                      {page.label}
-                    </span>
-                  )}
-                </a>
-              ))}
+    <nav aria-label="工作台" className={cn('hidden min-h-0 shrink-0 flex-col border-r py-2 transition-[width] md:flex', expanded ? 'w-[208px]' : 'w-[60px] items-center gap-0.5')}>
+      <div className={expanded ? 'flex min-h-0 flex-1 flex-col overflow-y-auto' : 'contents'}>
+        {groups.map((group, groupIndex) => (
+          <div key={group} className={expanded ? cn('w-full shrink-0', group === '系统' && 'mt-auto') : 'contents'}>
+            {expanded ? (
+              <p className="px-3 pb-1 pt-2 text-[11.5px] text-faint">{group}</p>
+            ) : (
+              <>
+                {groupIndex > 0 && group !== '系统' && <hr className="my-1 w-6 border-line" />}
+                {group === '系统' && <span className="flex-1" />}
+              </>
+            )}
+            <div className={expanded ? 'flex w-full flex-col gap-0.5 px-2' : 'contents'}>
+              {visible
+                .filter(p => p.group === group)
+                .map((page: PageDef) => (
+                  <a
+                    key={page.id}
+                    href={`/${page.id}`}
+                    onClick={linkHandler(`/${page.id}`)}
+                    aria-label={page.label}
+                    aria-current={current === page.id ? 'page' : undefined}
+                    style={{ '--hue': `var(--hue-${page.id})` } as CSSProperties}
+                    className={cn(
+                      'nav-link text-faint transition-colors hover:bg-raised hover:text-fg',
+                      expanded ? 'flex h-8 items-center gap-2.5 overflow-hidden rounded-md px-1.5 text-[13px] text-fg-soft' : 'group relative grid h-9 w-10 place-items-center rounded-lg',
+                      current === page.id && 'bg-nav-active text-fg shadow-[inset_0_0_0_1px_var(--color-line-strong)]'
+                    )}
+                  >
+                    <NavIcon page={page} />
+                    <span className={expanded ? 'truncate' : 'sr-only'}>{page.label}</span>
+                    {!expanded && (
+                      <span className="pointer-events-none absolute left-[52px] z-30 hidden whitespace-nowrap rounded-md border border-line-strong bg-raised px-2 py-1 text-xs text-fg shadow-lg group-hover:block group-focus-visible:block">
+                        {page.label}
+                      </span>
+                    )}
+                  </a>
+                ))}
+            </div>
           </div>
-        </div>
-      ))}
-      <div className={cn('shrink-0', expanded && 'w-full px-2')}>
-        <hr className={cn('border-line', expanded ? 'mb-1' : 'my-1.5 w-6')} />
+        ))}
+      </div>
+      <div className={cn('shrink-0', expanded && 'w-full px-2 pt-1')}>
+        <hr className={cn('border-line', expanded ? 'mb-1' : 'my-1 w-6')} />
         <Button
           variant="ghost"
           size={expanded ? 'sm' : 'icon'}
-          className={expanded ? 'w-full justify-start' : 'group relative h-10 w-11'}
+          className={expanded ? 'w-full justify-start' : 'group relative h-9 w-10'}
           aria-expanded={expanded}
           aria-label={expanded ? '收起侧栏' : '展开侧栏'}
           onClick={onToggle}
@@ -179,18 +181,18 @@ function KbSwitcher() {
       <MenuTrigger asChild>
         <button
           type="button"
-          className="inline-flex h-7 min-w-0 max-w-[260px] items-center gap-2 rounded-md border border-line-strong bg-panel px-2.5 text-[12.5px] hover:bg-raised"
+          className="inline-flex h-7 min-w-[72px] max-w-[140px] items-center gap-1.5 rounded-md border border-line-strong bg-panel px-2 text-[12.5px] hover:bg-raised sm:max-w-[260px] sm:gap-2 sm:px-2.5"
           aria-label="切换知识库"
         >
           {kb ? (
             <>
-              <code className="truncate text-fg">{kb}</code>
-              <span className="hidden truncate text-dim sm:inline">{kbName}</span>
+              <code className="min-w-0 truncate text-fg">{kb}</code>
+              <span className="hidden min-w-0 truncate text-dim sm:inline">{kbName}</span>
             </>
           ) : (
-            <span className="text-dim">没有知识库</span>
+            <span className="truncate text-dim">没有知识库</span>
           )}
-          <ChevronDown className="h-3.5 w-3.5 shrink-0 text-faint" />
+          <ChevronDown className="ml-auto h-3.5 w-3.5 shrink-0 text-faint" />
         </button>
       </MenuTrigger>
       <MenuContent align="start">
@@ -221,11 +223,11 @@ function TopBar({ onMenu, onPalette }: { onMenu: () => void; onPalette: () => vo
   const { system, logout, refresh, profile } = useSession()
   const run = useRun()
   return (
-    <header className="flex h-12 shrink-0 items-center gap-3 border-b px-3">
+    <header className="flex h-12 shrink-0 items-center gap-1.5 border-b px-2.5 sm:gap-3 sm:px-3">
       <Button variant="ghost" size="icon" className="md:hidden" onClick={onMenu} aria-label="打开导航">
         <MenuIcon />
       </Button>
-      <a href="/search" onClick={linkHandler('/search')} className="flex items-center gap-2" aria-label="XRAG 首页">
+      <a href="/search" onClick={linkHandler('/search')} className="flex shrink-0 items-center gap-2" aria-label="XRAG 首页">
         <span className="grid h-7 w-7 place-items-center rounded-[7px] bg-fg font-mono text-[13px] font-extrabold text-bg">X</span>
         <b className="hidden text-[13px] font-semibold sm:inline">XRAG</b>
       </a>
@@ -236,12 +238,12 @@ function TopBar({ onMenu, onPalette }: { onMenu: () => void; onPalette: () => vo
         onClick={onPalette}
         className="mx-auto hidden h-8 w-[min(460px,36vw)] items-center gap-2.5 rounded-lg border border-line bg-panel px-2.5 text-left text-[13px] text-faint hover:border-line-strong md:flex"
       >
-        <Command className="h-3.5 w-3.5" />
-        输入动作、页面或知识库…
-        <Kbd className="ml-auto">⌘K</Kbd>
+        <Command className="h-3.5 w-3.5 shrink-0" />
+        <span className="truncate">输入动作、页面或知识库…</span>
+        <Kbd className="ml-auto shrink-0">⌘K</Kbd>
       </button>
-      <div className="ml-auto flex items-center gap-3 text-xs text-dim md:ml-0">
-        <Button variant="ghost" size="icon" className="md:hidden" onClick={onPalette} aria-label="打开命令面板">
+      <div className="ml-auto flex shrink-0 items-center gap-1 text-xs text-dim sm:gap-3 md:ml-0">
+        <Button variant="ghost" size="icon-sm" className="md:hidden" onClick={onPalette} aria-label="打开命令面板">
           <Command />
         </Button>
         <span className="hidden items-center gap-1.5 lg:flex" title={system.workers ? '本进程内置执行器在处理任务' : '任务会排队，需要单独运行 xrag-server worker'}>
@@ -252,9 +254,9 @@ function TopBar({ onMenu, onPalette }: { onMenu: () => void; onPalette: () => vo
         <ThemeSwitcher />
         <Menu>
           <MenuTrigger asChild>
-            <button type="button" className="flex h-7 items-center gap-1.5 rounded-md px-1.5 hover:bg-raised" aria-label="账号">
-              <code className="max-w-[140px] truncate text-fg">{system.identity.name}</code>
-              <ChevronDown className="h-3.5 w-3.5 text-faint" />
+            <button type="button" className="flex h-7 items-center gap-1 rounded-md px-1.5 hover:bg-raised sm:gap-1.5" aria-label="账号">
+              <code className="max-w-[78px] truncate text-fg sm:max-w-[140px]">{system.identity.name}</code>
+              <ChevronDown className="h-3.5 w-3.5 shrink-0 text-faint" />
             </button>
           </MenuTrigger>
           <MenuContent>
@@ -329,6 +331,17 @@ export function Shell({ current, children }: { current: PageId; children: ReactN
   const [menuOpen, setMenuOpen] = useState(false)
   const [paletteOpen, setPaletteOpen] = useState(false)
   const { expanded, toggle } = useSidebar()
+  const location = useLocation()
+  const mainRef = useRef<HTMLElement>(null)
+
+  useEffect(() => {
+    const def = pageById[current]
+    document.title = def ? `${def.label} · XRAG` : 'XRAG'
+  }, [current])
+
+  useEffect(() => {
+    if (mainRef.current) mainRef.current.scrollTop = 0
+  }, [location.path])
 
   useEffect(() => {
     function onKey(event: KeyboardEvent) {
@@ -337,6 +350,8 @@ export function Shell({ current, children }: { current: PageId; children: ReactN
         event.preventDefault()
         setPaletteOpen(open => !open)
       } else if ((event.metaKey || event.ctrlKey) && key === 'b' && !event.shiftKey && !event.altKey) {
+        const target = event.target as HTMLElement | null
+        if (target && (['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName) || target.isContentEditable)) return
         event.preventDefault()
         toggle()
       }
@@ -348,10 +363,18 @@ export function Shell({ current, children }: { current: PageId; children: ReactN
   return (
     <CurrentPageContext.Provider value={current}>
       <div className="flex h-dvh flex-col">
+        <a
+          href="#main-content"
+          className="sr-only focus:not-sr-only focus:fixed focus:left-3 focus:top-2 focus:z-[70] focus:rounded-md focus:border focus:border-line-strong focus:bg-panel focus:px-3 focus:py-1.5 focus:text-xs focus:font-medium focus:text-fg focus:shadow-lg"
+        >
+          跳到正文
+        </a>
         <TopBar onMenu={() => setMenuOpen(true)} onPalette={() => setPaletteOpen(true)} />
         <div className="flex min-h-0 flex-1">
           <Rail current={current} expanded={expanded} onToggle={toggle} />
-          <main className="min-w-0 flex-1 overflow-y-auto">{children}</main>
+          <main id="main-content" ref={mainRef} className="min-w-0 flex-1 overflow-y-auto">
+            {children}
+          </main>
         </div>
         <MobileNav current={current} open={menuOpen} onOpenChange={setMenuOpen} />
         <Palette open={paletteOpen} onOpenChange={setPaletteOpen} sidebarExpanded={expanded} onToggleSidebar={toggle} />

@@ -43,9 +43,9 @@ export function FeedbackDialog({ open, onOpenChange, target }: { open: boolean; 
         <DialogTitle>反馈这条结果</DialogTitle>
         <form onSubmit={submit} className="contents">
           <DialogBody className="space-y-4">
-            <p className="break-all font-mono text-xs text-dim">{target?.label}</p>
+            {target?.label && <p className="break-all font-mono text-xs text-dim">{target.label}</p>}
             <Field label="反馈类型">
-              <Select value={label} onChange={e => setLabel(e.target.value)}>
+              <Select value={label} onChange={e => setLabel(e.target.value)} disabled={busy}>
                 {Object.entries(feedbackLabels).map(([value, text]) => (
                   <option key={value} value={value}>
                     {text}
@@ -54,15 +54,15 @@ export function FeedbackDialog({ open, onOpenChange, target }: { open: boolean; 
               </Select>
             </Field>
             <Field label="具体说明" hint="例如缺少哪个版本范围、原本期望找到哪份资料。">
-              <Textarea rows={4} maxLength={8000} value={note} onChange={e => setNote(e.target.value)} />
+              <Textarea rows={4} maxLength={8000} value={note} onChange={e => setNote(e.target.value)} disabled={busy} />
             </Field>
           </DialogBody>
           <DialogFooter>
-            <Button variant="ghost" onClick={() => onOpenChange(false)}>
+            <Button variant="ghost" disabled={busy} onClick={() => onOpenChange(false)}>
               取消
             </Button>
             <Button type="submit" variant="primary" disabled={busy}>
-              保存反馈
+              {busy ? '保存中…' : '保存反馈'}
             </Button>
           </DialogFooter>
         </form>

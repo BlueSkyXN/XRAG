@@ -5,9 +5,9 @@ import { useData, useFeedback, useRun } from '../lib/feedback'
 import { navigate } from '../lib/router'
 import { useSession } from '../lib/session'
 import { lines as splitLines, shortTime, tail, when } from '../lib/utils'
-import { Badge, Dot, StateBadge } from '../components/badge'
+import { Badge, Dot, jobStates, StateBadge } from '../components/badge'
 import { Button } from '../components/button'
-import { JsonBlock } from '../components/code'
+import { CopyButton, JsonBlock } from '../components/code'
 import { Dialog, DialogBody, DialogContent, DialogFooter, DialogTitle } from '../components/dialog'
 import { Check, Field, FilePicker, Input, Select, Textarea } from '../components/input'
 import { Menu, MenuContent, MenuItem, MenuLabel, MenuSeparator, MenuTrigger } from '../components/menu'
@@ -44,15 +44,24 @@ function triggerText(p: SourceDetail['policy']) {
   return parts.length ? parts.join(' · ') : '手动'
 }
 
+const emptySourceForm = { id: '', root: '', mount: '', git_ref: 'HEAD', remote: '' }
+
 function RegisterSource({ open, onOpenChange, onDone }: { open: boolean; onOpenChange: (v: boolean) => void; onDone: () => void }) {
   const { kb } = useSession()
   const run = useRun()
   const [kind, setKind] = useState('path')
-  const [form, setForm] = useState({ id: '', root: '', mount: '', git_ref: 'HEAD', remote: '' })
+  const [form, setForm] = useState(emptySourceForm)
+  const [busy, setBusy] = useState(false)
   const remoteTemplates: Record<string, object> = {
     s3: { bucket: 'your-bucket', prefix: 'docs/', region: 'us-east-1', access_key: 'env:S3_ACCESS_KEY', secret_key: 'env:S3_SECRET_KEY' },
     weknora: { knowledge_base: 'upstream-kb-id', api_key: 'env:WEKNORA_API_KEY', auth_header: 'X-API-Key' }
   }
+  useEffect(() => {
+    if (open) {
+      setKind('path')
+      setForm(emptySourceForm)
+    }
+  }, [open])
   useEffect(() => {
     if (remoteTemplates[kind]) setForm(f => ({ ...f, remote: JSON.stringify(remoteTemplates[kind], null, 2) }))
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -60,12 +69,15 @@ function RegisterSource({ open, onOpenChange, onDone }: { open: boolean; onOpenC
 
   async function submit(event: SyntheticEvent) {
     event.preventDefault()
+    if (busy) return
     const body: Record<string, unknown> = { id: form.id.trim(), kind, root: form.root.trim(), mount: form.mount.trim() }
     if (kind === 'git') body.git_ref = form.git_ref.trim() || 'HEAD'
+    setBusy(true)
     const ok = await run(async () => {
       if (remoteTemplates[kind]) body.remote = JSON.parse(form.remote)
       return api.addSource(kb, body)
     }, '来源已登记。手动构建或开启自动更新后才会读取。')
+    setBusy(false)
     if (ok !== undefined) {
       onOpenChange(false)
       onDone()
@@ -74,16 +86,16 @@ function RegisterSource({ open, onOpenChange, onDone }: { open: boolean; onOpenC
 
   const set = (key: keyof typeof form) => (e: React.ChangeEvent<HTMLInputElement | HTMLTextAreaElement>) => setForm(f => ({ ...f, [key]: e.target.value }))
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
+    <Dialog open={open} onOpenChange={v => !busy && onOpenChange(v)}>
       <DialogContent>
         <DialogTitle>登记来源</DialogTitle>
         <form onSubmit={submit} className="contents">
           <DialogBody className="grid gap-4 sm:grid-cols-2">
             <Field label="来源 ID" hint="英文、数字、下划线或短横线；登记后不能修改。">
-              <Input mono required pattern="[A-Za-z0-9_-]+" value={form.id} onChange={set('id')} placeholder="project-docs" />
+              <Input mono required pattern="[A-Za-z0-9_-]+" value={form.id} onChange={set('id')} placeholder="project-docs" disabled={busy} />
             </Field>
             <Field label="类型">
-              <Select value={kind} onChange={e => setKind(e.target.value)}>
+              <Select value={kind} onChange={e => setKind(e.target.value)} disabled={busy}>
                 <option value="path">服务器目录</option>
                 <option value="git">Git 仓库</option>
                 <option value="s3">S3 兼容对象存储</option>
@@ -91,28 +103,28 @@ function RegisterSource({ open, onOpenChange, onDone }: { open: boolean; onOpenC
               </Select>
             </Field>
             <Field label={kind === 'git' ? '仓库路径或地址' : kind === 's3' ? '服务地址' : kind === 'weknora' ? 'WeKnora 地址' : '服务器上的绝对路径'} className="sm:col-span-2">
-              <Input mono required value={form.root} onChange={set('root')} placeholder={kind === 'git' ? '/srv/repo 或 https://…/repo.git' : kind === 'path' ? '/data/docs' : 'https://…'} />
+              <Input mono required value={form.root} onChange={set('root')} placeholder={kind === 'git' ? '/srv/repo 或 https://…/repo.git' : kind === 'path' ? '/data/docs' : 'https://…'} disabled={busy} />
             </Field>
             <Field label="挂载前缀" hint="资料在知识库里的路径前缀。">
-              <Input mono required value={form.mount} onChange={set('mount')} placeholder="project" />
+              <Input mono required value={form.mount} onChange={set('mount')} placeholder="project" disabled={busy} />
             </Field>
             {kind === 'git' && (
               <Field label="分支 / 标签 / 提交" hint="读取已提交的文件树。">
-                <Input mono value={form.git_ref} onChange={set('git_ref')} />
+                <Input mono value={form.git_ref} onChange={set('git_ref')} disabled={busy} />
               </Field>
             )}
             {remoteTemplates[kind] && (
               <Field label="连接选项 JSON" hint="凭据使用 env:/file: 引用。" className="sm:col-span-2">
-                <Textarea mono rows={7} value={form.remote} onChange={set('remote')} spellCheck={false} />
+                <Textarea mono rows={7} value={form.remote} onChange={set('remote')} spellCheck={false} disabled={busy} />
               </Field>
             )}
           </DialogBody>
           <DialogFooter>
-            <Button variant="ghost" onClick={() => onOpenChange(false)}>
+            <Button variant="ghost" disabled={busy} onClick={() => onOpenChange(false)}>
               取消
             </Button>
-            <Button type="submit" variant="primary">
-              登记来源
+            <Button type="submit" variant="primary" disabled={busy}>
+              {busy ? '登记中…' : '登记来源'}
             </Button>
           </DialogFooter>
         </form>
@@ -165,7 +177,13 @@ function PolicyDialog({ detail, onClose, onDone }: { detail: SourceDetail | null
               <Input mono value={p.timezone ?? 'UTC'} onChange={str('timezone')} />
             </Field>
             <Field label="变化稳定等待（秒）">
-              <Input type="number" min={1} max={300} value={p.debounce_seconds || 10} onChange={num('debounce_seconds')} />
+              <Input
+                type="number"
+                min={1}
+                max={300}
+                value={p.debounce_seconds ?? ''}
+                onChange={e => setP({ ...p, debounce_seconds: e.target.value === '' ? 0 : Number(e.target.value) })}
+              />
             </Field>
             <div className="flex items-end pb-1.5">
               <Check
@@ -176,9 +194,11 @@ function PolicyDialog({ detail, onClose, onDone }: { detail: SourceDetail | null
               />
             </div>
             <div className="space-y-3 rounded-lg border border-line p-3 sm:col-span-2">
-              <p className="text-xs text-dim">
-                推送通知 · 接收地址 <code className="text-fg">/v1/hooks/{kb}/{s.id}</code>
-              </p>
+              <div className="flex flex-wrap items-center gap-2 text-xs text-dim">
+                <span>推送通知 · 接收地址</span>
+                <code className="break-all text-fg">{`${window.location.origin}/v1/hooks/${kb}/${s.id}`}</code>
+                <CopyButton text={`${window.location.origin}/v1/hooks/${kb}/${s.id}`} className="ml-auto" />
+              </div>
               <div className="grid gap-3 sm:grid-cols-2">
                 <Field label="协议">
                   <Select value={p.hook_provider ?? 'custom'} onChange={e => setP({ ...p, hook_provider: e.target.value })}>
@@ -284,20 +304,28 @@ function UploadDialog({ open, onOpenChange }: { open: boolean; onOpenChange: (v:
   const { kb } = useSession()
   const run = useRun()
   const [file, setFile] = useState<File | null>(null)
+  const [busy, setBusy] = useState(false)
+
+  useEffect(() => {
+    if (open) setFile(null)
+  }, [open])
+
   async function submit(event: SyntheticEvent) {
     event.preventDefault()
-    if (!file) return
+    if (!file || busy) return
+    setBusy(true)
     const job = await run(async () => {
       if (file.size > 5 * 1024 * 1024) throw new Error('单个文件不能超过 5 MiB')
       return api.upload(kb, file.name, await file.text())
     })
+    setBusy(false)
     if (job) {
       onOpenChange(false)
       navigate(`/jobs?id=${job.id}`)
     }
   }
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
+    <Dialog open={open} onOpenChange={v => !busy && onOpenChange(v)}>
       <DialogContent className="max-w-md">
         <DialogTitle>上传 Markdown / TXT</DialogTitle>
         <form onSubmit={submit} className="contents">
@@ -306,11 +334,11 @@ function UploadDialog({ open, onOpenChange }: { open: boolean; onOpenChange: (v:
             <Note>文件进入“上传”来源，并自动提交一次构建。单个文件不超过 5 MiB。</Note>
           </DialogBody>
           <DialogFooter>
-            <Button variant="ghost" onClick={() => onOpenChange(false)}>
+            <Button variant="ghost" disabled={busy} onClick={() => onOpenChange(false)}>
               取消
             </Button>
-            <Button type="submit" variant="primary" disabled={!file}>
-              上传并构建
+            <Button type="submit" variant="primary" disabled={!file || busy}>
+              {busy ? '上传中…' : '上传并构建'}
             </Button>
           </DialogFooter>
         </form>
@@ -335,6 +363,7 @@ export default function SourcesPage() {
   const [policyFor, setPolicyFor] = useState<SourceDetail | null>(null)
   const [patternFor, setPatternFor] = useState<SourceDetail | null>(null)
   const [estimate, setEstimate] = useState<Record<string, unknown> | null>(null)
+  const [estimating, setEstimating] = useState(false)
   const [reading, setReading] = useState<ReadTarget | null>(null)
 
   const details = sources.data?.details ?? []
@@ -396,9 +425,18 @@ export default function SourcesPage() {
         actions={
           maintainer && (
             <>
-              <Button variant="ghost" onClick={async () => setEstimate((await run(() => api.estimate(kb))) ?? null)}>
+              <Button
+                variant="ghost"
+                disabled={estimating}
+                onClick={async () => {
+                  setEstimating(true)
+                  const res = await run(() => api.estimate(kb))
+                  setEstimating(false)
+                  setEstimate(res ?? null)
+                }}
+              >
                 <Calculator />
-                估算
+                {estimating ? '估算中…' : '估算'}
               </Button>
               <Button variant="ghost" onClick={() => setUploadOpen(true)}>
                 <FileUp />
@@ -432,7 +470,10 @@ export default function SourcesPage() {
       <Pipeline
         label="资料链路"
         stages={stages}
-        total={{ label: latest ? `最近构建 · ${buildModes.find(m => m.mode === latest.payload?.mode)?.label ?? latest.payload?.mode ?? ''}` : '最近构建', value: latest ? `${shortTime(latest.created)} ${latest.state === 'succeeded' ? '成功' : latest.state}` : '还没有' }}
+        total={{
+          label: latest ? `最近构建 · ${buildModes.find(m => m.mode === latest.payload?.mode)?.label ?? latest.payload?.mode ?? ''}` : '最近构建',
+          value: latest ? `${shortTime(latest.created)} ${jobStates[latest.state]?.label ?? latest.state}` : '还没有'
+        }}
       />
 
       <div className="grid gap-3 xl:grid-cols-[minmax(0,1.4fr)_minmax(0,1fr)]">
@@ -489,7 +530,7 @@ export default function SourcesPage() {
                             {st.label}
                           </span>
                         </Td>
-                        <Td className="whitespace-nowrap font-mono text-xs" title={`成功构建 ${when(detail.status.last_success)}`}>
+                        <Td className="whitespace-nowrap font-mono text-xs tabular-nums" title={`成功构建 ${when(detail.status.last_success)}`}>
                           {shortTime(detail.status.last_checked)}
                         </Td>
                         <Td>
@@ -526,6 +567,8 @@ export default function SourcesPage() {
 
         <Panel>
           <PanelHeader title="构建记录" meta={<span>本知识库</span>} actions={<Button size="sm" variant="ghost" onClick={() => navigate('/jobs')}>全部任务</Button>} />
+          {builds.loading && !builds.data && <Loading />}
+          <ErrorLine className="m-4">{builds.error}</ErrorLine>
           {builds.data && builds.data.items.length === 0 && <Empty title="还没有构建任务" />}
           {builds.data && builds.data.items.length > 0 && (
             <Table>
@@ -540,7 +583,19 @@ export default function SourcesPage() {
               </thead>
               <tbody>
                 {builds.data.items.slice(0, 8).map(job => (
-                  <tr key={job.id} className="cursor-pointer hover:bg-hover" onClick={() => navigate(`/jobs?id=${job.id}`)}>
+                  <tr
+                    key={job.id}
+                    role="button"
+                    tabIndex={0}
+                    className="cursor-pointer transition-colors hover:bg-hover focus-visible:bg-hover focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-focus"
+                    onClick={() => navigate(`/jobs?id=${job.id}`)}
+                    onKeyDown={e => {
+                      if (e.key === 'Enter' || e.key === ' ') {
+                        e.preventDefault()
+                        navigate(`/jobs?id=${job.id}`)
+                      }
+                    }}
+                  >
                     <Td className="font-mono text-xs text-fg" title={job.id}>
                       {tail(job.id, 12)}
                     </Td>
@@ -548,10 +603,10 @@ export default function SourcesPage() {
                     <Td>
                       <StateBadge state={job.state} />
                     </Td>
-                    <Td className="font-mono text-xs">
+                    <Td className="font-mono text-xs tabular-nums">
                       {job.result ? `${job.result.changed ?? 0} / ${job.result.failed ?? 0}` : '—'}
                     </Td>
-                    <Td className="whitespace-nowrap font-mono text-xs">{shortTime(job.created)}</Td>
+                    <Td className="whitespace-nowrap font-mono text-xs tabular-nums">{shortTime(job.created)}</Td>
                   </tr>
                 ))}
               </tbody>
@@ -599,7 +654,7 @@ export default function SourcesPage() {
                   </Td>
                   <Td className="whitespace-nowrap text-right">
                     <div className="flex justify-end gap-1">
-                      <Button size="sm" variant="ghost" onClick={() => item.ref && setReading({ ref: item.ref, kb, path: item.path, title: item.title })}>
+                      <Button size="sm" variant="ghost" disabled={!item.ref} onClick={() => item.ref && setReading({ ref: item.ref, kb, path: item.path, title: item.title })}>
                         <BookOpenText />
                         阅读
                       </Button>

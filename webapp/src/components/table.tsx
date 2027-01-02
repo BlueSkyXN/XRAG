@@ -9,8 +9,8 @@ export function Table({ className, ...props }: React.TableHTMLAttributes<HTMLTab
   )
 }
 
-export function Th({ className, ...props }: React.ThHTMLAttributes<HTMLTableCellElement>) {
-  return <th className={cn('whitespace-nowrap border-b px-4 py-2 text-left font-normal text-faint', className)} {...props} />
+export function Th({ className, scope = 'col', ...props }: React.ThHTMLAttributes<HTMLTableCellElement>) {
+  return <th scope={scope} className={cn('whitespace-nowrap border-b px-4 py-2 text-left font-medium text-dim', className)} {...props} />
 }
 
 export function Td({ className, ...props }: React.TdHTMLAttributes<HTMLTableCellElement>) {

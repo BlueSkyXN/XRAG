@@ -63,9 +63,9 @@ function Lines({ text, first, cite, terms, numbered = true, scrollRoot }: LinesP
           <div
             key={no}
             ref={cite && no === cite[0] ? citeRef : undefined}
-            className={cn('grid grid-cols-[3rem_minmax(0,1fr)] gap-3 pr-4', cited && 'bg-fg/[0.04] shadow-[inset_2px_0_0_var(--color-fg)]')}
+            className={cn('grid grid-cols-[minmax(3rem,auto)_minmax(0,1fr)] gap-3 pr-4', cited && 'bg-fg/[0.04] shadow-[inset_2px_0_0_var(--color-fg)]')}
           >
-            <span aria-hidden="true" className={cn('select-none text-right font-mono text-[11.5px] leading-[26px] tabular-nums', cited ? 'text-fg' : 'text-faint')}>
+            <span aria-hidden="true" className={cn('select-none pl-2 text-right font-mono text-[11.5px] leading-[26px] tabular-nums', cited ? 'text-fg' : 'text-faint')}>
               {numbered ? no : ''}
             </span>
             <span
@@ -108,14 +108,16 @@ export function Reader({ target, terms = [], className }: { target: ReadTarget; 
   const window = read?.window
   const cited = cites.some(c => c.ref === target.ref)
   const lines = lineRange(window?.cite_start ?? target.lineStart, window?.cite_end ?? target.lineEnd)
+  const heading = read?.path || target.path || target.title || '引用'
+  const feedbackLabel = `${read?.path ?? target.path ?? target.title ?? ''}${lines ? `:${lines}` : ''}`
 
   return (
     <div className={cn('flex min-h-0 flex-col', className)}>
       <div className="shrink-0 border-b px-4 py-3">
-        <p className="truncate font-mono text-[13px] font-semibold" title={read?.path ?? target.path}>
-          {read?.path || target.path || target.title || '引用'}
+        <p className="truncate font-mono text-[13px] font-semibold" title={read?.path ?? target.path ?? target.title}>
+          {heading}
         </p>
-        {target.title && <p className="mt-0.5 truncate text-[12.5px] text-dim">{target.title}</p>}
+        {target.title && target.title !== heading && <p className="mt-0.5 truncate text-[12.5px] text-dim">{target.title}</p>}
         <div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1.5 text-xs text-dim">
           {lines && <Badge className="border-line-strong bg-raised font-mono text-fg">引用 L{lines}</Badge>}
           {read?.freshness && <span>{freshnessLabel(read.freshness)}</span>}
@@ -143,7 +145,7 @@ export function Reader({ target, terms = [], className }: { target: ReadTarget; 
                   onClick={() => addCite({ ref: target.ref, kb: target.kb, label: `${target.path ?? read?.path ?? ''}${lines ? `:${lines}` : ''}` })}
                 >
                   <BookmarkPlus />
-                  {cited ? '已加入依据' : '用作草稿依据'}
+                  {cited ? '已加入草稿依据' : '用作草稿依据'}
                 </Button>
               </>
             )}
@@ -167,13 +169,18 @@ export function Reader({ target, terms = [], className }: { target: ReadTarget; 
         {read && (
           <div className="flex flex-wrap items-center gap-2 border-t px-4 py-3 text-xs text-faint">
             {window && step < CONTEXT_STEPS.length - 1 && (window.line_start > 1 || window.line_end < window.total_lines) && (
-              <Button size="sm" onClick={() => setStep(s => s + 1)}>
-                展开更多上下文
+              <Button size="sm" disabled={loading} onClick={() => setStep(s => s + 1)}>
+                {loading ? '读取中…' : '展开更多上下文'}
+              </Button>
+            )}
+            {!window && offset > 0 && (
+              <Button size="sm" variant="ghost" disabled={loading} onClick={() => setOffset(0)}>
+                回到开头
               </Button>
             )}
             {!window && read.next_offset != null && (
-              <Button size="sm" onClick={() => setOffset(read.next_offset ?? 0)}>
-                继续读取后文
+              <Button size="sm" disabled={loading} onClick={() => setOffset(read.next_offset ?? 0)}>
+                {loading ? '读取中…' : '继续读取后文'}
               </Button>
             )}
             {!window && offset > 0 && <span>从第 {offset} 个字符开始显示，这一段不标行号。</span>}
@@ -182,7 +189,7 @@ export function Reader({ target, terms = [], className }: { target: ReadTarget; 
         )}
         {data && isText && <JsonBlock value={data} summary="原始结构" className="mx-4 mb-4" />}
       </div>
-      {may('contributor') && <FeedbackDialog open={feedbackOpen} onOpenChange={setFeedbackOpen} target={{ kb: target.kb, ref: target.ref, label: target.path ?? read?.path ?? '' }} />}
+      {may('contributor') && <FeedbackDialog open={feedbackOpen} onOpenChange={setFeedbackOpen} target={{ kb: target.kb, ref: target.ref, label: feedbackLabel }} />}
     </div>
   )
 }

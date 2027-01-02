@@ -292,7 +292,7 @@ export function Completeness({ response, className }: { response: QueryResponse;
     }
   ]
   return (
-    <div aria-label="结果完整性" className={cn('flex flex-wrap gap-x-5 gap-y-1.5 text-xs text-faint', className)}>
+    <div role="group" aria-label="结果完整性" className={cn('flex flex-wrap gap-x-5 gap-y-1.5 text-xs text-faint', className)}>
       {rows.map(row => (
         <span key={row.label} className="inline-flex items-center gap-1.5" title={row.title}>
           {row.tone && <Dot tone={row.tone} />}
