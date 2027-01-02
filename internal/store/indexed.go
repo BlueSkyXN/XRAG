@@ -70,7 +70,8 @@ func strictIdentifierFilter(q string) (string, []any) {
 	var ids []string
 	for _, term := range core.Terms(q, true) {
 		term = strings.TrimRight(term, ".-")
-		if strings.ContainsAny(term, "._-") || (strings.IndexFunc(term, unicode.IsDigit) >= 0 && strings.IndexFunc(term, unicode.IsLetter) >= 0) {
+		// 纯数字也要核对完整词元，unicode61 会从 E-203 和 203.1 中拆出 203。
+		if strings.ContainsAny(term, "._-") || strings.IndexFunc(term, unicode.IsDigit) >= 0 {
 			ids = append(ids, term)
 		}
 	}

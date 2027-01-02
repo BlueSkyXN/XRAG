@@ -509,6 +509,41 @@ class FailureAttributionTest(unittest.TestCase):
                 reads[0]['text'] = '[[组件B]] --依赖--> [[固件F3]]'
                 self.assertFalse(self.grader.grade(case, sub, [rec], self.group_c, self.budget)['passed'])
 
+    def test_direct_recurrence_distinguishes_claims_from_headings(self):
+        expected = {'T89': True, 'T97': False}
+        for answer, valid in [
+            ('T89 并非复发，T97 未再复发。', False),
+            ('T89 没有再次复发，T97 未再复发。', False),
+            ('T89 未再次复发，T97 未再复发。', False),
+            ('T89 复发，T97 未再次复发。', True),
+            ('T89 是否复发尚不确定，T97 未再复发。', False),
+            ('T89 复发，T97 并非未再复发。', False),
+            ('T89 复发，T97 并非未再次复发。', False),
+            ('T89 是否复发？T89 复发，T97 未再复发。', True),
+            ('T89 复发；T97 是否复发?T97 未再复发。', True),
+            ('T89 是否复发？T89 复发存疑；T97 未再复发。', False),
+            ('T89 是否复发?T89 复发尚待确认;T97 未再复发。', False),
+            ('T89 复发存疑，T97 未再复发。', False),
+            ('T89 复发；T97 是否复发？T97 未再复发存疑。', False),
+            ('T89 是否复发?T89 又复发了;T97 未再复发.', True),
+            ('T89 是否复发？T89 复发了一次，T97 未再复发。', True),
+            ('T89 是否复发？T89 复发０次，T97 未再复发。', False),
+            ('T89 是否复发？T89 复发于五月，T97 未再复发。', True),
+            ('T89 是否复发？T89 复发于五月尚待确认，T97 未再复发。', False),
+            ('T89 是否复发？T89 原文记载“复发”[1]；T97 “未再复发”[2]。', True),
+            ('T89 是否复发？T89 “复发存疑”[1]；T97 未再复发。', False),
+            ('T89 是否复发？复发的是 T89，T97 未再复发。', True),
+            ('T89 复发？T97 未再复发？', False),
+            ('T89 是否复发？复发，T97 未再复发。', False),
+            ('T89 复发，T97 未再复发？', False),
+            ('T89 复发情况：\nT97 未再复发。', False),
+            ('T89 和 T97 均已完成整改。复发情况：\nT89 复发，T97 未再复发。', True),
+            ('复发情况：T89 复发，T97 未再复发。', True),
+            ('T89 复发无疑；T97 未再复发。两例的复发情况已核对。', True),
+        ]:
+            with self.subTest(answer=answer):
+                self.assertEqual(not ae._recurrence_issues(answer, expected), valid)
+
     def test_recurrence_binds_claims_to_entities_across_commas(self):
         case = CASES_BY_ID['agent-neg-02']
         paths = case['rubric']['expected_citations']
@@ -661,7 +696,121 @@ class FailureAttributionTest(unittest.TestCase):
             result = self.grader.grade(case, confirmed, [record], self.group_c, self.budget)
             self.assertEqual(ok, result['passed'], (record.tool, record.total))
         self.assertFalse(self.grader.grade(case, uncertain, [_make_record(ok=False)], self.group_c, self.budget)['passed'])
-        self.assertTrue(self.grader.grade(case, uncertain, [_make_record(tool='ask')], self.group_c, self.budget)['passed'])
+        self.assertFalse(self.grader.grade(case, uncertain, [_make_record(tool='ask')], self.group_c, self.budget)['passed'])
+
+    def test_insufficient_evidence_requires_a_relevant_search_and_response(self):
+        case = CASES_BY_ID['agent-absent-01']
+        sub = ae.AgentSubmission(verdict='absent_insufficient_evidence', answer='查到的资料没有说明组件B的保修期，暂时无法核实。')
+
+        def grade(*records):
+            return self.grader.grade(case, sub, list(records), self.group_c, self.budget)['passed']
+
+        paths = ['manual/graph/topology.md', 'manual/graph/field-notes.md']
+        for query, ok in [(case['public']['question'], True), ('组件B 的保修期是多久？', True),
+                          ('组件B 保修期', True), ('组件X 保修期', False), ('E203', False)]:
+            rec = _make_record(tool='ask', arguments={'kbs': ['demo'], 'q': query}, retrieved_paths=paths)
+            self.assertEqual(ok, grade(rec), query)
+        self.assertFalse(grade(_make_record(tool='files_read', retrieved_paths=['cases/clock.md'])))
+        args = {'kbs': ['demo'], 'pattern': '保修期|质保期'}
+        self.assertTrue(grade(_make_record(tool='files_grep', arguments=args)))
+        self.assertFalse(grade(_make_record(tool='files_grep', arguments={**args, 'fixed_strings': True})))
+        strict = _make_record(arguments={'kbs': ['demo'], 'q': '保修期'}, total=_exact_total(0, 'chunks'))
+        self.assertTrue(grade(strict))
+        for text in ['', '   ', '……', '网关的时区是UTC。', '组件B 保修期为五年。']:
+            sub.answer = text
+            self.assertFalse(grade(strict), text)
+        sub.verdict = 'absent_confirmed'
+        self.assertFalse(grade(strict))
+        sub.answer = '资料未说明保修期。'
+        self.assertTrue(grade(strict))
+        self.assertFalse(grade(_make_record(tool='files_grep', arguments=args, total=_exact_total(0, 'lines'))))
+        sub.answer = '匹配数为 0。'
+        self.assertTrue(grade(strict))
+
+    def test_question_filters_must_preserve_scope_and_cannot_prove_zero(self):
+        case = CASES_BY_ID['agent-absent-02']
+        args = {'kbs': ['demo'], 'q': case['public']['question'], 'semantic': False}
+        product = {'field': 'fields.products', 'op': 'eq', 'value': 'VSU'}
+        year = {'field': 'fields.year', 'op': 'eq', 'value': 2023}
+        sub = ae.AgentSubmission(verdict='absent_insufficient_evidence', answer='现有资料不足以确认。')
+        for filters, valid in [
+            ([], True), ([product, year], True),
+            ([product, {**year, 'value': 2024}], False),
+            ([product, year, {'field': 'path', 'op': 'prefix', 'value': 'manual/graph/'}], False),
+        ]:
+            rec = _make_record(tool='ask', arguments={**args, 'filters': filters})
+            with self.subTest(filters=filters):
+                self.assertEqual(valid, self.grader.grade(case, sub, [rec], self.group_c, self.budget)['passed'])
+        rec = _make_record(tool='ask', arguments={**args, 'filters': [product, year]}, total=_exact_total(0, 'chunks'))
+        sub.verdict = 'absent_confirmed'
+        self.assertFalse(self.grader.grade(case, sub, [rec], self.group_c, self.budget)['passed'])
+
+    def test_object_only_search_needs_complete_same_edition_reads(self):
+        case = CASES_BY_ID['agent-absent-01']
+        sub = ae.AgentSubmission(verdict='absent_insufficient_evidence', answer='现有资料未提供保修期。')
+        hits = [{'kb': 'demo', 'path': 'manual/' + name, 'edition_id': name, 'kind': 'chunk', 'text': '组件B'}
+                for name in ('first.md', 'second.md')]
+        args = {'kbs': ['demo'], 'q': '组件B'}
+        query = _make_record(arguments=args, total=_exact_total(2, 'chunks'), chunk_entries=hits,
+                             retrieved_paths=[h['path'] for h in hits])
+        docs = [{**h, 'kind': 'document', 'whole_document': True} for h in hits]
+
+        def grade(reads, *pages):
+            rec = _make_record(tool='files_read', read_entries=reads)
+            return self.grader.grade(case, sub, [query, *pages, rec], self.group_c, self.budget)['passed']
+
+        self.assertTrue(grade(docs))
+        query.arguments = {**args, 'q': '组件b'}
+        self.assertTrue(grade(docs))
+        query.arguments = {**args, 'q': '组件X'}
+        self.assertFalse(grade(docs))
+        query.arguments = args
+        self.assertFalse(grade(docs[:1]))
+        for change in ({'edition_id': 'older'}, {'kb': 'wrong'}, {'whole_document': False}):
+            self.assertFalse(grade([docs[0], {**docs[1], **change}]), change)
+        query.next_cursor = 'more'
+        self.assertFalse(grade(docs))
+        query.raw_meta['result_id'] = 'original'
+        query.chunk_entries = hits[:1]
+        query.retrieved_paths = [hits[0]['path']]
+        page = _make_record(tool='results_page', arguments={'cursor': 'more'}, total=query.total,
+                            chunk_entries=hits[1:], retrieved_paths=[hits[1]['path']], raw_meta={'result_id': 'other'})
+        self.assertFalse(grade(docs, page))
+        page.raw_meta['result_id'] = 'original'
+        self.assertTrue(grade(docs, page))
+        query.next_cursor = None
+        query.chunk_entries = hits
+        query.retrieved_paths = [h['path'] for h in hits]
+        query.arguments = {**args, 'within': 'missing'}
+        self.assertFalse(grade(docs))
+        query.arguments = args
+        sub.verdict = 'absent_confirmed'
+        self.assertFalse(grade(docs))
+
+    def test_object_reads_follow_document_offsets_across_calls(self):
+        case = CASES_BY_ID['agent-absent-01']
+        sub = ae.AgentSubmission(verdict='absent_insufficient_evidence', answer='资料未说明保修期。')
+        source = {'kb': 'demo', 'path': 'manual/a.md', 'edition_id': 'v1'}
+        hit = {**source, 'kind': 'chunk', 'text': '组件B', 'ref': 'hit'}
+        doc = {**source, 'kind': 'document', 'ref': 'doc', 'total_chars': 5}
+        first = {**doc, 'text': '查组件', 'offset': 0, 'length': 3, 'next_offset': 3}
+        last = {**doc, 'text': 'B。', 'offset': 3, 'length': 2, 'next_offset': None}
+        search = {'items': [hit], 'total': _exact_total(1, 'chunks'), 'coverage': {'execution_partial': False}}
+        for change, valid in [
+            ({}, True), ({'offset': 4, 'text': '。', 'length': 1}, False),
+            ({'kb': 'other'}, False), ({'ref': 'other'}, False), ({'edition_id': 'v2'}, False),
+            ({'kind': 'chunk'}, False), ({'kind': 'document_range'}, False), ({'total_chars': 6}, False),
+            ({'next_offset': 5}, False), ({'budget_truncated': True}, False),
+        ]:
+            responses = {'search_keyword': search,
+                         'files_read': lambda args: {'data': {**last, **change} if 'ref' in args else first}}
+            sb = ae.McpToolSandbox(FakeMCPClient(responses=responses), FakeModels(), ae.BudgetTracker(ae.BudgetConfig()),
+                                   mcp_profile='pr19', authorized_kbs=['demo'])
+            sb.call('search_keyword', {'q': '组件B'})
+            sb.call('files_read', {'path': source['path'], 'length': 3})
+            sb.call('files_read', {'ref': 'doc', 'offset': change.get('offset', 3)})
+            with self.subTest(change=change):
+                self.assertEqual(valid, self.grader.grade(case, sub, sb.trace, self.group_c, self.budget)['passed'])
 
     def test_file_listing_requires_complete_fields_even_on_excluded_files(self):
         group = ae.CONTROL_GROUPS['A']
@@ -697,6 +846,128 @@ class FailureAttributionTest(unittest.TestCase):
                                arguments={'kbs': ['demo'], 'filters': [{'field': 'fields.' + field, 'op': op, 'value': value}]},
                                retrieved_paths=['cases/c1.md'])
             self.assertEqual(ok, self.grader.grade(case, claim, [row], self.group_c, self.budget)['passed'])
+
+    def test_count_sample_can_be_another_allowed_file_from_the_strict_result(self):
+        case = CASES_BY_ID['agent-count-02']
+        claim = {'value': 5, 'unit': 'chunks', 'scope': 'corpus', 'complete': True, 'exact': True}
+        for path in case['rubric']['expected_citations']:
+            hit = {'kb': 'demo', 'path': 'manual/' + path, 'ref': 'hit', 'edition_id': 'e1',
+                   'kind': 'chunk', 'text': '计数器 CTR-77 运行正常。'}
+            sub = ae.AgentSubmission(verdict='answered', answer='5 chunks', count_claim=claim,
+                                     citations=[{'path': hit['path'], 'ref': hit['ref']}])
+            search = _make_record(arguments={'kbs': ['demo'], 'q': 'CTR-77', 'limit': 1},
+                                  total=_exact_total(5, 'chunks'), next_cursor='more',
+                                  retrieved_paths=[hit['path']], chunk_entries=[hit])
+
+            def read(**changes):
+                return _make_record(tool='files_read', retrieved_paths=[hit['path']], read_entries=[{**hit, **changes}])
+
+            def grade(*trace):
+                return self.grader.grade(case, sub, list(trace), self.group_c, self.budget)
+
+            with self.subTest(path=path):
+                result = grade(search, read())
+                self.assertTrue(result['passed'], result['failure_attributions'])
+                self.assertFalse(grade(read())['passed'])
+                if path == case['rubric']['required_evidence'][0]['path']:
+                    continue
+                self.assertEqual('not_found', result['evidence_status'][0]['status'])
+                self.assertFalse(grade(search)['passed'])
+                self.assertTrue(grade(search, read(text='CTR-77'))['passed'])
+                for change in ({'edition_id': 'other'}, {'kb': 'other'}, {'ref': 'other'},
+                               {'text': ''}, {'text': '计'}, {'text': 'CTR-770'}):
+                    self.assertFalse(grade(search, read(**change))['passed'], change)
+                search.arguments['q'] = 'CTR-770'
+                self.assertFalse(grade(search, read())['passed'])
+
+    def test_count_sample_uses_the_read_text_even_when_the_hit_is_clipped(self):
+        case = CASES_BY_ID['agent-count-02']
+        listed = ['manual/' + p for p in case['rubric']['expected_citations']]
+        tree = _make_record(tool='files_tree', arguments={'kbs': ['demo']}, retrieved_paths=listed)
+        for path in listed:
+            hit = {'kb': 'demo', 'path': path, 'edition_id': 'ed', 'ref': 'hit', 'kind': 'chunk',
+                   'text': '#', 'content_truncated': True}
+            search = _make_record(arguments={'kbs': ['demo'], 'q': 'CTR-77', 'max_chars': 1},
+                                  total=_exact_total(5, 'chunks'), retrieved_paths=[path], chunk_entries=[hit])
+            sub = ae.AgentSubmission(verdict='answered', answer='5 chunks', citations=[{'path': path, 'ref': 'hit'}],
+                                     count_claim={'value': 5, 'unit': 'chunks', 'scope': 'corpus', 'complete': True, 'exact': True})
+            for text, whole, valid in [('# 巡检\nCTR-77 正常。', False, True), ('CTR-77', False, True),
+                                       ('# 巡检\nCTR-77 正常。', True, True), ('#', False, False),
+                                       ('CTR-770', False, False), ('CTR-77.1', False, False),
+                                       ('CTR-77-1', False, False), ('', False, False), (None, False, False)]:
+                read = {**hit, 'ref': 'doc' if whole else 'hit', 'whole_document': whole, 'text': text}
+                calls = [] if text is None else [_make_record(tool='files_read', read_entries=[read], retrieved_paths=[path])]
+                for before in ([], [tree]):
+                    with self.subTest(path=path, text=text, whole=whole, listed=bool(before)):
+                        result = self.grader.grade(case, sub, before + [search] + calls, self.group_c, self.budget)
+                        self.assertTrue(result['count_ok'])
+                        self.assertEqual(valid, result['passed'], result['failure_attributions'])
+
+    def test_count_sample_on_a_linked_page_needs_its_own_read(self):
+        case = CASES_BY_ID['agent-count-02']
+        path = 'manual/stats/inspection-03.md'
+        hit = {'kb': 'demo', 'path': path, 'ref': 'third', 'edition_id': 'e3', 'text': '复核 CTR-77，读数稳定。'}
+        total = _exact_total(5, 'chunks')
+        first = _make_record(arguments={'kbs': ['demo'], 'q': 'CTR-77'}, total=total, next_cursor='more',
+                             retrieved_paths=['manual/stats/inspection-02.md'], raw_meta={'result_id': 'original'})
+        page = _make_record(tool='results_page', arguments={'cursor': 'more'}, raw_meta={'result_id': 'original'},
+                            total=total, next_cursor='later', retrieved_paths=[path], chunk_entries=[hit])
+        read = _make_record(tool='files_read', retrieved_paths=[path], read_entries=[hit])
+        sub = ae.AgentSubmission(verdict='answered', answer='5 chunks', citations=[{'path': path, 'ref': 'third'}],
+                                 count_claim={'value': 5, 'unit': 'chunks', 'scope': 'corpus', 'complete': True, 'exact': True})
+
+        def grade(*trace):
+            return self.grader.grade(case, sub, list(trace), self.group_c, self.budget)['passed']
+
+        self.assertFalse(grade(first, read, page))
+        self.assertFalse(grade(first, page))
+        self.assertTrue(grade(first, page, read))
+        page.raw_meta['result_id'] = 'another'
+        self.assertFalse(grade(first, page, read))
+
+    def test_aggregate_count_uses_matched_files_after_checking_scope(self):
+        case = CASES_BY_ID['agent-count-03']
+        args = {'filters': [{'field': 'fields.products', 'op': 'eq', 'value': 'VSU'}],
+                'group_by': ['fields.status'], 'distinct_by': 'fields.year', 'limit': 1}
+        body = {'total': _exact_total(2, 'groups'), 'next_cursor': 'more',
+                'coverage': {'execution_partial': False, 'display_truncated': True},
+                'items': [{'kind': 'group', 'support_refs': ['file']}],
+                'data': {'matched_files': 3, 'distinct_count': 2, 'group_by': ['fields.status']}}
+        client = FakeMCPClient(tools=[{'name': 'data_aggregate'}], responses={'data_aggregate': body})
+        sb = ae.McpToolSandbox(client, None, ae.BudgetTracker(ae.BudgetConfig()), mcp_profile='pr19', authorized_kbs=['demo'])
+        sb.call('data_aggregate', args)
+        agg = sb.trace[0]
+        path = 'manual/cases/c1.md'
+        read = _make_record(tool='files_read', retrieved_paths=[path], read_entries=[{'path': path, 'ref': 'file', 'text': 'VSU'}])
+        sub = ae.AgentSubmission(verdict='answered', answer='共 3 份文件', citations=[{'path': path, 'ref': 'file'}],
+                                 count_claim={'value': 3, 'unit': 'files', 'scope': 'corpus', 'complete': True, 'exact': True})
+
+        def grade(*trace):
+            return self.grader.grade(case, sub, list(trace), self.group_c, self.budget)
+
+        self.assertTrue(grade(agg, read)['passed'])
+        self.assertTrue(grade(agg)['count_ok'])
+        self.assertFalse(grade(agg)['citation_ok'])
+        self.assertFalse(self.grader._trace_supports_complete_set([agg], self.group_c))
+        root = _make_record(tool='files_tree', arguments={'kbs': ['demo']}, handle='h',
+                            total=_exact_total(16, 'files'), raw_meta={'saved_basis': 'corpus'})
+        agg.arguments['within'] = 'h'
+        self.assertFalse(grade(agg, read)['count_ok'])
+        self.assertTrue(grade(root, agg, read)['passed'])
+        root.arguments['filters'] = [{'field': 'fields.year', 'op': 'eq', 'value': 2025}]
+        self.assertFalse(grade(root, agg, read)['count_ok'])
+        fields = dict(tool='data_aggregate', arguments={'kbs': ['demo'], **args},
+                      total=body['total'], raw_meta={'aggregate': body['data']})
+        for changes in [
+            {'arguments': {'kbs': ['other'], **args}},
+            {'arguments': {'kbs': ['demo'], 'filters': root.arguments['filters']}},
+            {'total': _exact_total(2, 'groups', 'candidate')}, {'total': _exact_total(3, 'files')},
+            {'total': _exact_total(0, 'groups')}, {'total': _exact_total(4, 'groups')},
+            {'total': {**body['total'], 'calculation_complete': False}}, {'ok': False},
+            {'coverage': {'execution_partial': True}}, {'coverage': {'execution_partial': False, 'approximate': True}},
+            {'raw_meta': {}}, *[{'raw_meta': {'aggregate': {'matched_files': v}}} for v in (3.0, '3', True, 2)],
+        ]:
+            self.assertFalse(grade(_make_record(**{**fields, **changes}), read)['count_ok'], changes)
 
     def test_summary_citation_requires_its_own_scoped_result_and_readback(self):
         case = CASES_BY_ID['agent-count-03']
@@ -759,8 +1030,12 @@ class FailureAttributionTest(unittest.TestCase):
         sb.call('data_aggregate', {**args, 'group_by': ['fields.status']})
         sb.call('files_read', {'ref': 'summary'})
         agg, back = sb.trace[-2:]
+        file_read = _make_record(tool='files_read', read_entries=[file], retrieved_paths=[file['path']])
+        self.assertTrue(grade([agg, file_read, back])['passed'])
+        self.assertFalse(grade([agg, file_read])['citation_ok'])
         self.assertTrue(grade([baseline, agg, back])['passed'])
         back.raw_meta['summary_read']['data']['matched_files'] = 2
+        self.assertFalse(grade([agg, file_read, back])['passed'])
         self.assertFalse(grade([baseline, agg, back])['citation_ok'])
 
     def test_zero_summary_needs_a_successful_read_of_the_issued_reference(self):

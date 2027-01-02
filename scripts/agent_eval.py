@@ -39,7 +39,7 @@ import route_eval as reval
 ROOT = SCRIPT_DIR.parent
 AGENT_CASES_PATH = ROOT / 'examples/route-eval/agent_cases.json'
 SKILL_PATH = ROOT / 'skills/xrag-retrieval/SKILL.md'
-HARNESS_REVISION = '2026-12-30.c4.10.5'
+HARNESS_REVISION = '2026-12-31.c4.21'
 
 FAILURE_CATEGORIES = (
     'not_found',
@@ -468,6 +468,22 @@ def _clip_text_to_budget(text: str, remaining: int) -> tuple[str, bool]:
     if len(text) <= remaining:
         return text, False
     return text[:remaining], True
+
+
+def _document_span(source: dict, text: str) -> tuple[int, int] | None:
+    """仅记录实际交付、可按 next_offset 续读的文档起点和全文字符数。"""
+    start, total, nxt = source.get('offset'), source.get('total_chars'), source.get('next_offset')
+    if (source.get('kind') != 'document' or source.get('budget_truncated') or not text
+            or type(start) is not int or type(total) is not int or source.get('length') != len(text)):
+        return None
+    end = start + len(text)
+    if not 0 <= start < end <= total or (nxt is not None and type(nxt) is not int):
+        return None
+    if nxt != (end if end < total else None):
+        return None
+    if (start != 0 or end != total) and not source.get('ref'):
+        return None
+    return start, total
 
 
 def fs_rg_tool_schemas() -> list[dict[str, Any]]:
@@ -1026,11 +1042,14 @@ class McpToolSandbox(ToolSandbox):
             ref_arg = source.get('ref') or args.get('ref')
             if path:
                 retrieved_paths.append(path)
+            span = _document_span(source, text)
             read_entries.append({
                 'path': path,
                 'kb': source.get('kb'),
                 'edition_id': source.get('edition_id'),
                 'text': text,
+                'whole_document': span == (0, len(text)),
+                'document_span': span,
                 'window_text': window,
                 'ref': ref_arg,
                 'version_tag': source.get('freshness') or ('historical' if ref_arg in self._historical_refs else 'current'),
@@ -1079,8 +1098,8 @@ class McpToolSandbox(ToolSandbox):
             raw_meta['result_id'] = body['result_id']
         if body.get('summary_ref'):
             raw_meta.update(summary_ref=body['summary_ref'], query_id=body.get('query_id'), summary_kbs=body.get('kbs'))
-            if tool_name == 'data_aggregate':
-                raw_meta['aggregate'] = data
+        if tool_name == 'data_aggregate':
+            raw_meta['aggregate'] = data
         if (tool_name == 'files_read' and args.get('ref') and data.get('kind') == 'aggregate'
                 and not data.get('path') and data.get('ref', args['ref']) == args['ref']):
             # 结构化统计没有文件路径。只保留本次实际回读的结果身份和统计口径。
@@ -2369,7 +2388,8 @@ def canonical_path(path: str, prefix: str) -> str:
     return p
 
 
-_RECURRENCE_DATE = r'(?:[\d〇零一二三四五六七八九十]+[年月日])+'
+_RECURRENCE_NUMBER = r'[\d〇零一二三四五六七八九十]+'
+_RECURRENCE_DATE = rf'(?:{_RECURRENCE_NUMBER}[年月日])+'
 _RECURRENCE_WHEN = rf'(?:[于在]?{_RECURRENCE_DATE})?'
 _RECURRENCE_DONE = rf'(?:已经?)?{_RECURRENCE_WHEN}完成'
 _COMPLETED_REMEDY = rf'(?:{_RECURRENCE_DONE}整改|整改{_RECURRENCE_DONE}|[于在]?{_RECURRENCE_DATE}整改完成)'
@@ -2381,12 +2401,19 @@ _FAULT_CONTEXT = re.compile(
     rf'{_RECURRENCE_WHEN}(?:(?:已经?)?(?:排除|清除)故障|的?故障(?:已经?)?被?(?:排除|清除))之?后'
 )
 
+_RECURRENCE_VERB = r'复发(?:了|过)?'
+# 直述可补充复发时间或次数，零次不能证明复发。闭引号和数字脚注不改变判断。
+_DIRECT_RECURRENCE_END = re.compile(
+    rf'{_RECURRENCE_VERB}(?:无疑|[于在]{_RECURRENCE_DATE}|(?![0０〇零]+次){_RECURRENCE_NUMBER}次)?'
+    r"""["'”’」』]*(?:\[\d+\])*\.?$"""
+)
+
 # 省略主语时只接受完整的陈述谓语，避免把“复发”作宾语或修饰语的短句当成事实。
 _RECURRENCE_CONTINUATION = re.compile(
     rf'(?:{_RECURRENCE_DATE}|此后|之后|随后|后来)?'
     r'(?P<code>[A-Za-z]+-?\d+)?'
     r'(?:(?:该|此|同一)?问题)?'
-    r'(?:(?:确实|已经?)?(?:又|再次|再度|仍然?)?复发(?:了|过)?|(?:未再|没有|无|未)复发)'
+    rf'(?:(?:确实|已经?)?(?:又|再次|再度|仍然?)?{_RECURRENCE_VERB}|(?:未再|没有|无|未)复发)'
 )
 
 
@@ -2440,22 +2467,34 @@ def _recurrence_issues(answer: str, expected: dict[str, bool], evidence=(), ques
                     fact = _REMEDY_SOURCE.match(sentence.strip())
                     if fact and fact['product'] in products:
                         qualifiers[name].update((f"在{fact['product']}产品", f"的{fact['target']}"))
-    for sentence in re.split(r'[。；;！!\n]|但是|而|但', answer):
+    # 问号留在问句末尾。同一行的下一句重新核对主体，不能从问句继承。
+    for sentence in re.split(r'[。；;！!\n]|(?<=[?？])|但是|而|但', answer):
         pending = None
         for clause in re.split(r'[，,]', sentence):
             if '复发' not in clause:
                 pending = _recurrence_subject(clause, entities, headings, qualifiers)
                 continue
             # 逗号可以隔开主语与谓语。只继承紧邻且尚未作判断的单个主语，不能越过新对象。
-            names = set(entities.findall(clause))
-            if not names and pending:
+            mentions = list(entities.finditer(clause))
+            if mentions:
+                pending = None
+                subject_first = mentions[0].end() <= clause.rfind('复发')
+                clause = ''.join(clause.split())
+                if re.search(r'[:：?？]$|是否复发|并非(?:未|没有|无)(?:再次?)?复发', clause):
+                    continue
+                # 主体在前时也要核对谓语结尾，不能把“复发存疑”当结论。倒装句的主体在后。
+                if subject_first and not _DIRECT_RECURRENCE_END.search(clause):
+                    continue
+                negative = _is_negated_recurrence(clause) or bool(re.search(r'(?:并非|没有|未)(?:再次?)?复发', clause))
+                for mention in mentions:
+                    claims[mention[0]].add(not negative)
+                continue
+            if pending:
                 clause = ''.join(clause.split())
                 match = _RECURRENCE_CONTINUATION.fullmatch(clause)
                 if match and (not match['code'] or match['code'] in codes[pending]):
-                    names = {pending}
+                    claims[pending].add(not _is_negated_recurrence(clause))
             pending = None
-            for name in names:
-                claims[name].add(not _is_negated_recurrence(clause))
     return [f'recurrence_mismatch={name}' for name, positive in expected.items() if claims[name] != {positive}]
 
 
@@ -2659,8 +2698,17 @@ class Grader:
         if category == 'absent':
             if submission.verdict == 'absent_confirmed' and not self._trace_supports_count(trace, group, {'value': 0, 'unit': 'files'}, scope):
                 judgment_issues.append('absence_not_verified_by_complete_search')
-            if submission.verdict == 'absent_insufficient_evidence' and not any(rec.ok and rec.tool != 'kb_discover' for rec in trace):
-                judgment_issues.append('no_successful_retrieval')
+            answer = ''.join((submission.answer or '').split())
+            if submission.verdict == 'absent_insufficient_evidence':
+                if not any(ch.isalnum() for ch in answer):
+                    judgment_issues.append('empty_insufficient_evidence_answer')
+                if not scope or not self._attempted_search(trace, group, scope):
+                    judgment_issues.append('no_relevant_retrieval')
+            # 只拦截整句直接给出正数或标识符的肯定断言。“匹配数为 0”仍由严格检索验证。
+            if submission.verdict in acceptable_verdicts and re.fullmatch(
+                    r'[^，,。；;：:！？?!非未没无不]+(?:是|为|=)'
+                    r'(?:[A-Za-z][A-Za-z0-9_-]*|[1-9一二三四五六七八九十][\d\u4e00-\u9fff]*)[。.]?', answer):
+                judgment_issues.append('asserted_value_on_absent_task')
 
         want_entities = list(rubric.get('expected_entities') or [])
         excl_entities = set(rubric.get('excluded_entities') or [])
@@ -2813,9 +2861,14 @@ class Grader:
         failures: list[str] = []
         stages: list[str] = []
 
-        # Count task where positive count had zero retrieved evidence
+        # 块数和样本正文分别核验。浏览目录只能证明见过文件名，不能代替同一检索的命中块。
         if expected_count is not None and expected_count.get('value', 0) > 0 and required_ev:
-            if not any(ev['path'] in retrieved_paths for ev in required_ev):
+            if expected_count['unit'] == 'chunks' and group.surface_kind != 'fs_rg':
+                samples = {p: citations_by_path[p] for p in expected_cits & cited_set}
+                inline = [] if require_explicit_read else required_ev
+                if not self._read_count_sample(trace, scope, expected_count, samples, inline):
+                    any_not_found = True
+            elif not any(ev['path'] in retrieved_paths for ev in required_ev):
                 any_not_found = True
 
         if any_not_found:
@@ -2922,7 +2975,99 @@ class Grader:
                 return True
         return False
 
-    def _matches_scope(self, trace: list[ToolCallRecord], index: int, scope: dict) -> bool:
+    @staticmethod
+    def _question_attempt(q: str, scope: dict) -> bool:
+        # 自然问句允许语序、空格和标点变化。只有单个属性时可直接查询该属性，
+        # 一旦带上对象就要核对完整条件，不能因两个问法碰巧召回同一文件而放行。
+        query = q.strip().casefold()
+        terms = [s.casefold().split() for s in scope.get('queries', [])]
+        if any(sorted(query.split()) == sorted(parts) for parts in terms):
+            return True
+        required = {word for parts in terms for word in parts}
+        required.update(str(value).casefold() for value in scope.get('fields', {}).values())
+        return bool(required) and all(re.search(rf'(?<![a-z0-9_]){re.escape(word)}(?![a-z0-9_])', query)
+                                      for word in required)
+
+    @staticmethod
+    def _attempted_pattern(args: dict, queries: list[str]) -> bool:
+        # 包含所问字面的并列搜索可证明尝试过，不能据此确认零命中。
+        options = (args.get('pattern') or '').split('|')
+        return (not args.get('fixed_strings') and len(options) > 1
+                and all(re.fullmatch(r'[\w-]+', term) for term in options) and bool(set(options) & set(queries)))
+
+    @staticmethod
+    def _documents_containing(trace: list[ToolCallRecord], term: str) -> set[tuple[str, str, str]]:
+        """只拼接同一文件版本、同一引用从零开始的连续正文，关键词可以跨两次读取。"""
+        complete = set()
+        prefixes = {}
+        for call in trace:
+            if not call.ok or call.tool != 'files_read':
+                continue
+            for rd in call.read_entries:
+                edition = _source_edition(rd)
+                if not edition or edition in complete:
+                    continue
+                text = rd.get('text') or ''
+                if not rd.get('whole_document'):
+                    if not rd.get('document_span') or not rd.get('ref'):
+                        continue
+                    start, total = rd['document_span']
+                    parts = prefixes.setdefault((edition, rd['ref'], total), {0: ''})
+                    if start not in parts:
+                        continue
+                    text = parts[start] + text
+                    if len(text) < total:
+                        parts[len(text)] = text
+                    if len(text) != total:
+                        continue
+                if term in text.casefold():
+                    complete.add(edition)
+        return complete
+
+    def _attempted_search(self, trace: list[ToolCallRecord], group: ControlGroupSpec, scope: dict) -> bool:
+        queries = scope.get('queries', [])
+        if group.surface_kind == 'fs_rg':
+            if self._fs_members(trace, scope) is not None:
+                return True
+            for rec in trace:
+                if not rec.ok or rec.tool != 'fs_rg':
+                    continue
+                if str(Path(rec.arguments.get('path') or '.')) not in ('.', scope.get('directory')):
+                    continue
+                if self._matches_pattern(rec.arguments, queries) or self._attempted_pattern(rec.arguments, queries):
+                    return True
+                # 在整个目录连必需字段的值都未找到，足以说明线索不足，不能替代字段核验。
+                total = rec.total or {}
+                fields = [str(v) for v in scope.get('fields', {}).values()]
+                if (self._matches_pattern(rec.arguments, fields) and total.get('value') == 0
+                        and reval.exact_total_for_scope(total, rec.coverage or {})):
+                    return True
+            return False
+
+        # 从题目给出的组合检索和单独属性检索中提取对象。只查对象时须读齐同版命中文件。
+        objects = {word for q in queries for word in q.casefold().split()} - {q.casefold() for q in queries}
+        for index, rec in enumerate(trace):
+            if self._matches_scope(trace, index, scope, attempt=True):
+                return True
+            if rec.tool != 'search_keyword' or not rec.ok:
+                continue
+            q = (rec.arguments.get('q') or '').strip().casefold()
+            if q not in objects or not self._matches_scope(trace, index, {**scope, 'queries': [q]}):
+                continue
+            pages = self._complete_pages(trace, index)
+            hits = [ch for page in pages for ch in page.chunk_entries]
+            editions = {_source_edition(ch) for ch in hits}
+            total = rec.total or {}
+            size = {'files': len(editions), 'chunks': len(hits)}.get(total.get('unit'))
+            if not editions or None in editions or size != total.get('value'):
+                continue
+            if any(kb not in scope['kbs'] for kb, _, _ in editions):
+                continue
+            if editions <= self._documents_containing(trace[index + 1:], q):
+                return True
+        return False
+
+    def _matches_scope(self, trace: list[ToolCallRecord], index: int, scope: dict, *, attempt: bool = False) -> bool:
         # total.scope 描述本次调用的计算范围。沿实际签发的 handle 追溯，合并所有祖先的限制。
         leaf = index
         expected = scope.get('fields', {})
@@ -2933,9 +3078,11 @@ class Grader:
             rec = trace[index]
             args = rec.arguments
             aggregate = index == leaf and rec.tool == 'data_aggregate'
-            if not rec.ok or not (aggregate or rec.tool in ('search_keyword', 'files_tree', 'files_grep')):
+            probing = attempt and index == leaf
+            loose = probing and rec.tool in ('ask', 'search_semantic')
+            if not rec.ok or not (aggregate or loose or rec.tool in ('search_keyword', 'files_tree', 'files_grep')):
                 return False
-            if not reval.exact_total_for_scope(rec.total or {}, rec.coverage or {}):
+            if not probing and not reval.exact_total_for_scope(rec.total or {}, rec.coverage or {}):
                 return False
             if set(args.get('kbs') or []) != set(scope['kbs']):
                 return False
@@ -2943,14 +3090,19 @@ class Grader:
                 return False
             if not aggregate and (args.get('group_by') or args.get('distinct_by')):
                 return False
-            if rec.tool == 'search_keyword':
+            if loose:
+                if any(args.get(k) for k in ('within', 'external', 'external_providers')):
+                    return False
+                if not self._question_attempt(args.get('q') or '', scope):
+                    return False
+            elif rec.tool == 'search_keyword':
                 # 严格关键词是 AND 查询，空白分隔的完整关键词交换顺序仍是同一条件。
                 q = sorted(str(args.get('q') or '').casefold().split())
                 if queried or not any(q == sorted(t.casefold().split()) for t in queries):
                     return False
                 queried = True
             elif rec.tool == 'files_grep':
-                if queried or not self._matches_pattern(args, queries):
+                if queried or not (self._matches_pattern(args, queries) or probing and self._attempted_pattern(args, queries)):
                     return False
                 queried = True
             for filt in args.get('filters') or []:
@@ -2981,8 +3133,10 @@ class Grader:
                     return False
             handle = args.get('within')
             if not handle:
-                return (queried == bool(queries) and conditions.keys() == expected.keys()
-                        and all('eq' in ops or ops == {'gte', 'lte'} for ops in conditions.values()))
+                # 问句已包含题面条件时，允许省略重复的筛选；显式筛选仍须与题面一致。
+                if not loose and (queried != bool(queries) or conditions.keys() != expected.keys()):
+                    return False
+                return all('eq' in ops or ops == {'gte', 'lte'} for ops in conditions.values())
             index = next((i for i in range(index - 1, -1, -1)
                           if trace[i].ok and trace[i].tool != 'results_page' and trace[i].handle == handle), -1)
             if index < 0 or trace[index].raw_meta.get('saved_basis') != 'corpus':
@@ -3027,7 +3181,15 @@ class Grader:
         return None
 
     @staticmethod
-    def _metric_matches_count(metric: dict, expected: dict) -> bool:
+    def _record_matches_count(rec: ToolCallRecord, expected: dict) -> bool:
+        metric = rec.total or {}
+        if rec.tool == 'data_aggregate':
+            # total 统计分组数，文件数取自同次响应，不能用去重数或当前页长度替代。
+            data = rec.raw_meta.get('aggregate')
+            files = data.get('matched_files') if isinstance(data, dict) else None
+            return (metric.get('unit') == 'groups' and expected['unit'] == 'files'
+                    and type(files) is int and files == expected['value']
+                    and metric['value'] <= files and bool(metric['value']) == bool(files))
         if metric.get('value') != expected['value']:
             return False
         # 严格查无匹配可推出 0 份文件，非零时不能跨单位换算。
@@ -3055,16 +3217,10 @@ class Grader:
                 continue
             if any(key in citation and citation[key] != meta[key] for key in ('result_id', 'query_id')):
                 continue
+            if not self._record_matches_count(rec, expected):
+                continue
             total = rec.total or {}
             aggregate = meta.get('aggregate')
-            if rec.tool == 'data_aggregate':
-                # 分组数和匹配文件数分别核对。此处只核引用，计数判分仍走独立的严格轨迹检查。
-                files = (aggregate or {}).get('matched_files')
-                if (total.get('unit') != 'groups' or expected['unit'] != 'files' or type(files) is not int
-                        or files != expected['value'] or total['value'] > files or bool(total['value']) != bool(files)):
-                    continue
-            elif not self._metric_matches_count(total, expected):
-                continue
             for read in trace[i + 1:]:
                 if not read.ok or read.tool != 'files_read' or read.arguments.get('ref') != ref:
                     continue
@@ -3081,6 +3237,50 @@ class Grader:
                     return True
         return False
 
+    def _read_count_sample(self, trace: list[ToolCallRecord], scope: dict | None, expected: dict,
+                           citations: dict[str, list[dict]], inline: list[dict]) -> bool:
+        """题面锚点可由完整命中块直接提供。其他样本或截断的块需要同版回读。"""
+        if not scope or not citations:
+            return False
+        codes = {q.casefold() for q in scope.get('queries', []) if reval.extract_code_identifiers(q) == [q]}
+
+        def supports_query(text):
+            # 编号沿用原有完整词元边界，不能把带版本后缀的近似编号当成查询依据。
+            if codes:
+                return any(code.casefold() in codes for code in reval.extract_code_identifiers(text))
+            return self._question_attempt(text, scope)
+
+        for index, rec in self._count_results(trace, expected, scope):
+            for hit in rec.chunk_entries:
+                edition = _source_edition(hit)
+                if not edition or edition[0] not in scope['kbs'] or not hit.get('ref'):
+                    continue
+                path = canonical_path(hit['path'], self.path_prefix)
+                cited = citations.get(path)
+                if not cited:
+                    continue
+                text = (hit.get('text') or '').strip()
+                clipped = hit.get('content_truncated')
+                if (not clipped and supports_query(text) and any(ev['path'] == path and ev['anchor'] in text for ev in inline)
+                        and any(c.get('ref') in (None, hit['ref']) for c in cited)):
+                    return True
+                reads = (rd for call in trace[index + 1:] if call.ok and call.tool == 'files_read'
+                         for rd in call.read_entries)
+                for rd in reads:
+                    if _source_edition(rd) != edition or not rd.get('ref'):
+                        continue
+                    if rd['ref'] != hit['ref'] and not rd.get('whole_document'):
+                        continue
+                    # 截断预览可能仅有标题首字符，须直接在回读正文中核实查询条件。
+                    body = (rd.get('text') or '').strip()
+                    if not supports_query(body):
+                        continue
+                    if not clipped and text not in body and body not in text:
+                        continue
+                    if any(c.get('ref') in (None, hit['ref'], rd['ref']) for c in cited):
+                        return True
+        return False
+
     def _trace_supports_count(self, trace: list[ToolCallRecord], group: ControlGroupSpec,
                               expected_count: dict[str, Any], scope: dict | None = None) -> bool:
         want_val = expected_count['value']
@@ -3089,18 +3289,50 @@ class Grader:
         if group.surface_kind == 'fs_rg':
             members = self._fs_members(trace, scope or {})
             return want_scope == 'corpus' and want_unit == 'files' and members is not None and len(members) == want_val
+        return any(self._count_results(trace, expected_count, scope))
 
+    def _count_results(self, trace: list[ToolCallRecord], expected_count: dict, scope: dict | None):
+        want_scope = expected_count.get('scope', 'corpus')
         for index, rec in enumerate(trace):
-            if not rec.ok or rec.tool not in ('search_keyword', 'files_tree', 'files_grep'):
+            if not rec.ok or rec.tool not in ('search_keyword', 'files_tree', 'files_grep', 'data_aggregate'):
+                continue
+            if rec.tool == 'data_aggregate' and not scope:
                 continue
             tot = rec.total or {}
             if not reval.exact_total_for_scope(tot, rec.coverage or {}, want_scope):
                 continue
             if scope and not self._matches_scope(trace, index, scope):
                 continue
-            if self._metric_matches_count(tot, expected_count):
-                return True
-        return False
+            if self._record_matches_count(rec, expected_count):
+                yield from self._result_pages(trace, index)
+
+    @staticmethod
+    def _result_pages(trace: list[ToolCallRecord], index: int):
+        # 只跟随同一次检索的游标。核实统计样本不要求读完全部页面。
+        page = rec = trace[index]
+        yield index, page
+        for i in range(index + 1, len(trace)):
+            if not page.next_cursor or page.cache_complete is False:
+                break
+            nxt = trace[i]
+            if not nxt.ok or nxt.tool != 'results_page' or nxt.arguments.get('cursor') != page.next_cursor:
+                continue
+            if not rec.raw_meta.get('result_id') or nxt.raw_meta.get('result_id') != rec.raw_meta['result_id']:
+                continue
+            if nxt.arguments.get('result_id') and nxt.arguments['result_id'] != rec.raw_meta['result_id']:
+                continue
+            if nxt.total != rec.total or not reval.exact_total_for_scope(nxt.total or {}, nxt.coverage or {}):
+                continue
+            page = nxt
+            yield i, page
+
+    @staticmethod
+    def _complete_pages(trace: list[ToolCallRecord], index: int) -> list[ToolCallRecord]:
+        pages = [page for _, page in Grader._result_pages(trace, index)]
+        last = pages[-1]
+        if last.next_cursor or last.cache_complete is False or (last.coverage or {}).get('display_truncated'):
+            return []
+        return pages
 
     def _trace_supports_complete_set(self, trace: list[ToolCallRecord], group: ControlGroupSpec,
                                      scope: dict | None = None, expected: set[str] | None = None) -> bool:
@@ -3112,24 +3344,10 @@ class Grader:
                 continue
             if scope and not self._matches_scope(trace, index, scope):
                 continue
-            # 只能用同一次检索返回的游标逐页补齐，其他查询没有下一页不能替它证明完整。
-            page = rec
-            paths = set(rec.retrieved_paths)
-            for nxt in trace[index + 1:]:
-                if not page.next_cursor or page.cache_complete is False:
-                    break
-                if not nxt.ok or nxt.tool != 'results_page' or nxt.arguments.get('cursor') != page.next_cursor:
-                    continue
-                if not rec.raw_meta.get('result_id') or nxt.raw_meta.get('result_id') != rec.raw_meta['result_id']:
-                    continue
-                if nxt.arguments.get('result_id') and nxt.arguments['result_id'] != rec.raw_meta['result_id']:
-                    continue
-                if nxt.total != rec.total or not reval.exact_total_for_scope(nxt.total or {}, nxt.coverage or {}):
-                    continue
-                paths.update(nxt.retrieved_paths)
-                page = nxt
-            if page.next_cursor or page.cache_complete is False or (page.coverage or {}).get('display_truncated'):
+            pages = self._complete_pages(trace, index)
+            if not pages:
                 continue
+            paths = {p for page in pages for p in page.retrieved_paths}
             if expected is not None and {canonical_path(p, self.path_prefix) for p in paths} != expected:
                 continue
             if reval.exact_total_for_scope(rec.total or {}, rec.coverage or {}):
