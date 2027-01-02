@@ -21,15 +21,15 @@ const DialogContent = React.forwardRef<React.ComponentRef<typeof DialogPrimitive
         aria-describedby={undefined}
         className={cn(
           'fixed z-50 flex flex-col border border-line-strong bg-panel text-fg shadow-2xl shadow-shadow outline-none',
-          side === 'center' && 'left-1/2 top-[12vh] max-h-[80vh] w-[min(640px,calc(100vw-2rem))] -translate-x-1/2 rounded-xl animate-fade-in',
-          side === 'sheet' && 'inset-y-0 right-0 w-[min(760px,100vw)] rounded-none border-y-0 border-r-0',
-          side === 'left' && 'inset-y-0 left-0 w-[min(300px,86vw)] rounded-none border-y-0 border-l-0',
+          side === 'center' && 'left-1/2 top-[12vh] max-h-[80dvh] w-[min(640px,calc(100vw-2rem))] -translate-x-1/2 rounded-xl animate-fade-in',
+          side === 'sheet' && 'inset-y-0 right-0 w-[min(760px,100vw)] rounded-none border-y-0 border-r-0 animate-slide-right',
+          side === 'left' && 'inset-y-0 left-0 w-[min(300px,86vw)] rounded-none border-y-0 border-l-0 animate-slide-left',
           className
         )}
         {...props}
       >
         {children}
-        <DialogPrimitive.Close className="absolute right-3 top-3 rounded-md p-1 text-dim hover:bg-raised hover:text-fg">
+        <DialogPrimitive.Close className="absolute right-2.5 top-2.5 flex h-7 w-7 cursor-pointer items-center justify-center rounded-md text-dim hover:bg-raised hover:text-fg">
           <X className="h-4 w-4" />
           <span className="sr-only">关闭</span>
         </DialogPrimitive.Close>

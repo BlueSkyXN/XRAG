@@ -29,12 +29,14 @@ const blank: Draft = { title: '', kind: 'case', body_md: '', refs: '', applies_t
 function Editor({ draft, setDraft, onSaved }: { draft: Draft; setDraft: (d: Draft) => void; onSaved: (k: KnowledgeItem) => void }) {
   const { kb, cites, removeCite, clearCites } = useSession()
   const run = useRun()
+  const [saving, setSaving] = useState(false)
   const set = (key: keyof Draft) => (e: React.ChangeEvent<HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement>) => setDraft({ ...draft, [key]: e.target.value })
   const kbCites = cites.filter(c => c.kb === kb)
   const refList = draft.refs.split(/\s+/).filter(Boolean)
 
   async function submit(event: SyntheticEvent) {
     event.preventDefault()
+    if (saving) return
     const body: Record<string, unknown> = {
       title: draft.title,
       kind: draft.kind,
@@ -47,10 +49,12 @@ function Editor({ draft, setDraft, onSaved }: { draft: Draft; setDraft: (d: Draf
       body.id = draft.id
       body.expected_revision = draft.expected_revision
     }
+    setSaving(true)
     const saved = await run(async () => {
       if (!refList.length) throw new Error('至少需要一条依据引用')
       return api.saveKnowledge(kb, body)
     }, '草稿已保存')
+    setSaving(false)
     if (saved) onSaved(saved)
   }
 
@@ -105,7 +109,7 @@ function Editor({ draft, setDraft, onSaved }: { draft: Draft; setDraft: (d: Draf
         )}
         <details className="text-xs text-faint">
           <summary className="cursor-pointer hover:text-dim">手动编辑引用（每行一个 xr1 引用）</summary>
-          <Textarea mono rows={3} value={draft.refs} onChange={set('refs')} spellCheck={false} className="mt-1.5" />
+          <Textarea aria-label="手动编辑引用" mono rows={3} value={draft.refs} onChange={set('refs')} spellCheck={false} className="mt-1.5" />
         </details>
       </div>
       {kbCites.length > 0 && (
@@ -135,7 +139,7 @@ function Editor({ draft, setDraft, onSaved }: { draft: Draft; setDraft: (d: Draf
             {kbCites.map(c => (
               <li key={c.ref} className="flex items-center gap-2 font-mono text-xs text-fg-soft">
                 <span className="min-w-0 flex-1 truncate">{c.label}</span>
-                <button type="button" className="rounded p-0.5 text-faint hover:text-fg" onClick={() => removeCite(c.ref)} aria-label="移除这条依据">
+                <button type="button" className="rounded p-0.5 text-faint hover:text-fg" onClick={() => removeCite(c.ref)} aria-label={`移除依据 ${c.label}`}>
                   <X className="h-3.5 w-3.5" />
                 </button>
               </li>
@@ -143,9 +147,9 @@ function Editor({ draft, setDraft, onSaved }: { draft: Draft; setDraft: (d: Draf
           </ul>
         </div>
       )}
-      <div className="flex items-center gap-2">
-        <Button type="submit" variant="primary">
-          保存草稿
+      <div className="flex flex-wrap items-center gap-2">
+        <Button type="submit" variant="primary" disabled={saving}>
+          {saving ? '保存中…' : '保存草稿'}
         </Button>
         {draft.id && <span className="font-mono text-xs text-faint">编辑 {draft.id} · 草稿修订 {tail(draft.expected_revision ?? '')}</span>}
       </div>
@@ -191,6 +195,8 @@ function SyncTargets() {
           </Button>
         }
       />
+      {targets.loading && !targets.data && <Loading />}
+      <ErrorLine className="m-4">{targets.error}</ErrorLine>
       {targets.data && targets.data.items.length === 0 && <Empty title="还没有写回目标">登记服务器目录、本机 Git 专用分支或 S3 后，才能把已发布条目写回。</Empty>}
       {targets.data && targets.data.items.length > 0 && (
         <Table>
@@ -281,6 +287,7 @@ export default function KnowledgePage() {
   const { confirm } = useFeedback()
   const list = useData(() => api.knowledge(kb), [kb])
   const [draft, setDraft] = useState<Draft>(blank)
+  const [draftDirty, setDraftDirty] = useState(false)
   const [mode, setMode] = useState<'edit' | 'view'>('edit')
   const [viewing, setViewing] = useState<KnowledgeItem | null>(null)
   const [records, setRecords] = useState<unknown>(null)
@@ -294,10 +301,27 @@ export default function KnowledgePage() {
 
   useEffect(() => {
     setDraft(blank)
+    setDraftDirty(false)
     setViewing(null)
+    setMode('edit')
+    setSyncTarget('')
   }, [kb])
 
+  useEffect(() => {
+    if (wikiOpen) setTopic('')
+  }, [wikiOpen])
+
+  useEffect(() => {
+    setSyncTarget('')
+  }, [syncFor?.id])
+
+  async function confirmDiscard() {
+    if (mode !== 'edit' || !draftDirty) return true
+    return confirm({ title: '放弃当前未保存的草稿？', body: '尚未保存的修改将不会保留。', confirm: '放弃修改', danger: true })
+  }
+
   async function open(item: KnowledgeItem, edit: boolean) {
+    if (!(await confirmDiscard())) return
     const k = await run(() => api.knowledgeItem(item.id))
     if (!k) return
     if (edit) {
@@ -311,9 +335,13 @@ export default function KnowledgePage() {
         applies_to: k.applies_to ?? '',
         not_applies_to: k.not_applies_to ?? ''
       })
+      setDraftDirty(false)
+      setViewing(null)
       setMode('edit')
     } else {
       setViewing(k)
+      setDraft(blank)
+      setDraftDirty(false)
       setMode('view')
     }
   }
@@ -359,6 +387,8 @@ export default function KnowledgePage() {
   }
 
   const items = list.data?.items ?? []
+  const activeId = mode === 'view' ? viewing?.id : draft.id
+  const viewingState = viewing ? stateInfo[viewing.state] ?? { label: viewing.state, tone: 'neutral' as Tone } : null
 
   return (
     <Page>
@@ -374,8 +404,11 @@ export default function KnowledgePage() {
             </Button>
             <Button
               variant="primary"
-              onClick={() => {
+              onClick={async () => {
+                if (!(await confirmDiscard())) return
                 setDraft(blank)
+                setDraftDirty(false)
+                setViewing(null)
                 setMode('edit')
               }}
             >
@@ -391,64 +424,92 @@ export default function KnowledgePage() {
           {list.loading && !list.data && <Loading />}
           <ErrorLine className="m-4">{list.error}</ErrorLine>
           {list.data && items.length === 0 && <Empty mark title="还没有知识条目">在检索结果上点“用作草稿依据”，再回到这里写草稿。</Empty>}
-          <ul>
-            {items.map(item => {
-              const st = stateInfo[item.state] ?? { label: item.state, tone: 'neutral' as Tone }
-              const active = draft.id === item.id || viewing?.id === item.id
-              return (
-                <li key={item.id} className={cn('flex items-start gap-3 border-b px-4 py-3', active && 'bg-raised shadow-[inset_2px_0_0_var(--color-fg)]')}>
-                  <button type="button" className="min-w-0 flex-1 text-left" onClick={() => void open(item, false)}>
-                    <span className="flex items-center gap-2">
-                      <b className="truncate font-semibold">{item.title}</b>
-                      <Badge tone={st.tone} dot>
-                        {st.label}
-                      </Badge>
-                    </span>
-                    <span className="mt-1 block font-mono text-xs text-dim">
-                      {kindLabels[item.kind] ?? item.kind} · 草稿 {tail(item.draft_revision)} · 已发布 {item.published_revision ? tail(item.published_revision) : '无'}
-                    </span>
-                  </button>
-                  <Menu>
-                    <MenuTrigger asChild>
-                      <Button size="icon-sm" variant="ghost" aria-label={`${item.title} 的操作`}>
-                        <MoreHorizontal />
-                      </Button>
-                    </MenuTrigger>
-                    <MenuContent>
-                      <MenuItem onSelect={() => void open(item, true)}>编辑草稿</MenuItem>
-                      <MenuItem disabled={item.state === 'blocked'} onSelect={() => void publish(item)}>
-                        发布当前草稿
-                      </MenuItem>
-                      <MenuItem onSelect={() => void showRecords(item)}>修订与写回记录</MenuItem>
-                      {may('maintainer') && item.kind === 'wiki' && item.state !== 'blocked' && (
-                        <MenuItem
-                          onSelect={() => {
-                            setRegen(item)
-                            setRegenForm({ topic: item.title, path: '' })
-                          }}
-                        >
-                          再生成新草稿
+          {items.length > 0 && (
+            <ul>
+              {items.map(item => {
+                const st = stateInfo[item.state] ?? { label: item.state, tone: 'neutral' as Tone }
+                const active = activeId === item.id
+                return (
+                  <li key={item.id} className={cn('flex items-start gap-3 border-b px-4 py-3 last:border-b-0', active && 'bg-raised shadow-[inset_2px_0_0_var(--color-fg)]')}>
+                    <button type="button" aria-current={active ? 'true' : undefined} className="min-w-0 flex-1 text-left" onClick={() => void open(item, false)}>
+                      <span className="flex items-center gap-2">
+                        <b className="truncate font-semibold">{item.title}</b>
+                        <Badge tone={st.tone} dot>
+                          {st.label}
+                        </Badge>
+                      </span>
+                      <span className="mt-1 block font-mono text-xs text-dim">
+                        {kindLabels[item.kind] ?? item.kind} · 草稿 {tail(item.draft_revision)} · 已发布 {item.published_revision ? tail(item.published_revision) : '无'}
+                      </span>
+                    </button>
+                    <Menu>
+                      <MenuTrigger asChild>
+                        <Button size="icon-sm" variant="ghost" aria-label={`${item.title} 的操作`}>
+                          <MoreHorizontal />
+                        </Button>
+                      </MenuTrigger>
+                      <MenuContent>
+                        <MenuItem onSelect={() => void open(item, true)}>编辑草稿</MenuItem>
+                        <MenuItem disabled={item.state === 'blocked'} onSelect={() => void publish(item)}>
+                          发布当前草稿
                         </MenuItem>
-                      )}
-                      {may('maintainer') && item.published_revision && !['blocked', 'archived'].includes(item.state) && (
-                        <>
-                          <MenuSeparator />
-                          <MenuItem onSelect={() => setSyncFor(item)}>写回已发布内容</MenuItem>
-                          <MenuItem className="text-err" onSelect={() => void archive(item)}>
-                            移出当前发布
+                        <MenuItem onSelect={() => void showRecords(item)}>修订与写回记录</MenuItem>
+                        {may('maintainer') && item.kind === 'wiki' && item.state !== 'blocked' && (
+                          <MenuItem
+                            onSelect={() => {
+                              setRegen(item)
+                              setRegenForm({ topic: item.title, path: '' })
+                            }}
+                          >
+                            再生成新草稿
                           </MenuItem>
-                        </>
-                      )}
-                    </MenuContent>
-                  </Menu>
-                </li>
-              )
-            })}
-          </ul>
+                        )}
+                        {may('maintainer') && item.published_revision && !['blocked', 'archived'].includes(item.state) && (
+                          <>
+                            <MenuSeparator />
+                            <MenuItem onSelect={() => setSyncFor(item)}>写回已发布内容</MenuItem>
+                            <MenuItem className="text-err" onSelect={() => void archive(item)}>
+                              移出当前发布
+                            </MenuItem>
+                          </>
+                        )}
+                      </MenuContent>
+                    </Menu>
+                  </li>
+                )
+              })}
+            </ul>
+          )}
         </Panel>
 
         <Panel>
-          <PanelHeader title={mode === 'view' && viewing ? viewing.title : draft.id ? '编辑草稿' : '新的知识草稿'} meta={mode === 'view' && viewing && <span>草稿管理视图 · {when(viewing.updated)}</span>} actions={mode === 'view' && viewing && <Button size="sm" onClick={() => void open(viewing, true)}>编辑</Button>} />
+          <PanelHeader
+            title={mode === 'view' && viewing ? viewing.title : draft.id ? '编辑草稿' : '新的知识草稿'}
+            meta={
+              mode === 'view' && viewing && viewingState ? (
+                <>
+                  <Badge tone={viewingState.tone} dot>
+                    {viewingState.label}
+                  </Badge>
+                  <span>{kindLabels[viewing.kind] ?? viewing.kind} · 更新于 {when(viewing.updated)}</span>
+                </>
+              ) : draftDirty ? (
+                <span className="text-warn">有未保存修改</span>
+              ) : undefined
+            }
+            actions={
+              mode === 'view' && viewing && (
+                <>
+                  <Button size="sm" variant="outline" onClick={() => void open(viewing, true)}>
+                    编辑
+                  </Button>
+                  <Button size="sm" variant="primary" disabled={viewing.state === 'blocked'} title={viewing.state === 'blocked' ? '依据已撤回，请先更新依据后再发布' : undefined} onClick={() => void publish(viewing)}>
+                    发布当前草稿
+                  </Button>
+                </>
+              )
+            }
+          />
           <PanelBody>
             {mode === 'view' && viewing ? (
               <div className="space-y-4">
@@ -465,14 +526,36 @@ export default function KnowledgePage() {
                     </p>
                   </div>
                 )}
+                {viewing.refs && viewing.refs.length > 0 && (
+                  <div className="space-y-1.5">
+                    <span className="block text-xs text-dim">依据引用（{viewing.refs.length} 条）</span>
+                    <ul className="divide-y divide-line rounded-md border border-line">
+                      {viewing.refs.map(ref => {
+                        const info = describeRef(ref)
+                        return (
+                          <li key={ref} className="flex items-center gap-2 px-3 py-1.5 text-xs">
+                            <span className="min-w-0 flex-1 truncate font-mono text-fg-soft" title={ref}>
+                              {info ? `${info.path || (info.result ? `结果 ${tail(info.result, 10)}` : '依据')}${info.chunk ? ' · 文本块' : info.range ? ' · 原文片段' : ''}` : ref}
+                            </span>
+                            {info?.edition && <span className="font-mono text-faint">版本 {tail(info.edition)}</span>}
+                          </li>
+                        )
+                      })}
+                    </ul>
+                  </div>
+                )}
                 <JsonBlock value={viewing} summary="完整条目" />
               </div>
             ) : (
               <Editor
                 draft={draft}
-                setDraft={setDraft}
+                setDraft={next => {
+                  setDraft(next)
+                  setDraftDirty(true)
+                }}
                 onSaved={k => {
                   setDraft({ ...draft, id: k.id, expected_revision: k.draft_revision })
+                  setDraftDirty(false)
                   void list.reload()
                 }}
               />
@@ -535,6 +618,8 @@ export default function KnowledgePage() {
           <DialogTitle>写回 · {syncFor?.title}</DialogTitle>
           <form onSubmit={submitSync} className="contents">
             <DialogBody className="space-y-3">
+              {targets.loading && !targets.data && <Loading />}
+              <ErrorLine>{targets.error}</ErrorLine>
               {targets.data?.items.length ? (
                 <Field label="写回目标">
                   <Select required value={syncTarget} onChange={e => setSyncTarget(e.target.value)}>
@@ -546,9 +631,9 @@ export default function KnowledgePage() {
                     ))}
                   </Select>
                 </Field>
-              ) : (
+              ) : targets.data ? (
                 <p className="text-[13px] text-dim">还没有写回目标，先在下方“写回目标”登记。</p>
-              )}
+              ) : null}
               <Note>只写当前已发布版本。目标被他人修改时拒绝覆盖；Git 默认只写本机分支。</Note>
             </DialogBody>
             <DialogFooter>
