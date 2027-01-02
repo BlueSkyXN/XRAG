@@ -533,6 +533,11 @@ func BuildVariantLexicalQuery(spec CodeVariantSpec) string {
 
 // ---------- C2 causal/phenomenon & ambiguity detection (pure) ----------
 
+// 括号和顿号也可标注对象。只剥离数字序号，保留其余限定词供相邻小节核对。
+const sectionNumeral = `[\p{N}〇零一二三四五六七八九十百千]+`
+const sectionNumberPattern = `(?:` + sectionNumeral + `|\p{Ps}` + sectionNumeral + `\p{Pe})[\s\p{Zs}]*号`
+const sectionLabelSeparators = ":：/／"
+
 var (
 	causeQueryCues = []string{
 		"为什么", "为何", "原因", "根因", "why", "cause", "root cause",
@@ -553,9 +558,12 @@ var (
 	}
 	causeOrActionCues = append(append([]string{}, causeSectionCues...), actionSectionCues...)
 	sectionCues       = slices.Concat(phenomenonCues, causeOrActionCues)
-	sectionOrdinal    = regexp.MustCompile(`^(?:第[\p{N}〇零一二三四五六七八九十百千]+[章节][.、:：]?|\p{N}+(?:\.\p{N}+)*[.、\p{Pe}\s]+|\p{Ps}(?:\p{N}+|\p{Han})\p{Pe}|\p{Han}、)\s*`)
+	sectionOrdinal    = regexp.MustCompile(`^(?:第` + sectionNumeral + `[章节][.、:：]?|\p{N}+(?:\.\p{N}+)*[.、\p{Pe}\s]+|\p{Ps}` + sectionNumeral + `\p{Pe}|` + sectionNumeral + `、)\s*`)
+	sectionNumberMark = regexp.MustCompile(`^` + sectionNumberPattern)
+	bodyNumberMark    = regexp.MustCompile(sectionNumberPattern)
+	bodyQualifier     = regexp.MustCompile(`(\p{L}+区|\p{Ps}\p{L}+\p{Pe}|\p{L}+、)[\s\p{Zs}\p{Ps}` + sectionLabelSeparators + `-]*$`)
 	sectionIDPrefix   = regexp.MustCompile(`\p{L}+$`)
-	sectionIDSuffix   = regexp.MustCompile(`^[\p{P}\s]*(\p{L}+)`)
+	sectionIDSuffix   = regexp.MustCompile(`^[\p{P}\s\p{Zs}]*(\p{L}+)`)
 	sectionLetterID   = regexp.MustCompile(`^(?:[a-z]+[-_.])?[a-z]$`)
 )
 
@@ -1594,6 +1602,10 @@ func (x sectionLabel) matches(y sectionLabel) bool {
 
 func sectionSeparator(r rune) bool { return unicode.IsSpace(r) || unicode.IsPunct(r) }
 
+func normalizedSectionNumber(mark string) string {
+	return strings.TrimFunc(strings.TrimSuffix(mark, "号"), sectionSeparator) + "号"
+}
+
 func standaloneSectionToken(token string) bool {
 	return len(token) == 1 || strings.IndexFunc(token, unicode.IsLetter) < 0
 }
@@ -1611,6 +1623,11 @@ func sectionNumberSuffix(s string, hasPrefix, nextNeedsName bool) (string, int) 
 	}
 	for _, cue := range sectionCues {
 		if name, _, ok := strings.Cut(match[1], cue); ok {
+			// “1 号泵故障现象”中的对象是“1 号泵”。原因和处理标题也可带相同修饰语。
+			if strings.HasPrefix(name, "号") {
+				name = strings.TrimSuffix(name, "故障")
+				name = strings.TrimSuffix(name, "异常")
+			}
 			return name, len(match[0])
 		}
 	}
@@ -1689,7 +1706,13 @@ func siblingLabel(heading []string) sectionLabel {
 		return sectionLabel{}
 	}
 	title := strings.ToLower(NormalizeCodeText(strings.TrimSpace(heading[len(heading)-1])))
-	title = strings.TrimPrefix(title, sectionOrdinal.FindString(title))
+	// 数字后跟“号”时保留对象编号，例如“（十一）号泵”和“1 号泵”。
+	// “（一）现象”和“1. 号段”仍可剥去章节序号。
+	if mark := sectionNumberMark.FindString(title); mark != "" {
+		title = normalizedSectionNumber(mark) + title[len(mark):]
+	} else {
+		title = strings.TrimPrefix(title, sectionOrdinal.FindString(title))
+	}
 	label, title := sectionIdentifiers(title)
 	start, end := len(title), len(title)
 	for _, cue := range sectionCues {
@@ -1700,7 +1723,7 @@ func siblingLabel(heading []string) sectionLabel {
 	// 段名前已有分组或错误码时，仍需保留分隔符或括号后的对象名。
 	name := strings.TrimFunc(title[:start], sectionSeparator)
 	after := title[end:]
-	sep := strings.IndexAny(after, ":：/／")
+	sep := strings.IndexAny(after, sectionLabelSeparators)
 	if sep < 0 {
 		sep = strings.IndexFunc(after, func(r rune) bool {
 			return unicode.Is(unicode.Pd, r) || unicode.Is(unicode.Ps, r) || start == 0 && sectionSeparator(r)
@@ -1887,6 +1910,114 @@ func readbackSlotLimit(plan QueryPlan, existing int) (detail, next string) {
 	return "", ""
 }
 
+// 先取完整限定再比较。“6号泵、7号泵”中的“号泵”属于上一项，不能截出“泵、”作为限定。
+func sectionQualifier(before string) (name string, marked bool) {
+	match := bodyQualifier.FindStringSubmatch(before)
+	if match == nil || sectionOrdinal.MatchString(match[1]) {
+		return "", false
+	}
+	mark := match[1]
+	name = strings.TrimFunc(mark, sectionSeparator)
+	if strings.HasSuffix(mark, "、") && !strings.HasSuffix(name, "区") && utf8.RuneCountInString(name) != 1 {
+		return "", false
+	}
+	return name, !strings.HasSuffix(mark, "区") || strings.ContainsAny(match[0][len(mark):], sectionLabelSeparators+"-")
+}
+
+// 只认本次固定版本回读中的独立标题或明确标注，不借用别的文件或普通叙述。
+func declaredSectionQualifier(chunks []Chunk, name string) bool {
+	for _, c := range chunks {
+		if strings.Contains(c.Text, name) {
+			for _, span := range bodyNumberMark.FindAllStringIndex(c.Text, -1) {
+				if other, marked := sectionQualifier(c.Text[:span[0]]); marked && other == name {
+					return true
+				}
+			}
+		}
+		if len(c.Heading) == 0 || !strings.Contains(c.Heading[len(c.Heading)-1], name) {
+			continue
+		}
+		label := siblingLabel(c.Heading)
+		if label.name == name {
+			return true
+		}
+		for _, id := range label.ids {
+			if strings.HasPrefix(id.suffix, "号") && strings.TrimRightFunc(id.key, unicode.IsDigit) == name {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// “东北区”和“导致北区”都以“北区”结尾。没有独立分界时保留首轮，但不能据此新增归因。
+func numberedBodyEvidence(body string, id sectionID, chunks []Chunk) (keepExisting, rejectNew bool) {
+	number := strings.TrimLeftFunc(id.key, unicode.IsLetter)
+	prefix := strings.TrimSuffix(id.key, number)
+	otherDevice := false
+	for _, span := range schedExtTokenRE.FindAllStringIndex(body, -1) {
+		token := body[span[0]:span[1]]
+		suffix := strings.TrimLeftFunc(body[span[1]:], sectionSeparator)
+		if !strings.HasPrefix(suffix, id.suffix) {
+			// 异区的同号设备可能是关联设备。只有缺少目标依据时，才据此阻止新增。
+			label, ok := strings.CutPrefix(suffix, "号")
+			first, _ := utf8.DecodeRuneInString(label)
+			if prefix != "" && token == number && ok && unicode.IsLetter(first) {
+				name, marked := sectionQualifier(body[:span[0]])
+				if name != "" && name != prefix && (marked || !strings.HasSuffix(name, prefix)) {
+					otherDevice = true
+				}
+			}
+			continue
+		}
+		if token != number {
+			rejectNew = true
+			continue
+		}
+		name, marked := sectionQualifier(body[:span[0]])
+		if prefix == "" || name == "" || name == prefix {
+			keepExisting = true
+			continue
+		}
+		rejectNew = true
+		if !keepExisting && !marked && strings.HasSuffix(name, prefix) && !declaredSectionQualifier(chunks, name) {
+			keepExisting = true
+		}
+	}
+	return keepExisting, rejectNew || otherDevice && !keepExisting
+}
+
+func sectionBody(c Chunk) string {
+	if chunkHeadingMarker(c) != "" {
+		_, body, _ := strings.Cut(c.Text, "\n")
+		return body
+	}
+	return c.Text
+}
+
+func mentionsSectionID(body string, id sectionID, chunks []Chunk) bool {
+	if strings.HasPrefix(id.suffix, "号") {
+		keep, _ := numberedBodyEvidence(body, id, chunks)
+		return keep
+	}
+	mentioned, _ := sectionIdentifiers(body)
+	return slices.Contains(mentioned.ids, id)
+}
+
+// 中文编号属于对象名。正文与标题按同一规则去掉编号括号，整段比较，避免把“二十一号”认成“十一号”。
+func mentionsSectionName(body, name string) bool {
+	mark := sectionNumberMark.FindString(name)
+	if mark == "" {
+		return strings.Contains(body, name)
+	}
+	for _, span := range bodyNumberMark.FindAllStringIndex(body, -1) {
+		if normalizedSectionNumber(body[span[0]:span[1]]) == mark && strings.HasPrefix(body[span[1]:], name[len(mark):]) {
+			return true
+		}
+	}
+	return false
+}
+
 // 目标类别和对象都可以在标题或正文中。按首轮排名保留依据，不按文件中的先后顺序选择。
 func baselineSubjectIndex(chunks []Chunk, top Chunk, baseline []Item, targetCues []string) int {
 	_, subject := phenomenonLabels(top)
@@ -1908,10 +2039,7 @@ func baselineSubjectIndex(chunks []Chunk, top Chunk, baseline []Item, targetCues
 		if !hit || best >= 0 && idx >= best {
 			continue
 		}
-		body := c.Text
-		if chunkHeadingMarker(c) != "" {
-			_, body, _ = strings.Cut(body, "\n")
-		}
+		body := sectionBody(c)
 		inHeading := len(c.Heading) > 0 && containsAnyCue(c.Heading[len(c.Heading)-1], targetCues)
 		if !inHeading && !containsAnyCue(body, targetCues) {
 			continue
@@ -1921,14 +2049,11 @@ func baselineSubjectIndex(chunks []Chunk, top Chunk, baseline []Item, targetCues
 			continue
 		}
 		body = strings.ToLower(NormalizeCodeText(body))
-		if len(subject.ids) == 0 && strings.Contains(body, subject.name) {
+		if len(subject.ids) == 0 && mentionsSectionName(body, subject.name) {
 			best = idx
 		}
-		if len(subject.ids) == 1 {
-			mentioned, _ := sectionIdentifiers(body)
-			if slices.Contains(mentioned.ids, subject.ids[0]) {
-				best = idx
-			}
+		if len(subject.ids) == 1 && mentionsSectionID(body, subject.ids[0], chunks) {
+			best = idx
 		}
 	}
 	return best
@@ -1990,6 +2115,7 @@ func selectAdjacentWindowChunk(docChunks []Chunk, citeChunk Chunk, win ReadWindo
 	}
 	cands := []candidate{}
 	marker := chunkHeadingMarker(citeChunk)
+	_, subject := phenomenonLabels(citeChunk)
 	for _, c := range docChunks {
 		if !pending[c.ID] {
 			continue
@@ -2024,6 +2150,13 @@ func selectAdjacentWindowChunk(docChunks []Chunk, citeChunk Chunk, win ReadWindo
 			sc += 8
 		} else {
 			continue // 邻近本身不足以说明这一块包含所需的原因或措施。
+		}
+		if len(subject.ids) == 1 && strings.HasPrefix(subject.ids[0].suffix, "号") {
+			// 标题已明确目标时，正文可以说明与其他设备的关联。
+			body := strings.ToLower(NormalizeCodeText(c.Text))
+			if _, reject := numberedBodyEvidence(body, subject.ids[0], nil); reject {
+				continue
+			}
 		}
 		cands = append(cands, candidate{chunk: c, score: sc})
 	}

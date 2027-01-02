@@ -246,8 +246,15 @@ func TestScheduleSiblingSectionNumbers(t *testing.T) {
 	for _, titles := range [][2]string{
 		{"一、现象", "二、原因"},
 		{"1. 现象", "2. 原因"},
+		{"1 主泵现象", "2 主泵原因"},
+		{"1. 号段现象", "2. 号段原因"},
 		{"2.1 现象", "2.2 原因"},
 		{"（一）现象", "（二）原因"},
+		{"（十一）现象", "（十二）原因"},
+		{"（１１）现象", "（１２）原因"},
+		{"（一）7号泵故障现象", "（二）7 号泵原因"},
+		{"一、7号泵故障现象", "二、7 号泵原因"},
+		{"(1) 主机现象", "(2) 主机原因"},
 		{"第一节 现象", "第二节 原因"},
 		{"1. Symptom", "2. Cause"},
 		{"Reported symptom", "Root cause"},
@@ -447,6 +454,8 @@ func TestScheduleModifiedSectionID(t *testing.T) {
 		{"北区：1 号泵现象", "北区：1 号阀原因", "为什么运行中断", false},
 		{"站点 10 出错现象", "站点-10 直接原因", "为什么运行中断", false},
 		{"站点 10 故障现象", "站点-10 故障原因", "为什么运行中断", true},
+		{"1号泵故障现象", "1号泵故障原因", "为什么运行中断", true},
+		{"1号泵异常现象", "1号泵异常处理", "运行中断怎么办", true},
 		{"1. 北区：1号泵现象", "2. 北区：1号阀处理", "运行中断怎么办", false},
 		{"北区：1号泵 2号机现象", "北区：1号阀 2号机原因", "为什么运行中断", false},
 		{"北区：1号泵 2号机现象", "北区：1号泵 2号机原因", "为什么运行中断", true},
@@ -515,6 +524,11 @@ func TestScheduleStandaloneNumbers(t *testing.T) {
 		{"站点-10", "站点 10", true},
 		{"1号机", "2号机", false},
 		{"1号机", "1号机", true},
+		{"1号泵", "2 号泵", false},
+		{"１ 号机", "1号机", true},
+		{"1　号泵", "1号泵", true},
+		{"（十一）号泵", "十一号泵", true},
+		{"1 号泵 E203", "2 号泵 E203", false},
 		{"1号机 2号泵", "1号机 2号阀", false},
 		{"1号机 2号泵", "1号机 2号泵", true},
 		{"产线1 1号机", "产线1 2号机", false},
@@ -643,6 +657,17 @@ func TestScheduleTextQualifiers(t *testing.T) {
 		{"现象：北区主泵", "原因：北区备泵", "原因：北区主泵", why},
 		{"北区主泵现象", "北区备泵原因", "北区主泵原因", why},
 		{"北区主泵现象", "北区备泵处理", "北区主泵处理", how},
+		{"1 号泵现象", "2 号泵原因", "1 号泵原因", why},
+		{"（十一）号泵现象", "（十二）号泵原因", "（十一）号泵原因", why},
+		{"（一）号机现象", "（二）号机处理", "（一）号机处理", how},
+		{"（１１）号泵现象", "(12)号泵原因", "11号泵原因", why},
+		{"(11) 号机现象", "（１２） 号机处理", "（１１）号机处理", how},
+		{"1 号泵故障现象", "2号泵原因", "1 号泵原因", why},
+		{"（东）7号泵故障现象", "（西）7 号泵原因", "（东）7 号泵原因", why},
+		{"东、7号泵故障现象", "西、7 号泵处理", "东、7 号泵处理", how},
+		{"（甲）泵房现象", "（乙）泵房原因", "（甲）泵房原因", why},
+		{"前、E203 现象", "后、E203 原因", "前、E203 原因", why},
+		{"１２ 号机现象", "13 号机处理", "12号机处理", how},
 		{"现象：主泵", "原因：备用主泵", "原因：主泵", why},
 		{"备用主泵现象", "主泵处理措施", "备用主泵处理措施", how},
 		{"现象：Beta pump", "原因分析：Delta pump", "原因分析：Beta pump", why},
@@ -854,6 +879,31 @@ func TestScheduleBaselineMentionsSubject(t *testing.T) {
 		{"group_name", "## 甲机\n### 现象", "### 原因", "### 乙机原因\n乙机过载造成甲机屏幕熄灭。", true},
 		{"name", "## 甲机现象", "## 甲机原因", "## 乙机原因\n乙机过载造成甲机屏幕熄灭。", true},
 		{"number", "## P-401 现象", "## P-401 原因", "## P-402 原因\nP-402 过载造成 P-401 屏幕熄灭。", true},
+		{"numbered_pump", "## 1 号泵现象", "## 1 号泵原因", "## 2 号泵原因\n2 号泵过载造成1 号泵屏幕熄灭。", true},
+		{"han_number", "## （十一）号泵现象", "## （十一）号泵原因", "## 现场记录\n原因：接触器断开造成（十一）号泵屏幕熄灭。", true},
+		{"han_spaced", "## 十一号泵现象", "## （十一）号泵原因", "## 现场记录\n原因：接触器断开造成(十一)　号泵屏幕熄灭。", true},
+		{"han_other", "## （十一）号泵现象", "## （十一）号泵原因", "## 现场记录\n原因：（十二）号泵的屏幕供电异常。", false},
+		{"han_longer", "## （十一）号泵现象", "## （十一）号泵原因", "## 现场记录\n原因：二十一号泵的屏幕供电异常。", false},
+		{"han_other_device", "## （十一）号泵现象", "## （十一）号泵原因", "## 现场记录\n原因：（十一）号阀的屏幕供电异常。", false},
+		{"qualified_pump", "## （东）7号泵故障现象", "## （东）7 号泵原因", "## （东）8 号泵原因\n8 号泵过载造成7 号泵屏幕熄灭。", true},
+		{"other_district", "## 东区7号泵现象", "## 东区7号泵原因", "## 现场记录\n原因：西区7号泵的屏幕供电异常。", false},
+		{"same_district", "## 东区7号泵现象", "## 东区7号泵原因", "## 现场记录\n原因：东区7号泵的屏幕供电异常。", true},
+		{"omitted_district", "## 东区7号泵现象", "## 东区7号泵原因", "## 现场记录\n原因：接触器断开造成7号泵屏幕熄灭。", true},
+		{"other_district_brackets", "## （东）7号泵现象", "## （东）7号泵原因", "## 现场记录\n原因：（西）7号泵的屏幕供电异常。", false},
+		{"district_list", "## 东区7号泵现象", "## 东区7号泵原因", "## 现场记录\n原因：东区6号泵、7号泵的屏幕供电异常。", true},
+		{"bare_list", "## 东区7号泵现象", "## 东区7号泵原因", "## 现场记录\n原因：6号泵、7号泵的屏幕供电异常。", true},
+		{"district_suffix_unmarked", "## 北区7号泵现象", "## 北区7号泵原因", "## 现场记录\n原因：东北区7号泵的屏幕供电异常。", true},
+		{"district_suffix_marked", "## 北区7号泵现象", "## 北区7号泵原因", "## 现场记录\n原因：东北区：7号泵的屏幕供电异常。", false},
+		{"district_suffix_slash", "## 北区7号泵现象", "## 北区7号泵原因", "## 现场记录\n原因：东北区／7号泵的屏幕供电异常。", false},
+		{"district_suffix_list_mark", "## 北区7号泵现象", "## 北区7号泵原因", "## 现场记录\n原因：东北区、7号泵的屏幕供电异常。", false},
+		{"narrative", "## 北区7号泵现象", "## 北区7号泵原因", "## 现场记录\n原因：接线破损导致北区7号泵的屏幕供电异常。", true},
+		{"long_narrative", "## 检修区7号泵现象", "## 检修区7号泵原因", "## 现场记录\n原因：电压波动导致检修区7号泵的屏幕供电异常。", true},
+		{"narrative_other", "## 北区7号泵现象", "## 北区7号泵原因", "## 现场记录\n原因：接线破损导致南区7号泵的屏幕供电异常。", false},
+		{"bracket_suffix", "## （北区）7号泵现象", "## （北区）7号泵原因", "## 现场记录\n原因：（东北区）7号泵的屏幕供电异常。", false},
+		{"district_after_verb", "## 北区7号泵现象", "## 北区7号泵原因", "## 现场记录\n原因：接线破损造成北区7号泵的屏幕供电异常。", true},
+		{"both_districts", "## 东区7号泵现象", "## 东区7号泵原因", "## 现场记录\n原因：西区7号泵振动影响东区7号泵的屏幕供电。", true},
+		{"qualified_other_number", "## （东）7号泵故障现象", "## （东）7 号泵原因", "## （东）8 号泵原因\n17 号泵的屏幕异常与供电有关。", false},
+		{"other_pump", "## 1 号泵现象", "## 1 号泵原因", "## 2 号泵原因\n11 号泵的屏幕异常与供电有关。", false},
 		{"longer_number", "## P-401 现象", "## P-401 原因", "## P-402 原因\nP-4010 的屏幕异常与电源故障有关。", false},
 		{"body_name", "## 甲机现象", "## 甲机原因", "## 乙机\n原因：乙机过载造成甲机屏幕熄灭。", true},
 		{"body_number", "## P-401 现象", "## P-401 原因", "## P-402\n原因：P-402 过载造成 P-401 屏幕熄灭。", true},
@@ -879,11 +929,108 @@ func TestScheduleBaselineMentionsSubject(t *testing.T) {
 						t.Fatal("首轮依据正文引用了当前对象，不应被替换")
 					}
 				} else if rep.Readback == nil || got.Items[1].Ref != rep.Readback.AddedChunkRef || got.Items[1].Text != nearby {
-					t.Fatal("不得把较长编号的前缀当作当前对象")
+					t.Fatal("不同编号或分区的记录不应挡住当前对象的依据")
 				}
 				read := run(t, e, "files.read", core.Request{Ref: got.Items[1].Ref}).Data.(core.ReadData)
 				if read.Text != got.Items[1].Text || read.Edition != base.Items[0].Edition || read.FileHash != base.Items[0].FileHash {
 					t.Fatal("应读回同一版本的最终依据")
+				}
+			})
+		}
+	}
+}
+
+func TestScheduleOverlappingDistrictNames(t *testing.T) {
+	for _, tc := range []struct{ target, longer string }{{"北区", "东北区"}, {"检修区", "设备检修区"}} {
+		near := "## " + tc.target + "7号泵原因\n接线松动。\n"
+		manual := "# 手册\n## " + tc.target + "7号泵现象\n屏幕反复熄灭。\n" + near +
+			"## 现场记录\n原因：" + tc.longer + "7号泵的屏幕供电异常。\n"
+		for _, declaration := range []string{"other_file", "heading", "marked"} {
+			sameFile := declaration != "other_file"
+			docs := map[string]string{"manual.md": manual}
+			heading := "## " + tc.longer + "7号泵现象\n水压偏低。\n"
+			switch declaration {
+			case "heading":
+				docs["manual.md"] += heading
+			case "marked":
+				docs["manual.md"] += "## 设备清单\n（" + tc.longer + "）7号泵。\n"
+			case "other_file":
+				docs["other.md"] = heading
+			}
+			for _, e := range retrievalEngines(t, docs) {
+				req := core.Request{Q: "为什么屏幕反复熄灭", Semantic: boolP(false), PerFile: 2}
+				base := run(t, e, "+ask", req)
+				if len(base.Items) != 2 || base.Items[1].LineStart != 6 {
+					t.Fatal("首轮应命中现场记录")
+				}
+				req.Schedule = boolP(true)
+				got := run(t, e, "+ask", req)
+				rep, ok := core.ExtractScheduleReport(got.Strategy)
+				if !ok || rep.CallsUsed > 1 || rep.ModelCallsUsed != 0 || len(got.Items) != 2 || got.Items[0].Ref != base.Items[0].Ref {
+					t.Fatal("补查改变了首项或超出调用预算")
+				}
+				if sameFile {
+					if rep.Readback == nil || rep.Readback.AddedChunkRef != got.Items[1].Ref || got.Items[1].Text != near {
+						t.Errorf("%s %s %s：应根据本版独立名称排除其他分区", e.Mode, tc.longer, declaration)
+					}
+				} else if rep.Readback != nil || got.Items[1].Ref != base.Items[1].Ref {
+					t.Errorf("%s %s：不能借其他文件中的名称替换首轮依据", e.Mode, tc.longer)
+				}
+			}
+		}
+	}
+}
+
+func TestScheduleDoesNotPromoteAmbiguousDistrict(t *testing.T) {
+	const symptom = "# 手册\n## 北区7号泵现象\n屏幕反复熄灭。\n"
+	for _, tc := range []struct {
+		name, cause string
+		add         bool
+	}{
+		{"clear", "## 原因\n北区7号泵接线松动。\n", true},
+		{"no_other_object", "## 原因\n接线松动。\n", true},
+		{"other", "## 原因\n南区7号泵接线松动。\n", false},
+		{"other_number", "## 原因\n北区17号泵接线松动。\n", false},
+		{"slash", "## 原因\n东北区／7号泵接线松动。\n", false},
+		{"ascii_slash", "## 原因\n东北区/7号泵接线松动。\n", false},
+		{"same_slash", "## 原因\n北区／7号泵接线松动。\n", true},
+		{"other_device_in_other_district", "## 原因\n（西区）7号阀接线松动。\n", false},
+		{"linked_device", "## 原因\n（西区）7号阀异常使（北区）7号泵停机。\n", true},
+		{"linked_device_in_target_section", "## 北区7号泵原因\n（西区）7号阀接线松动。\n", true},
+		{"same_number_elsewhere", "## 原因\n北区7号泵受（西区）7号阀泄漏影响。\n", true},
+		{"ordinary_number", "## 原因\n（西区）7处接线松动，电压下降。\n", true},
+		{"date", "## 原因\n（西区）7号，检查发现接线松动。\n", true},
+		{"overlap", "## 原因\n东北区7号泵接线松动。\n", false},
+		{"narrative", "## 原因\n接线松动导致北区7号泵停机。\n", false},
+		{"conflicting_body", "## 北区7号泵原因\n（东北区）7号泵接线松动。\n", false},
+	} {
+		want := ""
+		if tc.add {
+			want = tc.cause
+		}
+		checkSiblingReadback(t, tc.name, symptom+tc.cause, "为什么屏幕反复熄灭", want)
+	}
+}
+
+func TestScheduleRetainsNumberedBodyAtDefaultLimit(t *testing.T) {
+	for _, tc := range []struct{ query, target, detail string }{
+		{"为什么运行中断", "原因", "接触器断开造成（十一）号泵运行异常。"},
+		{"运行中断怎么办", "措施", "切断（十一）号泵运行电源并更换接触器。"},
+	} {
+		body := "## （十一）号泵现象\n运行中断。\n## （十一）号泵" + tc.target + "\n待确认。\n" +
+			"## 巡检\n运行中无告警。\n## 现场记录\n" + tc.target + "：" + tc.detail + "\n"
+		for _, e := range retrievalEngines(t, map[string]string{"manual.md": body}) {
+			t.Run(tc.target+"/"+e.Mode, func(t *testing.T) {
+				req := core.Request{Q: tc.query, Semantic: boolP(false)}
+				base := run(t, e, "+ask", req)
+				if len(base.Items) != 3 || base.Items[2].LineStart != 7 {
+					t.Fatal("首轮末项应为现场记录")
+				}
+				req.Schedule = boolP(true)
+				got := run(t, e, "+ask", req)
+				rep, ok := core.ExtractScheduleReport(got.Strategy)
+				if !ok || rep.AddedCandidates != 0 || rep.Readback != nil || !slices.Equal(extractIDs(base.Items), extractIDs(got.Items)) {
+					t.Fatal("待确认的小节不应挤掉现场记录")
 				}
 			})
 		}
