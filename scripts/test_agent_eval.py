@@ -956,6 +956,83 @@ class FailureAttributionTest(unittest.TestCase):
         page.raw_meta['result_id'] = 'another'
         self.assertFalse(grade(first, page, read))
 
+    def test_keyword_file_count_distinguishes_a_matching_file_from_an_unrelated_range(self):
+        case = CASES_BY_ID['agent-count-01']
+        claim = {'value': 3, 'unit': 'files', 'scope': 'corpus', 'complete': True, 'exact': True}
+        doc = {'kb': 'demo', 'path': 'manual/stats/inspection-01.md', 'edition_id': 'ed1'}
+        other = {'kb': 'demo', 'path': 'manual/stats/inspection-02.md', 'edition_id': 'ed2'}
+        hit = {**doc, 'kind': 'chunk', 'ref': 'hit', 'text': '## 第一周\n计数器 CTR-77 读数偏高。'}
+        heading = {**doc, 'kind': 'match', 'ref': 'title', 'text': '# 巡检报告 01'}
+        body = (reval.DOCS / 'stats/inspection-01.md').read_text(encoding='utf-8')
+
+        def page(items, total, unit='files', **extra):
+            return {'items': items, 'returned': len(items), 'total': _exact_total(total, unit),
+                    'coverage': {'display_truncated': bool(extra.get('next_cursor')),
+                                 'execution_partial': False, 'scope_basis': 'corpus'}, **extra}
+
+        def result(sb, citation, expected):
+            sub = ae.AgentSubmission(verdict='answered', answer='3 份文件', citations=[citation], count_claim=claim)
+            grade = self.grader.grade(case, sub, sb.trace, ae.CONTROL_GROUPS['E'], sb.budget.snapshot())
+            self.assertTrue(grade['count_ok'])
+            self.assertEqual(grade['citation_ok'], expected, citation)
+            self.assertEqual(grade['failure_attributions'], [] if expected else ['citation_error'], citation)
+
+        for clipped in (False, True):
+            with self.subTest(clipped=clipped):
+                def preview(item):
+                    return {**item, 'text': '#', 'content_truncated': True} if clipped else item
+
+                fake = FakeMCPClient(responses={
+                    'files_grep': page([preview(heading)], 1, 'lines'),
+                    'files_tree': page([{**doc, 'kind': 'file', 'ref': 'whole'},
+                                        {**other, 'kind': 'file', 'ref': 'another'}], 16, next_cursor='more'),
+                    'search_keyword': page([preview(hit)], 3, result_id='r', next_cursor='c'),
+                    'results_page': page([{**other, 'kind': 'chunk', 'text': '本周 CTR-77 读数正常。',
+                                           'ref': 'second'}], 3, result_id='r', next_cursor='c2'),
+                    'files_read': lambda args: {'data': (
+                        {**doc, 'kind': 'chunk', 'ref': 'hit', 'text': '#'} if args.get('ref') else
+                        {**doc, 'kind': 'document', 'ref': 'whole', 'text': body, 'offset': 0,
+                         'length': len(body), 'total_chars': len(body)})},
+                })
+                fake.tools.append({'name': 'results_page', 'inputSchema': {'type': 'object', 'properties': {}}})
+                sb = ae.McpToolSandbox(fake, None, ae.BudgetTracker(ae.BudgetConfig()),
+                                       mcp_profile='phase_a', authorized_kbs=['demo'])
+                limit = {'max_chars': 1} if clipped else {}
+                sb.call('files_tree', {'limit': 2})
+                sb.call('files_grep', {'pattern': '^# 巡检报告 01$', 'grep_unit': 'lines', **limit})
+                sb.call('search_keyword', {'q': 'CTR-77', 'count_by': 'files', 'require_complete': True,
+                                           'limit': 1, **limit})
+                result(sb, {'ref': 'title'}, False)
+                result(sb, {'path': doc['path']}, True)
+                result(sb, {'ref': 'hit'}, True)
+                result(sb, {'ref': 'whole'}, True)
+                result(sb, {'ref': 'another'}, True)
+                sb.call('files_read', {'path': doc['path']})
+                result(sb, {'path': doc['path'], 'ref': 'title'}, False)
+                sb.call('files_read', {'ref': 'hit', 'length': 1})
+                result(sb, {'ref': 'hit'}, True)
+                sb.call('results_page', {'result_id': 'r', 'cursor': 'c'})
+                result(sb, {'ref': 'second'}, True)
+
+        # 同一整文的短回读仍是文件引用。块范围的目录项带起始行，不能用它指向的标题代替命中。
+        fake = FakeMCPClient(responses={'search_keyword': page([hit], 3, result_id='r', next_cursor='c')})
+        fake.responses['files_read'] = {'data': {**doc, 'kind': 'document', 'ref': 'whole', 'text': body[:1],
+                                                 'offset': 0, 'length': 1, 'next_offset': 1, 'total_chars': len(body)}}
+        fake.responses['files_grep'] = page([{**heading, 'ref': 'line', 'text': '计数器 CTR-77 ',
+                                             'content_truncated': True}], 1, 'lines')
+        sb = ae.McpToolSandbox(fake, None, ae.BudgetTracker(ae.BudgetConfig()),
+                               mcp_profile='phase_a', authorized_kbs=['demo'])
+        sb.call('search_keyword', {'q': 'CTR-77', 'count_by': 'files', 'require_complete': True, 'limit': 1})
+        sb.call('files_read', {'path': doc['path'], 'length': 1})
+        result(sb, {'ref': 'whole'}, True)
+        sb.call('files_grep', {'pattern': '读数偏高', 'grep_unit': 'lines', 'max_chars': 11})
+        result(sb, {'ref': 'line'}, True)
+        fake.responses['files_grep'] = page([heading], 1, 'lines', handle='title-range', saved_scope={'basis': 'corpus'})
+        fake.responses['files_tree'] = page([{**doc, 'kind': 'file', 'ref': 'title-block', 'line_start': 4}], 1, 'files')
+        sb.call('files_grep', {'pattern': '^# 巡检报告 01$', 'grep_unit': 'lines', 'save_scope': 'required'})
+        sb.call('files_tree', {'within': 'title-range'})
+        result(sb, {'ref': 'title-block'}, False)
+
     def test_aggregate_count_uses_matched_files_after_checking_scope(self):
         case = CASES_BY_ID['agent-count-03']
         args = {'filters': [{'field': 'fields.products', 'op': 'eq', 'value': 'VSU'}],
